@@ -17,6 +17,7 @@ dist/
 *.sqlite3
 *.sqlite3-*
 checkpoints/
+/data/
 *.pt
 *.pth
 /SHRF*.zip

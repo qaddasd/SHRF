@@ -17,6 +17,37 @@ class RouteLevel:
     right_probability: Tensor | None = None
 
 
+def _effective_sample_size(weights):
+    squared_sum = weights.square().sum()
+    safe_denominator = torch.where(squared_sum > 0, squared_sum, torch.ones_like(squared_sum))
+    return weights.sum().square() / safe_denominator
+
+
+@torch.no_grad()
+def soft_split_diagnostics(keys, values, mass, right_probability, rho):
+    """Measure weighted ridge RSS gain and Kish effective sample sizes for one soft split."""
+    if keys.ndim != 2 or values.ndim != 2 or mass.ndim != 1:
+        raise ValueError("Expected [observations, features] inputs and one-dimensional weights")
+    if len(keys) != len(values) or mass.shape != right_probability.shape or len(mass) != len(keys):
+        raise ValueError("Split observations and weights must have matching shapes")
+    left_mass = mass * (1 - right_probability)
+    right_mass = mass * right_probability
+    layout = StatLayout(keys.shape[-1], values.shape[-1])
+    rows = contribution(keys, values, layout)
+
+    def rss(weights):
+        stats = (rows * weights.unsqueeze(-1)).sum(0)
+        return ridge(stats, keys, layout, rho)["rss"]
+
+    parent_rss = rss(mass)
+    return {
+        "gain": parent_rss - rss(left_mass) - rss(right_mass),
+        "ess_parent": _effective_sample_size(mass),
+        "ess_left": _effective_sample_size(left_mass),
+        "ess_right": _effective_sample_size(right_mass),
+    }
+
+
 class Routing(nn.Module):
     def __init__(self, trees, depth, r, tau, mix, beam, seed):
         super().__init__()
@@ -55,6 +86,8 @@ class Routing(nn.Module):
     @torch.no_grad()
     def calibrate(self, keys, values, rho, min_support=8):
         """Use projected [observations, trees, r] keys and [observations, q] values."""
+        if isinstance(min_support, bool) or not isinstance(min_support, int) or min_support < 1:
+            raise ValueError("min_support must be an integer >= 1")
         layout = StatLayout(keys.shape[-1], values.shape[-1])
         level = self.root(keys)
         new_dirs, new_theta = self.dirs.clone(), self.theta.clone()
@@ -68,6 +101,8 @@ class Routing(nn.Module):
                         continue
                     ids, slots = torch.where(mask)
                     k, v, w = keys[ids, e], values[ids], level.mass[ids, e, slots]
+                    if len(k) == 0:
+                        continue
                     stats = (rows[ids, e] * w.unsqueeze(-1)).sum(0)
                     fit = ridge(stats.expand(len(k), -1), k, layout, rho)
                     err = (v - fit["pred"]).square().sum(-1)

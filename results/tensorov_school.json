@@ -1,0 +1,488 @@
+{
+  "metadata": {
+    "architecture": {
+      "kind": "shrf_gated",
+      "width": 96,
+      "layers": 4,
+      "context": 192,
+      "vocab_size": 2048
+    },
+    "parent_step": 300,
+    "parameters": 469560,
+    "examples": {
+      "tensorov/combined-reasoning-distill-cleaned": 4429,
+      "verified": 6756,
+      "OpenAssistant-en": 1091,
+      "GSM8K train": 371,
+      "OpenAssistant-ru": 210,
+      "verified-arithmetic": 1048,
+      "verified-school/arithmetic": 1260,
+      "verified-school/algebra": 2142,
+      "verified-school/physics": 300,
+      "verified-school/word": 1060
+    },
+    "composition": {
+      "tensorov/combined-reasoning-distill-cleaned": {
+        "code": 1261,
+        "en": 1557,
+        "math": 1601,
+        "ru": 6,
+        "logic": 4
+      },
+      "verified": {
+        "code": 1813,
+        "math": 3478,
+        "logic": 1465
+      },
+      "OpenAssistant-en": {
+        "en": 1091
+      },
+      "GSM8K train": {
+        "math": 371
+      },
+      "OpenAssistant-ru": {
+        "ru": 210
+      },
+      "verified-arithmetic": {
+        "math": 1048
+      },
+      "verified-school/arithmetic": {
+        "math": 1260
+      },
+      "verified-school/algebra": {
+        "math": 2142
+      },
+      "verified-school/physics": {
+        "math": 300
+      },
+      "verified-school/word": {
+        "math": 1060
+      }
+    },
+    "tensorov_file": "sft_core_train.parquet",
+    "tensorov_bytes": 1289909712,
+    "tensorov_answer_prefixes": 4401,
+    "seed": 62,
+    "batch": 8,
+    "vocabulary": 2048,
+    "math_focus": true,
+    "school_math": true,
+    "parent_checkpoint": "shrf_tensorov_math/model.pt",
+    "learning_rate": 0.00045
+  },
+  "curve": [
+    {
+      "step": 1,
+      "loss": 3.765376329421997,
+      "text": {
+        "en": {
+          "bpb": 2.680896908270975,
+          "answer_bytes": 2487,
+          "answer_tokens": 1603,
+          "examples": 20
+        },
+        "ru": {
+          "bpb": 2.514586967460482,
+          "answer_bytes": 2878,
+          "answer_tokens": 1516,
+          "examples": 20
+        }
+      },
+      "seconds": 4.457656199999974
+    },
+    {
+      "step": 120,
+      "loss": 0.0775926411151886,
+      "text": {
+        "en": {
+          "bpb": 2.654903061781654,
+          "answer_bytes": 2487,
+          "answer_tokens": 1603,
+          "examples": 20
+        },
+        "ru": {
+          "bpb": 2.510731391313542,
+          "answer_bytes": 2878,
+          "answer_tokens": 1516,
+          "examples": 20
+        }
+      },
+      "seconds": 98.33194630000003
+    },
+    {
+      "step": 240,
+      "loss": 0.14494332671165466,
+      "text": {
+        "en": {
+          "bpb": 2.6370470255006695,
+          "answer_bytes": 2487,
+          "answer_tokens": 1603,
+          "examples": 20
+        },
+        "ru": {
+          "bpb": 2.493269689441373,
+          "answer_bytes": 2878,
+          "answer_tokens": 1516,
+          "examples": 20
+        }
+      },
+      "seconds": 193.0411916999999
+    },
+    {
+      "step": 360,
+      "loss": 0.0741719901561737,
+      "text": {
+        "en": {
+          "bpb": 2.578217186357747,
+          "answer_bytes": 2487,
+          "answer_tokens": 1603,
+          "examples": 20
+        },
+        "ru": {
+          "bpb": 2.3878721543388783,
+          "answer_bytes": 2878,
+          "answer_tokens": 1516,
+          "examples": 20
+        }
+      },
+      "seconds": 289.6534558999999
+    }
+  ],
+  "training_samples": {
+    "school/algebra": 237,
+    "school/arithmetic": 232,
+    "school/word": 232,
+    "math/tensorov": 146,
+    "math/gsm8k": 178,
+    "math/other": 156,
+    "school/physics": 259,
+    "en/other": 140,
+    "en/tensorov": 100,
+    "arithmetic/other": 480,
+    "ru/tensorov": 111,
+    "ru/other": 129,
+    "code/tensorov": 107,
+    "code/other": 133,
+    "logic/other": 139,
+    "logic/tensorov": 101
+  },
+  "before_text": {
+    "en": {
+      "bpb": 2.6827438273999427,
+      "answer_bytes": 2487,
+      "answer_tokens": 1603,
+      "examples": 20
+    },
+    "ru": {
+      "bpb": 2.5055055052106847,
+      "answer_bytes": 2878,
+      "answer_tokens": 1516,
+      "examples": 20
+    }
+  },
+  "after_text": {
+    "en": {
+      "bpb": 2.578217186357747,
+      "answer_bytes": 2487,
+      "answer_tokens": 1603,
+      "examples": 20
+    },
+    "ru": {
+      "bpb": 2.3878721543388783,
+      "answer_bytes": 2878,
+      "answer_tokens": 1516,
+      "examples": 20
+    }
+  },
+  "before_exam": {
+    "math": {
+      "correct": 0,
+      "total": 18,
+      "languages": {
+        "ru": {
+          "correct": 0,
+          "total": 9
+        },
+        "en": {
+          "correct": 0,
+          "total": 9
+        }
+      }
+    },
+    "logic": {
+      "correct": 11,
+      "total": 18,
+      "languages": {
+        "ru": {
+          "correct": 5,
+          "total": 9
+        },
+        "en": {
+          "correct": 6,
+          "total": 9
+        }
+      }
+    },
+    "code": {
+      "correct": 5,
+      "total": 18,
+      "languages": {
+        "ru": {
+          "correct": 1,
+          "total": 9
+        },
+        "en": {
+          "correct": 4,
+          "total": 9
+        }
+      }
+    },
+    "gsm8k": {
+      "correct": 0,
+      "total": 24,
+      "languages": {
+        "en": {
+          "correct": 0,
+          "total": 24
+        }
+      }
+    },
+    "arithmetic": {
+      "correct": 3,
+      "total": 32,
+      "languages": {
+        "en": {
+          "correct": 2,
+          "total": 13
+        },
+        "ru": {
+          "correct": 1,
+          "total": 19
+        }
+      }
+    },
+    "school_arithmetic": {
+      "correct": 1,
+      "total": 24,
+      "languages": {
+        "en": {
+          "correct": 1,
+          "total": 12
+        },
+        "ru": {
+          "correct": 0,
+          "total": 12
+        }
+      }
+    },
+    "school_algebra": {
+      "correct": 0,
+      "total": 24,
+      "languages": {
+        "en": {
+          "correct": 0,
+          "total": 12
+        },
+        "ru": {
+          "correct": 0,
+          "total": 12
+        }
+      }
+    },
+    "school_physics": {
+      "correct": 0,
+      "total": 24,
+      "languages": {
+        "en": {
+          "correct": 0,
+          "total": 12
+        },
+        "ru": {
+          "correct": 0,
+          "total": 12
+        }
+      }
+    },
+    "school_word": {
+      "correct": 1,
+      "total": 24,
+      "languages": {
+        "en": {
+          "correct": 1,
+          "total": 12
+        },
+        "ru": {
+          "correct": 0,
+          "total": 12
+        }
+      }
+    }
+  },
+  "after_exam": {
+    "math": {
+      "correct": 0,
+      "total": 18,
+      "languages": {
+        "ru": {
+          "correct": 0,
+          "total": 9
+        },
+        "en": {
+          "correct": 0,
+          "total": 9
+        }
+      }
+    },
+    "logic": {
+      "correct": 6,
+      "total": 18,
+      "languages": {
+        "ru": {
+          "correct": 3,
+          "total": 9
+        },
+        "en": {
+          "correct": 3,
+          "total": 9
+        }
+      }
+    },
+    "code": {
+      "correct": 13,
+      "total": 18,
+      "languages": {
+        "ru": {
+          "correct": 6,
+          "total": 9
+        },
+        "en": {
+          "correct": 7,
+          "total": 9
+        }
+      }
+    },
+    "gsm8k": {
+      "correct": 1,
+      "total": 24,
+      "languages": {
+        "en": {
+          "correct": 1,
+          "total": 24
+        }
+      }
+    },
+    "arithmetic": {
+      "correct": 4,
+      "total": 32,
+      "languages": {
+        "en": {
+          "correct": 2,
+          "total": 13
+        },
+        "ru": {
+          "correct": 2,
+          "total": 19
+        }
+      }
+    },
+    "school_arithmetic": {
+      "correct": 2,
+      "total": 24,
+      "languages": {
+        "en": {
+          "correct": 1,
+          "total": 12
+        },
+        "ru": {
+          "correct": 1,
+          "total": 12
+        }
+      }
+    },
+    "school_algebra": {
+      "correct": 0,
+      "total": 24,
+      "languages": {
+        "en": {
+          "correct": 0,
+          "total": 12
+        },
+        "ru": {
+          "correct": 0,
+          "total": 12
+        }
+      }
+    },
+    "school_physics": {
+      "correct": 0,
+      "total": 24,
+      "languages": {
+        "en": {
+          "correct": 0,
+          "total": 12
+        },
+        "ru": {
+          "correct": 0,
+          "total": 12
+        }
+      }
+    },
+    "school_word": {
+      "correct": 0,
+      "total": 24,
+      "languages": {
+        "en": {
+          "correct": 0,
+          "total": 12
+        },
+        "ru": {
+          "correct": 0,
+          "total": 12
+        }
+      }
+    }
+  },
+  "verification": {
+    "device": "NVIDIA GeForce GTX 1650 (4 GiB)",
+    "route_balance_excluded_padding": false,
+    "specialist": {
+      "arithmetic": {
+        "correct": 180,
+        "total": 180
+      },
+      "algebra": {
+        "correct": 306,
+        "total": 306
+      },
+      "physics": {
+        "correct": 42,
+        "total": 42
+      },
+      "word": {
+        "correct": 150,
+        "total": 150
+      }
+    },
+    "decode_cpu": {
+      "processor": "Intel Core i5-10400F",
+      "torch": "2.6.0+cu124",
+      "threads": 2,
+      "checkpoint": "shrf_tensorov_math/model.pt",
+      "prompts": 24,
+      "limit_new_tokens": 40,
+      "seconds_by_batch_size": {
+        "1": [
+          10.46604920000027,
+          9.484628900000189
+        ],
+        "12": [
+          4.101776800000152,
+          3.920886899999914
+        ]
+      },
+      "speedup": 2.486789780307044,
+      "outputs_match": true,
+      "concurrent_cuda_training": true
+    }
+  }
+}

@@ -13,7 +13,9 @@ records its host path and database identity.
 
 Replaying identical observations and route weights is idempotent in the
 archive. A conflicting payload, route, or omitted prior observation raises
-`TapeConflictError`. Inserts from the conflicting chunk are rolled back.
+`TapeConflictError`. A failed multi-chunk forward rolls back its archive
+writes and leaves the input recurrent state intact. To provide this behavior,
+archive-backed multi-chunk inference stages the hot moment buffers before committing.
 Restore a matching state or use a separate archive for a divergent stream.
 Positions with no archived write are omitted from the tape.
 Record operations use SQLite savepoints. A caller's outer transaction
@@ -30,7 +32,12 @@ PyTorch validates each input call, projection range and user write weights
 before updating any chunk. The native backend rejects a nonfinite token and
 leaves its history and moments untouched. Native prefill validates all raw
 inputs before decoding. A projection range failure during native prefill
-reports how many earlier tokens were accepted.
+raises `NativePrefillError`, which exposes `accepted_position`,
+`accepted_count` and an independent `partial_output`. Retry only the suffix
+starting at `accepted_position`; reset the stream before replaying the full
+input. The constructor checks size arithmetic and enforces a 512 MiB native
+state limit with fallible allocations. Caller-owned `step_into` and
+`prefill_into` APIs reject overlapping input/output and weight/output buffers.
 
 Rust checks Cholesky pivots before division or square root. If the solve
 fails, the node uses its finite intercept and centered value variance for
@@ -76,6 +83,9 @@ Balancing averages the right-branch probability **per visited node** before
 squaring its deviation from one half. The reduction weights node penalties
 by detached visit masses. Opposite imbalances at different nodes therefore
 contribute separately.
+An explicit `write_weight` mask also weights these visit masses and the
+chunk reduction. Right-padding with weight zero leaves the auxiliary loss
+unchanged. An entirely masked batch has zero routing balance loss.
 
 ## Optional forgetting
 
@@ -110,17 +120,19 @@ on long natural documents.
 
 After the ridge changes, the same width-4096 timing harness measured
 **0.889 ms/token** through the Rust wrapper and **9.360 ms/token** in
-PyTorch. Maximum absolute output difference was 1.54e-6. GPU prefill at
-4,096 tokens measured about **2,247 tokens/s** versus **2,342 tokens/s**
-in the earlier run with the same settings. These are separate benchmark
-runs on the same device.
+PyTorch over 300 tokens per repeat, using the median of three repeats.
+Maximum absolute output difference was 1.54e-6 over the first 64 token
+outputs checked by the harness. GPU prefill at 4,096 tokens measured about
+**2,247 tokens/s** versus **2,342 tokens/s** in the earlier run with the same
+settings. These are separate benchmark runs on the same device.
 [Current CPU and GPU timing](../results/rust_bench_numerics.json) ·
 [Prefill measurements](../results/prefill_numerics.json)
 
 With the same width-4096 CPU setup and 300 tokens per repeat, the audit
 run measured **0.961 ms/token** for the Rust core through its Python wrapper
-and **9.350 ms/token** for PyTorch. The maximum absolute output difference
-was 1.54e-6.
+and **9.350 ms/token** for PyTorch, using the median of three repeats. The
+maximum absolute output difference was 1.54e-6 over the first 64 token outputs
+checked by the harness.
 [Audit timing data](../results/rust_bench_audit.json)
 
 The opt-in language benchmark `--models hybrid` uses a GQA layer after every

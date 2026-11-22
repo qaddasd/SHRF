@@ -1,5 +1,5 @@
 {
-  "device": "cuda",
+  "device": "cpu",
   "torch": "2.6.0+cu124",
   "config": {
     "d_model": 48,
@@ -26,322 +26,149 @@
     "seed": 0,
     "context_lags": 0,
     "gate_power": 1.0,
-    "coalesce_writes": true
+    "coalesce_writes": true,
+    "decay": 1.0
   },
   "runs": {
     "mqar": {
       "seed": 37,
-      "steps": 160,
-      "batch": 12,
-      "seconds": 6.243,
+      "steps": 2,
+      "batch": 2,
+      "seconds": 0.24,
       "chance": 0.0625,
       "oracle_writes": false,
       "curve": [
         {
           "step": 1,
-          "acc": 0.0625,
-          "loss": 3.7219507694244385
+          "acc": 0.125,
+          "loss": 3.693406581878662
         },
         {
-          "step": 40,
-          "acc": 0.9583333730697632,
-          "loss": 0.5600024461746216
-        },
-        {
-          "step": 80,
-          "acc": 1.0,
-          "loss": 0.04041462019085884
-        },
-        {
-          "step": 120,
-          "acc": 1.0,
-          "loss": 0.01559935137629509
-        },
-        {
-          "step": 160,
-          "acc": 1.0,
-          "loss": 0.00903694611042738
+          "step": 2,
+          "acc": 0.0,
+          "loss": 3.7344515323638916
         }
       ],
       "eval": {
-        "accuracy": 1.0,
+        "accuracy": 0.0332,
         "targets": 512,
-        "loss": 0.00949
+        "loss": 3.7268
       },
       "query_only": {
-        "accuracy": 0.02344,
+        "accuracy": 0.01562,
         "targets": 512,
-        "loss": 4.32033
+        "loss": 3.82943
       }
     },
     "semantic_alias": {
       "seed": 37,
-      "steps": 160,
-      "batch": 12,
-      "seconds": 5.594,
+      "steps": 2,
+      "batch": 2,
+      "seconds": 0.06,
       "chance": 0.0625,
       "oracle_writes": false,
       "curve": [
         {
           "step": 1,
-          "acc": 0.0625,
-          "loss": 4.7181010246276855
+          "acc": 0.0,
+          "loss": 4.37782621383667
         },
         {
-          "step": 40,
-          "acc": 0.9375,
-          "loss": 0.8707735538482666
-        },
-        {
-          "step": 80,
-          "acc": 1.0,
-          "loss": 0.04642307385802269
-        },
-        {
-          "step": 120,
-          "acc": 1.0,
-          "loss": 0.016842639073729515
-        },
-        {
-          "step": 160,
-          "acc": 1.0,
-          "loss": 0.010354101657867432
+          "step": 2,
+          "acc": 0.0,
+          "loss": 4.5578718185424805
         }
       ],
       "eval": {
-        "accuracy": 1.0,
+        "accuracy": 0.0293,
         "targets": 512,
-        "loss": 0.01047
+        "loss": 4.62053
       },
       "query_only": {
-        "accuracy": 0.07617,
+        "accuracy": 0.02539,
         "targets": 512,
-        "loss": 3.9764
+        "loss": 4.72423
       }
     },
     "induction_span": {
       "seed": 37,
-      "steps": 160,
-      "batch": 12,
-      "seconds": 5.598,
+      "steps": 2,
+      "batch": 2,
+      "seconds": 0.064,
       "chance": 0.03125,
       "oracle_writes": false,
       "curve": [
         {
           "step": 1,
-          "acc": 0.02777777798473835,
-          "loss": 3.955223560333252
+          "acc": 0.0,
+          "loss": 4.148147106170654
         },
         {
-          "step": 40,
-          "acc": 0.8333333134651184,
-          "loss": 1.4900803565979004
-        },
-        {
-          "step": 80,
-          "acc": 1.0,
-          "loss": 0.16676460206508636
-        },
-        {
-          "step": 120,
-          "acc": 1.0,
-          "loss": 0.04403797909617424
-        },
-        {
-          "step": 160,
-          "acc": 1.0,
-          "loss": 0.023028342053294182
+          "step": 2,
+          "acc": 0.0,
+          "loss": 3.9194514751434326
         }
       ],
       "eval": {
-        "accuracy": 1.0,
+        "accuracy": 0.03906,
         "targets": 384,
-        "loss": 0.02253
+        "loss": 3.8193
       },
       "query_only": {
-        "accuracy": 0.03646,
+        "accuracy": 0.01302,
         "targets": 384,
-        "loss": 4.89646
+        "loss": 3.93535
       },
       "rollout": {
-        "accuracy": 1.0,
+        "accuracy": 0.02344,
         "targets": 384,
-        "exact_span": 1.0
+        "exact_span": 0.0
       }
     },
     "dense_cluster": {
       "seed": 37,
-      "steps": 160,
-      "batch": 12,
-      "seconds": 5.893,
+      "steps": 2,
+      "batch": 2,
+      "seconds": 0.072,
       "chance": 0.0625,
       "oracle_writes": false,
       "curve": [
         {
           "step": 1,
           "acc": 0.0,
-          "loss": 3.799581527709961
+          "loss": 3.369013786315918
         },
         {
-          "step": 40,
-          "acc": 0.9166666865348816,
-          "loss": 0.8006587624549866
-        },
-        {
-          "step": 80,
-          "acc": 1.0,
-          "loss": 0.028875170275568962
-        },
-        {
-          "step": 120,
-          "acc": 1.0,
-          "loss": 0.008899152278900146
-        },
-        {
-          "step": 160,
-          "acc": 1.0,
-          "loss": 0.006662879604846239
+          "step": 2,
+          "acc": 0.0,
+          "loss": 3.414501190185547
         }
       ],
       "eval": {
-        "accuracy": 1.0,
+        "accuracy": 0.05273,
         "targets": 512,
-        "loss": 0.00604
+        "loss": 3.58248
       },
       "query_only": {
         "accuracy": 0.05078,
         "targets": 512,
-        "loss": 4.60184
+        "loss": 3.58199
       },
       "stress": {
         "4": {
-          "accuracy": 1.0,
+          "accuracy": 0.0918,
           "targets": 512,
-          "loss": 0.00499
+          "loss": 3.50044
         },
         "12": {
-          "accuracy": 1.0,
+          "accuracy": 0.05664,
           "targets": 512,
-          "loss": 0.01139
+          "loss": 3.53312
         },
         "20": {
-          "accuracy": 0.98633,
+          "accuracy": 0.08008,
           "targets": 512,
-          "loss": 0.08109
-        }
-      }
-    },
-    "needle": {
-      "seed": 37,
-      "steps": 160,
-      "batch": 12,
-      "seconds": 14.691,
-      "chance": 0.0625,
-      "oracle_writes": false,
-      "curve": [
-        {
-          "step": 1,
-          "acc": 0.0,
-          "loss": 4.2941975593566895
-        },
-        {
-          "step": 40,
-          "acc": 0.4166666865348816,
-          "loss": 2.213958263397217
-        },
-        {
-          "step": 80,
-          "acc": 0.9166666865348816,
-          "loss": 0.46975675225257874
-        },
-        {
-          "step": 120,
-          "acc": 1.0,
-          "loss": 0.05867095664143562
-        },
-        {
-          "step": 160,
-          "acc": 1.0,
-          "loss": 0.021574193611741066
-        }
-      ],
-      "eval": {
-        "accuracy": 1.0,
-        "targets": 128,
-        "loss": 0.02118
-      },
-      "query_only": {
-        "accuracy": 0.07031,
-        "targets": 128,
-        "loss": 4.06377
-      },
-      "distance": {
-        "512@0.05": {
-          "accuracy": 1.0,
-          "targets": 16,
-          "loss": 0.02879
-        },
-        "512@0.5": {
-          "accuracy": 1.0,
-          "targets": 16,
-          "loss": 0.02787
-        },
-        "512@0.95": {
-          "accuracy": 1.0,
-          "targets": 16,
-          "loss": 0.02812
-        },
-        "2048@0.05": {
-          "accuracy": 1.0,
-          "targets": 16,
-          "loss": 0.02682
-        },
-        "2048@0.5": {
-          "accuracy": 1.0,
-          "targets": 16,
-          "loss": 0.02666
-        },
-        "2048@0.95": {
-          "accuracy": 1.0,
-          "targets": 16,
-          "loss": 0.02723
-        },
-        "8192@0.05": {
-          "accuracy": 1.0,
-          "targets": 16,
-          "loss": 0.02054
-        },
-        "8192@0.5": {
-          "accuracy": 1.0,
-          "targets": 16,
-          "loss": 0.02054
-        },
-        "8192@0.95": {
-          "accuracy": 1.0,
-          "targets": 16,
-          "loss": 0.02054
-        }
-      },
-      "decoys": {
-        "0.0": {
-          "accuracy": 1.0,
-          "targets": 32,
-          "loss": 0.02843
-        },
-        "0.01": {
-          "accuracy": 1.0,
-          "targets": 32,
-          "loss": 0.03452
-        },
-        "0.05": {
-          "accuracy": 1.0,
-          "targets": 32,
-          "loss": 0.04805
-        },
-        "0.25": {
-          "accuracy": 1.0,
-          "targets": 32,
-          "loss": 0.0817
+          "loss": 3.53866
         }
       }
     }

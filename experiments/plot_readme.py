@@ -1,5 +1,6 @@
 """Generate the README benchmark figure from the published experiment JSON."""
 import json
+from math import log10
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -52,6 +53,55 @@ def panel(draw, left, kicker, title, subtitle, entries, summary):
     text(left+21, 324, summary, 13, True, MUTED)
 
 
+def memory_figure(memory, compact, output):
+    width, height = 860, 412
+    left, right, top, bottom = 108, 789, 127, 326
+    rows = memory["contexts"]
+    contexts = [row["tokens"] for row in rows]
+    gqa = [row["gqa8"]["kv_bytes"] / 1e9 for row in rows]
+    image = Image.new("RGB", (width*SCALE, height*SCALE), BACKGROUND)
+    draw = ImageDraw.Draw(image)
+
+    def text(x, y, value, size, *, bold=False, color=INK, anchor="lt"):
+        draw.text((x*SCALE, y*SCALE), value, font=font(size, bold), fill=color, anchor=anchor)
+
+    def y_coord(gigabytes):
+        return bottom-(log10(gigabytes)+1)*(bottom-top)/5
+
+    def x_coord(tokens):
+        ratio = log10(tokens/contexts[0])/log10(contexts[-1]/contexts[0])
+        return left+ratio*(right-left)
+
+    text(28, 24, "Modeled resident memory by context length", 27, bold=True)
+    text(28, 62, "Batch 1 · width 4,096 · 32 layers · log–log axes", 15, color=MUTED)
+    text(28, 103, "GB", 13, bold=True, color=MUTED)
+    text(514, 103, "●  GQA-8 FP16", 14, bold=True, color=MUTED)
+    text(654, 103, "●  Compact SHRF FP32", 14, bold=True, color=SHRF)
+    for value in (.1, 1, 10, 100, 1000, 10_000):
+        y = y_coord(value)
+        draw.line((left*SCALE, y*SCALE, right*SCALE, y*SCALE), fill="#d5e0ed", width=SCALE)
+        text(left-12, y, f"{value:g}", 13, color=MUTED, anchor="rm")
+
+    for tokens in contexts:
+        x = x_coord(tokens)
+        label = f"{tokens/1e6:g}M" if tokens >= 1_000_000 else f"{tokens/1000:g}k"
+        text(x, bottom+13, label, 13, color=MUTED, anchor="mt")
+
+    for values, color, label_offset, anchor in ((gqa, MUTED, -10, "mb"),
+                                                ([compact]*len(rows), SHRF, 10, "mt")):
+        points = [(x_coord(tokens)*SCALE, y_coord(value)*SCALE)
+                  for tokens, value in zip(contexts, values, strict=True)]
+        draw.line(points, fill=color, width=3*SCALE)
+        for (x, y), value in zip(points, values, strict=True):
+            radius = 4*SCALE
+            draw.ellipse((x-radius, y-radius, x+radius, y+radius), fill=color)
+            text(x/SCALE, y/SCALE+label_offset, f"{value:,.3f}", 12, bold=True, color=color, anchor=anchor)
+
+    text(28, 378, "Storage model for fixed SHRF depth. Model weights and the SQLite archive are excluded.",
+         15, color=MUTED)
+    image.resize((width, height), Image.Resampling.LANCZOS).save(output, optimize=True)
+
+
 def main():
     memory = result("complexity")
     reference = next(row for row in memory["contexts"] if row["tokens"] == 128_000)
@@ -83,6 +133,7 @@ def main():
     output = ROOT / "docs" / "assets" / "benchmarks.png"
     output.parent.mkdir(parents=True, exist_ok=True)
     image.resize((1140, 380), Image.Resampling.LANCZOS).save(output, optimize=True)
+    memory_figure(memory, compact, output.with_name("resident-memory.png"))
 
 
 if __name__ == "__main__":

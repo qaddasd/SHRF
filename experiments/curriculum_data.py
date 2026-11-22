@@ -6,6 +6,7 @@ import json
 import random
 import re
 from dataclasses import dataclass
+from itertools import pairwise
 
 
 @dataclass(frozen=True)
@@ -107,19 +108,76 @@ def public_examples(directory, dolly_file):
         yield Exercise("writing_en", row["instruction"].strip(), row["response"].strip(), "Dolly")
 
 
+def render_dialogue(messages):
+    """Render root-to-leaf context without dropping earlier turns."""
+    rendered = []
+    for message in messages:
+        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
+            return None
+        role = message.get("role")
+        if role not in {"system", "user", "prompter", "assistant"}:
+            return None
+        content = message["content"].strip()
+        if len(messages) == 1 and role in {"user", "prompter"}:
+            return content
+        label = "User" if role == "prompter" else role.capitalize()
+        rendered.append(f"{label}: {content}")
+    return "\n\n".join(rendered)
+
+
 def openassistant_examples(path):
-    with gzip.open(path, "rt", encoding="utf-8") as stream:
-        rows = (json.loads(line) for line in stream)
-        by_id = {r["message_id"]: r for r in rows
-                 if r["lang"] in {"en", "ru"} and not r["deleted"] and not r.get("synthetic")}
+    def messages():
+        if path.suffix == ".parquet":
+            import pyarrow.parquet as pq
+
+            for batch in pq.ParquetFile(path).iter_batches():
+                yield from batch.to_pylist()
+        else:
+            with gzip.open(path, "rt", encoding="utf-8") as stream:
+                yield from (json.loads(line) for line in stream)
+
+    by_id = {row["message_id"]: row for row in messages()}
+
+    def eligible(row):
+        return (row.get("lang") in {"en", "ru"} and not row.get("deleted")
+                and not row.get("synthetic") and isinstance(row.get("text"), str))
+
     for row in by_id.values():
         parent = by_id.get(row.get("parent_id"))
-        if (row["role"] != "assistant" or row.get("rank") != 0 or parent is None
-                or parent["role"] != "prompter" or parent["lang"] != row["lang"]):
+        if (not eligible(row) or row.get("role") != "assistant" or row.get("rank") != 0
+                or parent is None or parent.get("role") != "prompter"
+                or parent.get("lang") != row.get("lang")):
             continue
         lang = row["lang"]
-        yield Exercise(f"writing_{lang}", parent["text"].strip(), row["text"].strip(),
-                       f"OpenAssistant-{lang}")
+        ancestors = []
+        seen = {row["message_id"]}
+        cursor = parent
+        complete_chain = True
+        while cursor is not None:
+            message_id = cursor.get("message_id")
+            if (message_id in seen or not eligible(cursor) or cursor.get("lang") != lang):
+                break
+            seen.add(message_id)
+            ancestors.append(cursor)
+            parent_id = cursor.get("parent_id")
+            if parent_id is None:
+                cursor = None
+            else:
+                cursor = by_id.get(parent_id)
+                if cursor is None:
+                    complete_chain = False
+                    break
+        if cursor is not None or not complete_chain:
+            continue
+        ancestors.reverse()
+        if (ancestors[0].get("role") != "prompter"
+                or any(a.get("role") == b.get("role") for a, b in pairwise(ancestors))):
+            continue
+        prompt = render_dialogue([
+            {"role": message["role"], "content": message["text"]} for message in ancestors
+        ])
+        if prompt is not None:
+            yield Exercise(f"writing_{lang}", prompt, row["text"].strip(), f"OpenAssistant-{lang}")
 
 
 def teacher_examples(path):

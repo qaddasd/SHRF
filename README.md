@@ -12,8 +12,19 @@ inference. The Rust backend implements the full unconsolidated CPU decoder.
 - [Measured results and failure modes](RESULTS.md)
 - [Reproduction commands](docs/REPRODUCING.md)
 - [Hardening, checkpointing, and decay](docs/HARDENING.md)
+- [SHRF 100M training and checkpoints](docs/SHRF_100M.md)
+- [SHRF expansion and remote teacher distillation](docs/DISTILLATION.md)
 
 ## Architecture
+
+![SHRF Vision decoder architecture showing text embeddings and a 64-position image prefix entering recurrent SHRF blocks](docs/assets/architecture.svg)
+
+The text decoder uses tied input embeddings and output weights. SHRF Vision
+prepends 64 vectors from a CNN to the embedded text, processes both through
+the same decoder blocks, and predicts only text tokens. Each block combines
+forest memory and a local causal mixer, followed by a SwiGLU feed-forward layer.
+
+### Causal forest memory
 
 ```mermaid
 flowchart TD
@@ -36,6 +47,21 @@ allocations, with indexed recovery from the optional SQLite tape.
 
 ## Language model checkpoints
 
+**SHRF 100M** is a separate decoder with 100,364,660 trainable parameters,
+14 SHRF blocks, a width of 1,024, and tied token embeddings. The short
+instruction-tuning pilots and their resume commands are documented in the
+[100M training guide](docs/SHRF_100M.md). The direct-answer 100M checkpoint
+scored **0/64** on its recorded GSM8K diagnostic.
+
+**SHRF Vision** has **499,762,740 parameters** including its CNN encoder and
+learned image positions. It starts from SHRF 100M weights, widens the FFNs,
+and uses supervised data with verified demonstrations from LFM3-Omni-2B.
+The two-update smoke test completed. A subsequent Colab trial logged 50 of
+the planned 10,000 updates and stopped when its GPU session disconnected.
+The last verified persistent resume checkpoint is at update 5. GSM8K and
+ChartQA comparisons against the teachers remain open. See the
+[distillation guide and run status](docs/DISTILLATION.md).
+
 The reasoning decoder has four SHRF layers, a local causal mixer, 469,560
 parameters, and a 2,048-token vocabulary with byte fallback. It supports
 English and Russian prompts and saves its vocabulary in the checkpoint.
@@ -47,6 +73,8 @@ English and Russian prompts and saves its vocabulary in the checkpoint.
 | Distilled 960 | The STEM mixture plus short samples from five instruction datasets | `checkpoints/shrf_distilled/best.pt` |
 | Tensorov RU–EN | Tensorov SFT Core, OpenAssistant, and checked math, logic, and Python exercises | `checkpoints/shrf_tensorov_reasoning_v2/model.pt` |
 | Tensorov Math | 300 more steps from Tensorov RU–EN, with additional arithmetic and GSM8K train examples | `checkpoints/shrf_tensorov_math/model.pt` |
+| Tensorov School | 360 more steps mixing bilingual school exercises with Tensorov, GSM8K train, dialogue, logic and code | `checkpoints/shrf_tensorov_school/model.pt` |
+| Tensorov Replay | 120 more steps from Tensorov School with more logic and Python practice | `checkpoints/shrf_tensorov_replay/model.pt` |
 
 The math run's data pool includes 4,429 Tensorov examples, 1,301 OpenAssistant
 exchanges, 6,756 synthetic reasoning cases, 1,048 additional bilingual
@@ -55,8 +83,8 @@ answers are long enough that training uses a prefix of the answer and
 omits its end marker. See the [dataset and training guide](docs/REASONING.md).
 
 ```console
-python -m experiments.reasoning generate --checkpoint checkpoints/shrf_tensorov_math/model.pt --prompt "Compute 30 / 5."
-python -m experiments.reasoning generate --checkpoint checkpoints/shrf_tensorov_math/model.pt --arithmetic checkpoints/shrf_digit_arithmetic/digit_cell.pt --prompt "Solve 7x + 11 = 74. Give a number."
+python -m experiments.reasoning generate --checkpoint checkpoints/shrf_tensorov_replay/model.pt --prompt "Compute 30 / 5."
+python -m experiments.reasoning generate --checkpoint checkpoints/shrf_tensorov_replay/model.pt --arithmetic checkpoints/shrf_digit_arithmetic/digit_cell.pt --prompt "Solve 7x + 11 = 74. Give a number."
 ```
 
 The second command uses the optional certified digit module for supported
@@ -66,7 +94,7 @@ module disabled.
 
 ### Mathematics fine-tuning results
 
-| Held-out evaluation | Tensorov RU–EN | Tensorov Math |
+| Recorded diagnostic | Tensorov RU–EN | Tensorov Math |
 |---|---:|---:|
 | Short integer arithmetic | 2/32 | 3/32 |
 | Linear equations and equal-group problems | 0/18 | 0/18 |
@@ -83,15 +111,46 @@ improved arithmetic by one prompt and reduced pass rates on logic and Python.
 The [raw results](results/tensorov_math.json) include the training mixture
 and scores by operation.
 
+### Bilingual school and Replay diagnostics
+
+The decoder trained on four new exercise families with the same 469,560
+parameters. The generated exams reserve operand tuples in both languages.
+English and Russian bits per byte are measured on 20 reference responses each.
+The same small evaluations are reused across Math, School, and Replay.
+
+| Reused evaluation diagnostic | Tensorov Math | Tensorov School | Tensorov Replay |
+|---|---:|---:|---:|
+| Short integer arithmetic | 3/32 | 4/32 | 4/32 |
+| Linear equations and equal-group problems | 0/18 | 0/18 | 0/18 |
+| GSM8K word problems | 0/24 | 1/24 | 1/24 |
+| Two-step arithmetic | 1/24 | 2/24 | 3/24 |
+| Signed linear equations | 0/24 | 0/24 | 0/24 |
+| Newton's second law | 0/24 | 0/24 | 0/24 |
+| Equal-group word problems | 1/24 | 0/24 | 0/24 |
+| Logic | 11/18 | 6/18 | 15/18 |
+| Simple Python functions | 5/18 | 13/18 | 16/18 |
+| English, bits per UTF-8 byte ↓ | 2.68 | 2.58 | 2.53 |
+| Russian, bits per UTF-8 byte ↓ | 2.51 | 2.39 | 2.19 |
+
+The optional digit module solved 678/678 structured prompts across the four
+new templates. The table measures the decoder with the module disabled. The
+logic score after School informed the Replay sampling schedule, and Replay was
+scored on the same evaluation as School. **Replay is therefore a test-selected
+development diagnostic, not an independent held-out result.** A new frozen
+exam is required for an independent final evaluation.
+[School run](results/tensorov_school.json) and [Replay run](results/tensorov_replay.json).
+
 ## Benchmark snapshot
 
 ![SHRF benchmark charts for modeled memory, measured GPU prefill, and synthetic recall](docs/assets/benchmarks.png)
+
+![Log-log chart of calculated resident state at 128k, 1M, and 10M tokens for GQA-8 and compact SHRF](docs/assets/resident-memory.png)
 
 | Experiment | Outcome |
 |---|---|
 | Modeled state, width 4096, 32 layers, 128k tokens | Compact SHRF uses **0.512 GB** of FP32 resident state versus **16.78 GB** for the FP16 GQA-8 KV cache. The cold archive is separate. |
 | GPU prefill, one width-512 layer, 4096 tokens | **2,342 tokens/s** versus **1,844 tokens/s** for the prior SHRF implementation on a GTX 1650. |
-| CPU decode, one width-4096 layer | **1.13 ms/token** in Rust and **10.56 ms/token** in PyTorch on an Intel i5-10400F. |
+| CPU decode, one width-4096 layer, 300 tokens × 3 repeats | **0.961 ms/token** in Rust and **9.350 ms/token** in PyTorch on the recorded i5-10400F harness ([raw audit JSON](results/rust_bench_audit.json); its CPU metadata is `null`). |
 | Random-payload recall, 512 tokens | Gated SHRF recovered **128/128** payloads. The local-only control recovered **8/128**. |
 | Rust streaming probe, one million tokens | **2/2** synthetic payloads recovered with distinct filler and fact vocabularies. |
 
@@ -107,16 +166,20 @@ Python 3.10+, PyTorch 2.6+, NumPy. CUDA is optional. The Rust crate has no exter
 dependencies and can be built for Windows, Linux, or macOS.
 
 ```console
-python -m pip install -r requirements.txt
-python -m pip install pytest
-cargo build --release --manifest-path rust/shrf-core/Cargo.toml
-cargo test --manifest-path rust/shrf-core/Cargo.toml
+python -m pip install -e ".[test]"
 python -m pytest -q
 python -m experiments.demo
 ```
 
-The native parity test runs after building the shared library. See
-[Reproduction commands](docs/REPRODUCING.md) for the research benchmarks.
+Build the optional native decoder and check cross-backend parity with Rust.
+
+```console
+cargo build --release --locked --manifest-path rust/shrf-core/Cargo.toml
+cargo test --locked --manifest-path rust/shrf-core/Cargo.toml
+python -m pytest -q tests/test_native.py
+```
+
+See [reproduction commands](docs/REPRODUCING.md) for the research benchmarks.
 
 ### Train a small SHRF language model
 
@@ -181,6 +244,10 @@ with RustSHRF(layer) as decoder:
 | [results/](results/) | Raw experiment and comparison data |
 | [tests/](tests/) | Causality, gradients, archive, and cross-backend checks |
 
+The [audit and roadmap](SHRF_CRITICAL_AUDIT_AND_ROADMAP.md) tracks research
+limitations and engineering work. Historical scores and new benchmark runs
+are documented in [RESULTS.md](RESULTS.md).
+
 The layer returns [batch, time, d_model] and a mutable per-sequence state. Start
 each independent sequence with a fresh state. Read and write weights represent
 the current model parameters, so after changing projections or split parameters,
@@ -199,6 +266,11 @@ local_rank=32, memory_gate_bias=-3.0)` with `cfg.context_lags=2`.
 The block returns a paired state for the forest and local path. The standalone
 forest's native backend accepts contextual keys, the powered write gate and
 chunked recurrent prefill. Build the current native library before running it.
+
+For `SHRFDecoder`, wrap the states returned by prefill in
+`shrf.cache.RecurrentCache`. Passing the cache to the decoder advances both its
+memory and local history. `fork()`, `reorder()` and `rollback()` copy the full
+state, including attached archives.
 
 ## Practical starting points
 

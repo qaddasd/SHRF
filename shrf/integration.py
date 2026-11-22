@@ -42,15 +42,30 @@ class CausalLocalMixer(nn.Module):
         self.expand = nn.Linear(rank, width, bias=False)
         self.taps = nn.Parameter(torch.zeros(lags, rank))
 
-    def forward(self, x, state=None):
+    def forward(self, x, state=None, *, valid_mask=None):
         raw = self.reduce(x)
         if state is None:
             state = raw.new_zeros((x.shape[0], self.lags, raw.shape[-1]))
-        past = torch.cat((state, raw), dim=1)
-        mixed = torch.zeros_like(raw)
-        for lag, tap in enumerate(self.taps.to(raw.dtype), start=1):
-            mixed = mixed + past[:, self.lags-lag:self.lags-lag+x.shape[1]] * tap
-        return self.expand(mixed), past[:, -self.lags:].clone()
+        if valid_mask is None or bool(valid_mask.all()):
+            past = torch.cat((state, raw), dim=1)
+            mixed = torch.zeros_like(raw)
+            for lag, tap in enumerate(self.taps.to(raw.dtype), start=1):
+                mixed = mixed + past[:, self.lags-lag:self.lags-lag+x.shape[1]] * tap
+            return self.expand(mixed), past[:, -self.lags:].clone()
+
+        # Masked positions are bubbles: they emit no local contribution to
+        # subsequent tokens and leave both the inputs and clock of the FIR fixed.
+        columns = []
+        history = state
+        for index in range(x.shape[1]):
+            column = raw.new_zeros((x.shape[0], raw.shape[-1]))
+            for lag, tap in enumerate(self.taps.to(raw.dtype), start=1):
+                column = column + history[:, self.lags-lag] * tap
+            columns.append(column)
+            shifted = torch.cat((history[:, 1:], raw[:, index:index+1]), dim=1)
+            history = torch.where(valid_mask[:, index, None, None], shifted, history)
+        mixed = torch.stack(columns, dim=1) if columns else raw
+        return self.expand(mixed), history.clone()
 
 
 def memory_output_gate(width, bias):
@@ -76,17 +91,23 @@ class LlamaSHRFBlock(nn.Module):
         self.ln2 = RMSNorm(d)
         self.mlp = SwiGLU(d, mlp_hidden or int(2.7 * d))
 
-    def forward(self, x, state=None, *, write_weight=None):
+    def forward(self, x, state=None, *, write_weight=None, valid_mask=None):
+        if valid_mask is not None:
+            if valid_mask.shape != x.shape[:2]:
+                raise ValueError("Expected valid_mask with shape [batch, time]")
+            if valid_mask.dtype != torch.bool and not bool(((valid_mask == 0) | (valid_mask == 1)).all()):
+                raise ValueError("valid_mask must contain only booleans or 0/1 values")
+            valid_mask = valid_mask.to(device=x.device, dtype=torch.bool)
         normalized = self.ln1(x)
         if self.local is None or state is None:
             mem_state, local_state = state, None
         else:
             mem_state, local_state = state
-        h, state = self.mem(normalized, mem_state, write_weight=write_weight)
+        h, state = self.mem(normalized, mem_state, write_weight=write_weight, valid_mask=valid_mask)
         if self.memory_gate is not None:
             h = h * self.memory_gate(normalized).sigmoid()
         if self.local is not None:
-            local, local_state = self.local(normalized, local_state)
+            local, local_state = self.local(normalized, local_state, valid_mask=valid_mask)
             h = h + local
             state = (state, local_state)
         x = x + h

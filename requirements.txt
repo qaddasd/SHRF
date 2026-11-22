@@ -1,2 +1,3 @@
-torch>=2.6
+# Runtime dependencies; use the test/dev extras in pyproject.toml for tooling.
 numpy>=1.26
+torch>=2.6

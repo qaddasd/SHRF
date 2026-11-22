@@ -1,14 +1,21 @@
 # Reproducing SHRF experiments
 
-Run commands from the repository root after installing
-[requirements.txt](../requirements.txt).
+Run commands from the repository root. Install the project and its test
+dependencies, build the native library, then run the complete test suites:
 
 ```console
-cargo build --release --manifest-path rust/shrf-core/Cargo.toml
-python -m unittest discover -s tests -v
+python -m pip install -e ".[test]"
+cargo build --release --locked --manifest-path rust/shrf-core/Cargo.toml
+cargo test --locked --manifest-path rust/shrf-core/Cargo.toml
+python -m pytest
 python -m experiments.demo
 python -m shrf.complexity
 ```
+
+For a strict local parity check, set `SHRF_NATIVE_CI=1` before running the
+Python tests. The CI workflow checks native test collection and skips from
+the JUnit report on Linux, Windows, and macOS. It also builds and checks wheel
+and source distributions outside the checkout.
 
 ## Synthetic recall and ablations
 
@@ -48,12 +55,14 @@ interpreter. The result file records the interpreter version and topic
 split. To retime an earlier checkout, use the same hardware and invoke
 `python -m experiments.bench_stream --source PATH --label v1 --output results/prefill_v1.json`.
 
-## README figure
+## README figures
 
 ```console
 python -m pip install Pillow
 python -m experiments.plot_readme
 ```
 
-The figure reads the checked-in JSON. See [RESULTS.md](../RESULTS.md) for
-the scope and configuration of each benchmark.
+The benchmark and resident-memory figures read the checked-in JSON. See [RESULTS.md](../RESULTS.md)
+for the scope and configuration of each benchmark. The architecture SVG
+follows `SHRFDecoder` in `shrf/decoder.py` and `LlamaSHRFBlock` in
+`shrf/integration.py`.

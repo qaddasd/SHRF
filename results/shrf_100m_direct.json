@@ -1,0 +1,253 @@
+{
+  "metadata": {
+    "architecture": {
+      "width": 1024,
+      "layers": 14,
+      "mlp_hidden": 2176,
+      "context": 256,
+      "vocab_size": 4096
+    },
+    "parameters": 100364660,
+    "corpus": {
+      "format": "shrf-100m-corpus-1",
+      "context": 256,
+      "seed": 42,
+      "sources": {
+        "gsm_train": {
+          "name": "train-00000-of-00001.parquet",
+          "bytes": 2306545
+        },
+        "gsm_test": {
+          "name": "test-00000-of-00001.parquet",
+          "bytes": 419088
+        },
+        "tensorov": {
+          "name": "sft_core_train.parquet",
+          "bytes": 1289909712
+        },
+        "oasst": {
+          "name": "2023-04-12_oasst_ready.messages.jsonl.gz",
+          "bytes": 34196309
+        },
+        "mbpp": {
+          "name": "mbpp.jsonl",
+          "bytes": 99284
+        },
+        "sciq": {
+          "name": "sciq.jsonl",
+          "bytes": 2552
+        }
+      },
+      "vocab_size": 4096,
+      "gsm_answer_weight": 4.0,
+      "train_counts": {
+        "gsm8k": 2849,
+        "tensorov": 181,
+        "oasst-en": 1866,
+        "oasst-ru": 343,
+        "mbpp": 288,
+        "sciq": 13,
+        "verified": 7785,
+        "gsm8k-direct": 6566
+      },
+      "validation_counts": {
+        "gsm8k-test": 32,
+        "gsm8k": 32,
+        "tensorov": 5,
+        "oasst-en": 32,
+        "oasst-ru": 15,
+        "mbpp": 8,
+        "verified": 32,
+        "gsm8k-direct-test": 128
+      },
+      "train_supervised_tokens": 698937
+    },
+    "corpus_sha256": "9dd0942e1b39b6479f6a288e56b314d6fc1cacb0870d88f2f846cad2b00b1773",
+    "seed": 44,
+    "learning_rate": 0.00045,
+    "microbatch": 2,
+    "accumulate": 1,
+    "amp": false,
+    "device": "cpu",
+    "gsm_sampling_weight": 5,
+    "train_last_blocks": 4,
+    "trainable_parameters": 27477976,
+    "parent": {
+      "step": 60,
+      "run": "shrf_100m_gsm"
+    }
+  },
+  "curve": [
+    {
+      "step": 1,
+      "loss": 4.308460712432861,
+      "seconds": 4.860195799999929
+    },
+    {
+      "step": 10,
+      "loss": 2.8946950435638428,
+      "seconds": 80.7202099999995
+    },
+    {
+      "step": 20,
+      "loss": 3.3499033451080322,
+      "seconds": 147.4242473000013
+    },
+    {
+      "step": 30,
+      "loss": 4.053586006164551,
+      "seconds": 219.34218659999897
+    },
+    {
+      "step": 40,
+      "loss": 2.4703118801116943,
+      "seconds": 290.8776900999983
+    },
+    {
+      "step": 50,
+      "loss": 5.370350360870361,
+      "seconds": 366.51003560000026
+    },
+    {
+      "step": 60,
+      "loss": 3.5437839031219482,
+      "seconds": 442.51145729999917
+    },
+    {
+      "step": 70,
+      "loss": 2.5608296394348145,
+      "seconds": 515.8693746999998
+    },
+    {
+      "step": 80,
+      "loss": 3.9830641746520996,
+      "seconds": 588.1932998999982
+    },
+    {
+      "step": 90,
+      "loss": 5.077281951904297,
+      "seconds": 663.5829306999985
+    },
+    {
+      "step": 100,
+      "loss": 3.966130018234253,
+      "seconds": 738.711373099999
+    }
+  ],
+  "samples": {
+    "oasst-en": 17,
+    "mbpp": 9,
+    "gsm8k": 47,
+    "tensorov": 39,
+    "verified": 19,
+    "sciq": 8,
+    "gsm8k-direct": 45,
+    "oasst-ru": 16
+  },
+  "skipped_updates": 0,
+  "before": {
+    "gsm8k-test": {
+      "nll": 3.0492300882826755,
+      "target_tokens": 685,
+      "examples": 8
+    },
+    "gsm8k": {
+      "nll": 3.015160900569249,
+      "target_tokens": 749,
+      "examples": 8
+    },
+    "tensorov": {
+      "nll": 3.8707625910920918,
+      "target_tokens": 636,
+      "examples": 5
+    },
+    "oasst-en": {
+      "nll": 3.8823204832650275,
+      "target_tokens": 915,
+      "examples": 8
+    },
+    "oasst-ru": {
+      "nll": 4.2094399669664275,
+      "target_tokens": 671,
+      "examples": 8
+    },
+    "mbpp": {
+      "nll": 4.906419930129429,
+      "target_tokens": 769,
+      "examples": 8
+    },
+    "verified": {
+      "nll": 3.284781904781566,
+      "target_tokens": 85,
+      "examples": 8
+    },
+    "gsm8k-direct-test": {
+      "nll": 3.3669333457946777,
+      "target_tokens": 34,
+      "examples": 8
+    }
+  },
+  "gsm_generation_before": {
+    "correct": 0,
+    "numeric": 3,
+    "total": 64,
+    "max_new_tokens": 12
+  },
+  "after": {
+    "gsm8k-test": {
+      "nll": 3.022356086229756,
+      "target_tokens": 685,
+      "examples": 8
+    },
+    "gsm8k": {
+      "nll": 2.9561632102895006,
+      "target_tokens": 749,
+      "examples": 8
+    },
+    "tensorov": {
+      "nll": 3.749420597868146,
+      "target_tokens": 636,
+      "examples": 5
+    },
+    "oasst-en": {
+      "nll": 3.7805486626963796,
+      "target_tokens": 915,
+      "examples": 8
+    },
+    "oasst-ru": {
+      "nll": 4.04947573666068,
+      "target_tokens": 671,
+      "examples": 8
+    },
+    "mbpp": {
+      "nll": 4.569731217521995,
+      "target_tokens": 769,
+      "examples": 8
+    },
+    "verified": {
+      "nll": 2.987147662218879,
+      "target_tokens": 85,
+      "examples": 8
+    },
+    "gsm8k-direct-test": {
+      "nll": 2.788118642919204,
+      "target_tokens": 34,
+      "examples": 8
+    }
+  },
+  "gsm_generation_after": {
+    "correct": 0,
+    "numeric": 4,
+    "total": 64,
+    "max_new_tokens": 12
+  },
+  "prompt_overlap_audit": {
+    "direct_test_pool": 128,
+    "normalization": "casefold, whitespace normalization, strip known answer-format suffix",
+    "exact_overlaps_by_run": {
+      "shrf_100m": 0,
+      "shrf_100m_gsm": 0,
+      "shrf_100m_direct": 0
+    }
+  }
+}

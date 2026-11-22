@@ -1,0 +1,210 @@
+{
+  "metadata": {
+    "architecture": {
+      "width": 1024,
+      "layers": 14,
+      "mlp_hidden": 2176,
+      "context": 256,
+      "vocab_size": 4096
+    },
+    "parameters": 100364660,
+    "corpus": {
+      "format": "shrf-100m-corpus-1",
+      "context": 256,
+      "seed": 42,
+      "sources": {
+        "gsm_train": {
+          "name": "train-00000-of-00001.parquet",
+          "bytes": 2306545
+        },
+        "gsm_test": {
+          "name": "test-00000-of-00001.parquet",
+          "bytes": 419088
+        },
+        "tensorov": {
+          "name": "sft_core_train.parquet",
+          "bytes": 1289909712
+        },
+        "oasst": {
+          "name": "2023-04-12_oasst_ready.messages.jsonl.gz",
+          "bytes": 34196309
+        },
+        "mbpp": {
+          "name": "mbpp.jsonl",
+          "bytes": 99284
+        },
+        "sciq": {
+          "name": "sciq.jsonl",
+          "bytes": 2552
+        }
+      },
+      "vocab_size": 4096,
+      "gsm_answer_weight": 4.0,
+      "train_counts": {
+        "gsm8k": 2849,
+        "tensorov": 181,
+        "oasst-en": 1866,
+        "oasst-ru": 343,
+        "mbpp": 288,
+        "sciq": 13,
+        "verified": 7785
+      },
+      "validation_counts": {
+        "gsm8k-test": 32,
+        "gsm8k": 32,
+        "tensorov": 5,
+        "oasst-en": 32,
+        "oasst-ru": 15,
+        "mbpp": 8,
+        "verified": 32
+      },
+      "train_supervised_tokens": 670637
+    },
+    "corpus_sha256": "605bd72047b5ebc25a63fb11b01ef19233d41ccabd675a4df9f08dac00449efe",
+    "seed": 43,
+    "learning_rate": 0.0002,
+    "microbatch": 1,
+    "accumulate": 2,
+    "amp": true,
+    "device": "cuda",
+    "gsm_sampling_weight": 12,
+    "parent": {
+      "step": 120,
+      "run": "shrf_100m"
+    },
+    "gpu": "NVIDIA GeForce GTX 1650"
+  },
+  "curve": [
+    {
+      "step": 1,
+      "loss": 3.839479446411133,
+      "seconds": 3.6551337000000785
+    },
+    {
+      "step": 10,
+      "loss": 3.241795778274536,
+      "seconds": 44.9308046000001
+    },
+    {
+      "step": 20,
+      "loss": 2.865738868713379,
+      "seconds": 81.37963300000001
+    },
+    {
+      "step": 30,
+      "loss": 3.2243146896362305,
+      "seconds": 116.7702319
+    },
+    {
+      "step": 40,
+      "loss": 4.0756378173828125,
+      "seconds": 166.7394362
+    },
+    {
+      "step": 50,
+      "loss": 4.195455551147461,
+      "seconds": 205.78883320000023
+    },
+    {
+      "step": 60,
+      "loss": 3.298413038253784,
+      "seconds": 246.0640539000001
+    }
+  ],
+  "samples": {
+    "gsm8k": 56,
+    "verified": 11,
+    "oasst-en": 16,
+    "tensorov": 18,
+    "sciq": 7,
+    "oasst-ru": 8,
+    "mbpp": 4
+  },
+  "skipped_updates": 0,
+  "before": {
+    "gsm8k-test": {
+      "nll": 3.598063425774122,
+      "target_tokens": 685,
+      "examples": 8
+    },
+    "gsm8k": {
+      "nll": 3.472823383652161,
+      "target_tokens": 749,
+      "examples": 8
+    },
+    "tensorov": {
+      "nll": 4.1941370454224405,
+      "target_tokens": 636,
+      "examples": 5
+    },
+    "oasst-en": {
+      "nll": 3.7782845752486764,
+      "target_tokens": 915,
+      "examples": 8
+    },
+    "oasst-ru": {
+      "nll": 4.104589004630303,
+      "target_tokens": 671,
+      "examples": 8
+    },
+    "mbpp": {
+      "nll": 4.796768248003698,
+      "target_tokens": 769,
+      "examples": 8
+    },
+    "verified": {
+      "nll": 3.605411103192498,
+      "target_tokens": 85,
+      "examples": 8
+    }
+  },
+  "gsm_generation_before": {
+    "correct": 0,
+    "total": 8,
+    "max_new_tokens": 48
+  },
+  "peak_cuda_allocated_bytes": 1906796544,
+  "peak_cuda_reserved_bytes": 2262827008,
+  "after": {
+    "gsm8k-test": {
+      "nll": 3.049277802627452,
+      "target_tokens": 685,
+      "examples": 8
+    },
+    "gsm8k": {
+      "nll": 3.0152113218014645,
+      "target_tokens": 749,
+      "examples": 8
+    },
+    "tensorov": {
+      "nll": 3.870896393398069,
+      "target_tokens": 636,
+      "examples": 5
+    },
+    "oasst-en": {
+      "nll": 3.882404081417563,
+      "target_tokens": 915,
+      "examples": 8
+    },
+    "oasst-ru": {
+      "nll": 4.209378170007743,
+      "target_tokens": 671,
+      "examples": 8
+    },
+    "mbpp": {
+      "nll": 4.906467432783546,
+      "target_tokens": 769,
+      "examples": 8
+    },
+    "verified": {
+      "nll": 3.284749816445743,
+      "target_tokens": 85,
+      "examples": 8
+    }
+  },
+  "gsm_generation_after": {
+    "correct": 0,
+    "total": 8,
+    "max_new_tokens": 48
+  }
+}

@@ -4,6 +4,8 @@ import torch
 
 from shrf import SHRFConfig, SHRFLayer
 from shrf.routing import RouteLevel
+from shrf.stats import contribution, ridge
+from shrf.tape import IDTape
 
 
 class LayerTest(unittest.TestCase):
@@ -23,6 +25,24 @@ class LayerTest(unittest.TestCase):
         torch.manual_seed(12)
         self.x = torch.randn(2, 17, 16)
         self.cfg = {"d_model": 16, "depth": 3, "r_key": 4, "d_value": 8, "sketch_rank": 5, "beam": 3}
+
+    @torch.no_grad()
+    def test_masked_prefill_validates_full_input_before_mutating(self):
+        layer = SHRFLayer(SHRFConfig(**self.cfg, chunk_size=2, context_lags=1, decay=.9))
+        valid = torch.tensor([[True, False, True], [True, True, True]])
+        with IDTape() as tape:
+            state = layer.init_state(2, tape=tape)
+            weights = torch.ones(2, 3)
+            weights[-1, -1] = torch.nan
+            with self.assertRaisesRegex(ValueError, "write_weight"):
+                layer(self.x[:, :3], state, valid_mask=valid, write_weight=weights)
+            tokens = self.x[:, :3].clone()
+            tokens[-1, -1, 0] = torch.inf
+            with self.assertRaisesRegex(ValueError, "inputs must be finite"):
+                layer(tokens, state, valid_mask=valid)
+            self.assertEqual(state.count.tolist(), [0, 0])
+            self.assertIsNone(state.key_origin)
+            self.assertIsNone(tape.recover_time(0, 3, batch=1))
 
     def test_parallel_recurrent_and_causality(self):
         for lag in (0, 1):
@@ -114,6 +134,19 @@ class LayerTest(unittest.TestCase):
         self.assertLess(float(p.grad[0, 0, 0, 0]), 0)
         self.assertGreater(float(p.grad[0, 1, 0, 0]), 0)
 
+    def test_padding_does_not_change_route_balance(self):
+        layer = SHRFLayer(SHRFConfig(**self.cfg, chunk_size=4)).double()
+        x = self.x.double()
+        prefix = x[:, :7]
+        _, _, expected = layer(prefix, return_aux=True)
+        mask = (torch.arange(x.shape[1]) < prefix.shape[1]).to(x).expand(x.shape[0], -1)
+        output, _, actual = layer(x.requires_grad_(), return_aux=True, write_weight=mask)
+        torch.testing.assert_close(actual, expected)
+        actual.backward()
+        self.assertEqual(x.grad[:, 7:].count_nonzero().item(), 0)
+        _, _, empty = layer(output.detach(), return_aux=True, write_weight=torch.zeros_like(mask))
+        self.assertEqual(empty.item(), 0.)
+
     def test_decay_matches_steps_and_keeps_gradients_across_chunks(self):
         settings = dict(**self.cfg, decay=.86, detach_chunks=False)
         multi = SHRFLayer(SHRFConfig(**settings, chunk_size=5)).double()
@@ -132,6 +165,137 @@ class LayerTest(unittest.TestCase):
             else:
                 torch.testing.assert_close(y, expected_y, atol=1e-9, rtol=1e-8)
                 torch.testing.assert_close(x.grad, expected_grad, atol=1e-9, rtol=1e-8)
+
+
+    @torch.no_grad()
+    def test_valid_mask_right_padded_prefill_matches_compact_cached_continuation(self):
+        x = self.x[:, :9].double()
+        suffix = torch.randn(2, 3, self.cfg["d_model"], dtype=x.dtype)
+        for lag, decay, length_values in ((0, 1., [5, 8]), (1, .86, [5, 8]), (1, .86, [0, 8])):
+            lengths = torch.tensor(length_values)
+            mask = torch.arange(x.shape[1])[None] < lengths[:, None]
+            with self.subTest(write_lag=lag, decay=decay, lengths=length_values):
+                layer = SHRFLayer(SHRFConfig(**self.cfg, chunk_size=5, write_lag=lag,
+                                               context_lags=2, decay=decay)).double()
+                padded, state = layer(x, valid_mask=mask)
+                continued, state = layer(suffix, state)
+                for batch, length in enumerate(lengths.tolist()):
+                    reference, expected = layer(x[batch:batch+1, :length])
+                    torch.testing.assert_close(padded[batch:batch+1, :length], reference,
+                                               atol=2e-10, rtol=2e-9)
+                    expected_continued, expected = layer(suffix[batch:batch+1], expected)
+                    torch.testing.assert_close(continued[batch:batch+1], expected_continued,
+                                               atol=2e-10, rtol=2e-9)
+                    self.assertEqual(state.count[batch].item(), length + suffix.shape[1])
+                    for name in ("heap", "extra", "leaf_slots", "previous_key", "key_history",
+                                 "heap_time", "extra_time", "key_origin", "value_origin",
+                                 "feature_origin"):
+                        actual = getattr(state, name)
+                        wanted = getattr(expected, name)
+                        if wanted is None:
+                            self.assertIsNone(actual)
+                        elif name in ("heap_time", "extra_time"):
+                            # Decay clocks are lazy: chunk and recurrent writes may
+                            # checkpoint equivalent moments at different times.
+                            self.assertLessEqual(int(actual[batch].max()), int(state.count[batch]))
+                        else:
+                            actual = actual[batch:batch+1]
+                            if name in ("heap", "extra") and state.decay < 1:
+                                clock_name = "heap_time" if name == "heap" else "extra_time"
+                                actual_clock = getattr(state, clock_name)[batch:batch+1]
+                                wanted_clock = getattr(expected, clock_name)
+                                actual = actual * layer._discount(
+                                    state.count[batch] - actual_clock, actual).unsqueeze(-1)
+                                wanted = wanted * layer._discount(
+                                    expected.count[0] - wanted_clock, wanted).unsqueeze(-1)
+                            torch.testing.assert_close(actual, wanted, atol=2e-10, rtol=2e-9)
+
+    @torch.no_grad()
+    def test_fully_invalid_tokens_preserve_state_clocks_origins_and_tape(self):
+        layer = SHRFLayer(SHRFConfig(**self.cfg, context_lags=2, write_lag=1,
+                                     decay=.86, chunk_size=3)).double()
+        x = self.x.double()
+        with IDTape() as tape:
+            state = layer.init_state(2, tape=tape)
+            layer(x[:, :5], state)
+            fields = ("heap", "extra", "leaf_slots", "previous_key", "count", "key_history",
+                      "heap_time", "extra_time", "key_origin", "value_origin", "feature_origin")
+            before = {name: None if getattr(state, name) is None else getattr(state, name).clone()
+                      for name in fields}
+            archived = [tape.recover_time(0, 100, batch=b).time.clone() for b in range(2)]
+            padding = torch.randn_like(x[:, :4])
+            invalid = torch.zeros(2, 4, dtype=torch.bool)
+            output, state, aux = layer(padding, state, return_aux=True, valid_mask=invalid)
+            self.assertEqual(output.shape, padding.shape)
+            self.assertEqual(aux.item(), 0.)
+            stepped, state = layer.step(padding[:, 0], state,
+                                        valid_mask=torch.zeros(2, dtype=torch.bool))
+            self.assertEqual(stepped.shape, padding[:, 0].shape)
+            for name, wanted in before.items():
+                actual = getattr(state, name)
+                if wanted is None:
+                    self.assertIsNone(actual)
+                else:
+                    torch.testing.assert_close(actual, wanted, atol=0, rtol=0)
+            for batch, wanted in enumerate(archived):
+                self.assertEqual(tape.recover_time(0, 100, batch=batch).time.tolist(), wanted.tolist())
+
+            fresh = layer.init_state(2, tape=tape)
+            layer(padding, fresh, valid_mask=invalid)
+            self.assertIsNone(fresh.key_origin)
+            self.assertIsNone(fresh.value_origin)
+            self.assertIsNone(fresh.feature_origin)
+            self.assertEqual(fresh.count.tolist(), [0, 0])
+
+    @torch.no_grad()
+    def test_valid_mask_origins_use_each_rows_first_valid_token(self):
+        layer = SHRFLayer(SHRFConfig(**self.cfg, context_lags=2, write_lag=1,
+                                     decay=.9)).double()
+        x = self.x[:, :3].double()
+        first_valid = torch.tensor([1, 0])
+        mask = torch.tensor([[False, True, True], [True, False, True]])
+        _, state = layer(x, valid_mask=mask)
+        self.assertEqual(state.count.tolist(), [2, 2])
+        for batch, index in enumerate(first_valid.tolist()):
+            expected_key = torch.einsum("d,erd->er", x[batch, index], layer.W_k).tanh()
+            expected_value = layer.W_v(x[batch, index])
+            torch.testing.assert_close(state.key_origin[batch], expected_key, atol=0, rtol=0)
+            torch.testing.assert_close(state.value_origin[batch], expected_value, atol=0, rtol=0)
+            torch.testing.assert_close(state.feature_origin[batch], layer.sketch.features(expected_key),
+                                       atol=0, rtol=0)
+
+    @torch.no_grad()
+    def test_decay_recovery_matches_hot_refit_and_reports_limited_truncation(self):
+        cfg = SHRFConfig(d_model=4, r_key=2, d_value=3, depth=0, n_trees=1,
+                         use_sketch=False, write_lag=0, decay=.72)
+        layer = SHRFLayer(cfg).double()
+        x = torch.randn(1, 7, 4, dtype=torch.float64)
+        with IDTape() as tape:
+            state = layer.init_state(1, tape=tape)
+            layer(x, state)
+            query = torch.einsum("d,erd->er", x[0, 3], layer.W_k)[0].tanh()
+            base = state.heap[0, 0, 1]
+            ages = state.count[0] - state.heap_time[0, 0, 1]
+            base = base * layer._discount(ages, base)
+            expected = ridge(base, query - state.key_origin[0, 0], layer.lay, cfg.ridge)["pred"]
+            if base[0] > 1e-8:
+                expected = expected + state.value_origin[0]
+            actual = layer.recover_prediction(tape, query, 0, 0, 0, x.shape[1])
+            torch.testing.assert_close(actual, expected, atol=2e-11, rtol=2e-10)
+
+            def limited_reference(rows):
+                key, value = rows.key.double(), rows.value.double()
+                weight = rows.weight.double().unsqueeze(-1)
+                weight = weight * layer._discount(x.shape[1] - 1 - rows.time, weight).unsqueeze(-1)
+                key_origin, value_origin = key[0], value[0]
+                moments = (contribution(key - key_origin, value - value_origin, layer.lay) * weight).sum(0)
+                prediction = ridge(moments, query.double() - key_origin, layer.lay, cfg.ridge)["pred"]
+                return prediction + value_origin if moments[0] > 1e-8 else prediction
+
+            rows = tape.recover(0, 0, 0, x.shape[1], limit=3)
+            with self.assertWarnsRegex(UserWarning, "truncated to the earliest 3"):
+                limited = layer.recover_prediction(tape, query, 0, 0, 0, x.shape[1], limit=3)
+            torch.testing.assert_close(limited, limited_reference(rows), atol=2e-11, rtol=2e-10)
 
 
 if __name__ == "__main__":

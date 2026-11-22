@@ -29,6 +29,8 @@ def memory_and_flops(c):
     S, X = 2 + r + q + r*r + r*q, m + r*m + m*m + m*q
 
     def solve(p):
+        # Cholesky factorization plus two triangular solves for q right-hand sides.
+        # As elsewhere in this model, one multiply-add counts as two FLOPs.
         return p**3/3 + 2*p*p*q
 
     def ridge(p):

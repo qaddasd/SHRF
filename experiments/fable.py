@@ -10,7 +10,7 @@ import sys
 import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 import numpy as np
 import torch
@@ -182,9 +182,13 @@ def evaluate(model, batches):
 
 @contextmanager
 def atomic_write(path):
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    yield temporary
-    temporary.replace(path)
+    with NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False) as handle:
+        temporary = Path(handle.name)
+    try:
+        yield temporary
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def train(args):
@@ -282,6 +286,16 @@ def optimize(args, train_corpus, val_corpus, source_hash):
         print(json.dumps(row), flush=True)
 
 
+def prefill_prompt(model, ids, chunk_size, **first_chunk):
+    """Feed the entire prompt in bounded chunks, retaining recurrent state."""
+    if chunk_size < 1 or ids.shape[1] == 0:
+        raise ValueError("Prompt and prefill chunk size must be nonempty")
+    logits, states, _ = model(ids[:, :chunk_size], **first_chunk)
+    for start in range(chunk_size, ids.shape[1], chunk_size):
+        logits, states, _ = model(ids[:, start:start+chunk_size], states)
+    return logits, states
+
+
 @torch.inference_mode()
 def generate(args):
     if arithmetic := getattr(args, "arithmetic", None):
@@ -295,8 +309,8 @@ def generate(args):
     model.load_state_dict(saved["model"])
     prompt = b"<user>\n" + args.prompt.encode("utf-8") + b"\n</user>\n" + ASSISTANT_START
     rng = torch.Generator(device=args.device).manual_seed(args.seed)
-    ids = torch.tensor([list(prompt[-arch["context"]:])], device=args.device)
-    logits, states, _ = model(ids)
+    ids = torch.tensor([list(prompt)], device=args.device)
+    logits, states = prefill_prompt(model, ids, arch["context"])
     output = bytearray()
     for i in range(args.max_bytes):
         probabilities = (logits[:, -1] / args.temperature).softmax(-1)

@@ -10,13 +10,21 @@ def sort_by_group_time(group, time):
 def exclusive_segmented_cumsum(values, group_sorted):
     if values.shape[0] == 0:
         return values.clone()
-    positions = torch.arange(values.shape[0], device=values.device)
+    inclusive = values.to(torch.float64)
+    zero = inclusive.new_zeros(())
+    # Hillis-Steele scan with carries stopped at segment boundaries.
+    offset = 1
+    while offset < values.shape[0]:
+        same_group = group_sorted[offset:] == group_sorted[:-offset]
+        same_group = same_group.reshape(-1, *([1] * (values.ndim - 1)))
+        carried = torch.where(same_group, inclusive[:-offset], zero)
+        inclusive = torch.cat((inclusive[:offset], inclusive[offset:] + carried), dim=0)
+        offset *= 2
+    exclusive = torch.cat((torch.zeros_like(inclusive[:1]), inclusive[:-1]), dim=0)
     first = torch.cat((torch.ones(1, dtype=torch.bool, device=values.device),
                        group_sorted[1:] != group_sorted[:-1]))
-    starts = torch.where(first, positions, 0).cummax(0).values
-    accum = values.to(torch.float64).cumsum(0)
-    exclusive = torch.cat((torch.zeros_like(accum[:1]), accum[:-1]), dim=0)
-    return (exclusive - exclusive[starts]).to(values.dtype)
+    first = first.reshape(-1, *([1] * (values.ndim - 1)))
+    return torch.where(first, zero, exclusive).to(values.dtype)
 
 
 def causal_prefix(read_group, write_group, write_rows):

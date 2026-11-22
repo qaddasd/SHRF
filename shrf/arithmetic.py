@@ -168,14 +168,15 @@ class DecimalArithmetic:
 INTEGER = r"[+-]?[0-9]{1,64}"
 NATURAL = r"[0-9]{1,30}"
 LINEAR = re.compile(
-    rf"(?:(?:solve|реши(?:те)?)\s+)?(?P<a>[+-]?(?:[0-9]{{1,64}}\s*\*?)?)\s*"
+    rf"(?:(?:solve|реши(?:те)?)\s+|(?:find|найди(?:те)?)\s+(?P<requested>[xхyуn])\s*:\s*)?"
+    rf"(?P<a>[+-]?(?:[0-9]{{1,64}}\s*\*?)?)\s*"
     rf"(?P<variable>[xхyуn])(?:\s*(?P<sign>[+-])\s*(?P<b>{NATURAL}))?"
     rf"\s*=\s*(?P<c>{INTEGER})(?:\s+(?:for|для)\s+(?P=variable))?",
     re.I,
 )
 ANSWER_INSTRUCTION = re.compile(
     r"\s+(?:reply with only the number|give a number|answer only with a number|"
-    r"ответ\s*[-—:]\s*число|ответ только число)\.?$", re.I,
+    r"ответ\s*[-—:]\s*число|ответ только число|ответь (?:только )?числом)\.?$", re.I,
 )
 BOXES = (
     re.compile(rf"there are ({NATURAL}) boxes with ({NATURAL}) pencils each\. "
@@ -183,7 +184,17 @@ BOXES = (
     re.compile(rf"в ({NATURAL}) коробках по ({NATURAL}) карандашей\. "
                rf"отдали ({NATURAL})\. сколько осталось", re.I),
 )
+CARD_GROUPS = (
+    re.compile(rf"({NATURAL}) friends have ({NATURAL}) cards each and find ({NATURAL}) more cards in total\. "
+               r"how many now", re.I),
+    re.compile(rf"у ({NATURAL}) друзей по ({NATURAL}) карточек\. вместе нашли ещё ({NATURAL})\. "
+               r"сколько теперь всего", re.I),
+)
 PHYSICS = (
+    (re.compile(rf"a ({NATURAL}) kg object accelerates at ({NATURAL}) m/s(?:²|\^2)\. find the force in N", re.I),
+     "force"),
+    (re.compile(rf"тело массой ({NATURAL}) кг движется с ускорением ({NATURAL}) м/с(?:²|\^2)\. найди силу в Н",
+                re.I), "force"),
     (re.compile(rf"a ({NATURAL}) kg body accelerates at ({NATURAL}) m/s\^2\. find the net force in N", re.I),
      "force"),
     (re.compile(rf"a cyclist covers ({NATURAL}) m in ({NATURAL}) seconds\. find the average speed in m/s", re.I),
@@ -205,6 +216,9 @@ def structured_answer(engine, prompt):
     prompt = prompt.replace("−", "-")
     try:
         if match := LINEAR.fullmatch(prompt):
+            requested = match["requested"]
+            if requested is not None and requested.casefold() != match["variable"].casefold():
+                return None
             coefficient = match["a"].rstrip("*").strip()
             a = int(coefficient+"1") if coefficient in ("", "+", "-") else int(coefficient)
             b = int(match["sign"]+match["b"]) if match["b"] else 0
@@ -216,6 +230,10 @@ def structured_answer(engine, prompt):
                 a, b, taken = map(int, match.groups())
                 remaining = engine.subtract(engine.multiply(a, b), taken)
                 return str(remaining) if remaining >= 0 else None
+        for pattern in CARD_GROUPS:
+            if match := pattern.fullmatch(prompt):
+                people, each, extra = map(int, match.groups())
+                return str(engine.add(engine.multiply(people, each), extra))
         for pattern, formula in PHYSICS:
             if match := pattern.fullmatch(prompt):
                 a, b = map(int, match.groups())
@@ -232,7 +250,8 @@ def structured_answer(engine, prompt):
             if re.search(r"(?<!/)/(?!/)", expression):
                 return None
             return str(engine.eval_expression(expression))
-        expression = re.sub(r"^(?:what is|compute|find|найди(?:те)?|вычисли(?:те)?|сколько будет)\s+",
+        expression = re.sub(r"^(?:what is|compute|calculate|find|найди(?:те)?|вычисли(?:те)?|"
+                            r"посчитай(?:те)?|сколько будет)\s+",
                             "", prompt, flags=re.I)
         expression = expression.replace("×", "*").replace("÷", "/")
         expression = re.sub(r"\s+times\s+", "*", expression, flags=re.I)

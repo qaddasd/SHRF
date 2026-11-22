@@ -30,6 +30,10 @@ CASES = (
 )
 
 
+def code_prompt(signature, instruction):
+    return f"Write a Python function {signature} to {instruction}. Output Python code only."
+
+
 def interpret(expression, bindings):
     match expression:
         case ast.Name(id=name) if name in bindings:
@@ -86,7 +90,7 @@ def run(path, device):
     model.load_state_dict(saved["model"])
     results = []
     for signature, instruction, inputs, expected in CASES:
-        prompt = f"Write a Python function {signature} to {instruction}. Output Python code only."
+        prompt = code_prompt(signature, instruction)
         output = greedy(model, prompt, device, architecture["context"], 128)
         syntax, correct = check(output, inputs, expected)
         results.append({"prompt": prompt, "syntax": syntax, "passes": correct})

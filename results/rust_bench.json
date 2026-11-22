@@ -1,6 +1,6 @@
 {
   "torch": "2.6.0+cu124",
-  "cpu": null,
+  "cpu": "Intel64 Family 6 Model 165 Stepping 3, GenuineIntel",
   "runs": [
     {
       "name": "small",
@@ -11,14 +11,14 @@
       "q": 32,
       "m": 8,
       "beam": 2,
-      "tokens": 300,
-      "repeats": 3,
+      "tokens": 10,
+      "repeats": 1,
       "state_python": "float32",
       "state_rust": "float64",
       "max_abs_diff": 1.1622905731201172e-06,
-      "torch_ms_per_token": 6.701188666665985,
-      "rust_ms_per_token": 0.30582299999271834,
-      "speedup": 21.911983947661035
+      "torch_ms_per_token": 5.453640000268933,
+      "rust_ms_per_token": 0.159440000061295,
+      "speedup": 34.20496737438748
     },
     {
       "name": "d4096",
@@ -29,14 +29,14 @@
       "q": 64,
       "m": 8,
       "beam": 2,
-      "tokens": 300,
-      "repeats": 3,
+      "tokens": 10,
+      "repeats": 1,
       "state_python": "float32",
       "state_rust": "float64",
       "max_abs_diff": 1.5348196029663086e-06,
-      "torch_ms_per_token": 10.5599063333284,
-      "rust_ms_per_token": 1.1314470000070287,
-      "speedup": 9.333098530698123
+      "torch_ms_per_token": 8.722599999964586,
+      "rust_ms_per_token": 0.5769000003056135,
+      "speedup": 15.119778116387204
     }
   ]
 }

@@ -30,12 +30,17 @@ python -m experiments.code_checks checkpoints/stem/latest.pt --output checkpoint
 python -m experiments.fable generate --checkpoint checkpoints/stem/best.pt --device cpu --prompt "Explain simple interest with an example."
 ```
 
-`metrics.json` retains the baseline and validation history. `best.pt` is
-selected by average validation bits per byte across domains. `latest.pt`
-records the final optimizer step. The six generated function probes cover a
-small Python subset and interpret supported AST expressions on known inputs.
-The log reports these separately from numeric answers to Python output
-questions.
+`metrics.json` retains the baseline and validation history. In current code,
+`best.pt` is selected by average bits per byte across development domains;
+the official GSM8K test is evaluated separately and excluded from checkpoint
+selection. `latest.pt` records the final optimizer step. Historical
+checkpoints produced before this correction remain **test-selected**, and
+new curriculum/reasoning recipes still need a separately frozen final
+evaluation before their scores can be called independent held-out results.
+
+The six generated function probes cover a small Python subset and interpret
+supported AST expressions on known inputs. The log reports these separately
+from numeric answers to Python output questions.
 
 Data sources [GSM8K](https://huggingface.co/datasets/openai/gsm8k),
 [MBPP](https://huggingface.co/datasets/google-research-datasets/mbpp),

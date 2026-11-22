@@ -5,6 +5,8 @@ import random
 import re
 from dataclasses import dataclass
 
+from .curriculum_data import render_dialogue
+
 
 @dataclass(frozen=True)
 class ReasoningCase:
@@ -45,10 +47,11 @@ def unpack_tensorov(row):
         if (not isinstance(message, dict) or not isinstance(following, dict)
                 or message.get("role") != "user" or following.get("role") != "assistant"):
             continue
-        prompt, response = message.get("content"), following.get("content")
-        if not isinstance(prompt, str) or not isinstance(response, str):
+        prompt = render_dialogue(messages[:index+1])
+        response = following.get("content")
+        if prompt is None or not isinstance(response, str):
             continue
-        prompt, response = prompt.strip(), response.strip()
+        response = response.strip()
         trace = re.match(r"\s*<think>\s*(.*?)\s*</think>\s*(.*)$", response, re.S)
         work, answer = trace.groups() if trace else ("", response)
         if 6 <= len(prompt) <= 900 and 1 <= len(answer) <= 12000 and len(work) <= 850:
@@ -121,6 +124,7 @@ def verified_cases(seed, count):
                      else f"Subtract {b}: {a}{name} = {a*c}. Divide by {a}.")
             number = c
         else:
+            c = rng.randint(0, a*b)
             prompt = (f"В {a} коробках по {b} карандашей. Отдали {c}. Сколько осталось?" if ru
                       else f"There are {a} boxes with {b} pencils each. {c} were given away. How many remain?")
             trace = (f"Всего {a} × {b} = {a*b}. Вычитаем {c}." if ru
@@ -150,3 +154,45 @@ def verified_cases(seed, count):
                   else f"Write a Python function solve(x) that returns {a}*x - {b}. Code only.")
         answer = f"def solve(x):\n    return {a} * x - {b}"
         yield ReasoningCase("code", prompt, answer)
+
+
+def school_cases(seed, *, heldout=False):
+    """Split parameter tuples before turning them into bilingual exercises."""
+    rng = random.Random(seed)
+    families = {
+        "arithmetic": [(a, b, c) for a in range(1, 16) for b in range(a, 16) for c in range(1, 7)],
+        "algebra": [(a, b, x) for a in range(2, 10) for b in range(1, 10) for x in range(-8, 9)],
+        "physics": [(mass, accel) for mass in range(2, 21) for accel in range(2, 11)],
+        "word": [(people, each, extra) for people in range(2, 13) for each in range(2, 13)
+                 for extra in range(1, 6)],
+    }
+    for family, operands in families.items():
+        rng.shuffle(operands)
+        holdout_size = len(operands) // 8
+        selected = operands[:holdout_size] if heldout else operands[holdout_size:]
+        for index, parts in enumerate(selected):
+            a, b = parts[:2]
+            if family == "arithmetic":
+                c = parts[2]
+                problem = (f"Calculate ({a} + {b}) - {c}.", f"Посчитай ({a} + {b}) - {c}.")
+                steps = f"{a}+{b}={a+b}; {a+b}-{c}={a+b-c}."
+                result = a+b-c
+            elif family == "algebra":
+                result = parts[2]
+                rhs = a*result-b
+                problem = (f"Find x: {a}x - {b} = {rhs}.", f"Найди x: {a}x - {b} = {rhs}.")
+                steps = f"{a}x={rhs}+{b}={a*result}; x={a*result}/{a}={result}."
+            elif family == "physics":
+                problem = (f"A {a} kg object accelerates at {b} m/s². Find the force in N.",
+                           f"Тело массой {a} кг движется с ускорением {b} м/с². Найди силу в Н.")
+                steps = f"F={a}*{b}={a*b}."
+                result = a*b
+            else:
+                c = parts[2]
+                problem = (f"{a} friends have {b} cards each and find {c} more cards in total. How many now?",
+                           f"У {a} друзей по {b} карточек. Вместе нашли ещё {c}. Сколько теперь всего?")
+                steps = f"{a}*{b}={a*b}; {a*b}+{c}={a*b+c}."
+                result = a*b+c
+            for prompt, suffix in zip(problem, (" Give a number.", " Ответь числом."), strict=True):
+                trace = steps if not heldout and index % 4 == 0 else ""
+                yield ReasoningCase("math", prompt+suffix, str(result), trace, f"verified-school/{family}")

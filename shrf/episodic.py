@@ -1,0 +1,409 @@
+"""A bounded, exact associative episodic tier with explicit revisions.
+
+The tier stores detached CPU tensors and has no dependency on the rest of SHRF.
+Exact keys use their complete dtype, shape, and bit pattern, never a digest as
+identity.  Capacity counts distinct keys, not revisions: FIFO eviction removes
+a key and all of its revisions, so exact recall of that fact is lost.  This is
+not an unbounded-memory mechanism.
+
+``snapshot`` contains only primitive containers/values and CPU tensors.  It is
+therefore suitable for ``torch.save`` and ``torch.load(..., weights_only=True)``
+without serializing tier objects or requiring pickle object reconstruction.
+"""
+import math
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from numbers import Integral
+from typing import TypeAlias
+
+import torch
+
+# dtype and complete bytes are part of identity; Python hash collisions are not.
+KeyId: TypeAlias = tuple[str, tuple[int, ...], bytes]
+
+
+def _key_hash(key_id: KeyId) -> int:
+    """Return only a bucket hash; full KeyId equality resolves collisions."""
+    return hash(key_id)
+
+
+def _cpu_vector(tensor: torch.Tensor, name: str) -> torch.Tensor:
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name} must be a torch.Tensor")
+    if tensor.ndim != 1:
+        raise ValueError(f"{name} must be a vector")
+    cloned = tensor.detach().cpu().contiguous().clone()
+    return cloned
+
+
+def _key_id(key: torch.Tensor) -> KeyId:
+    # uint8 view also supports dtypes such as bfloat16 without NumPy conversion.
+    payload = key.contiguous().view(torch.uint8).numpy().tobytes()
+    return str(key.dtype), tuple(key.shape), payload
+
+
+def _integer(value, name: str) -> int:
+    if isinstance(value, torch.Tensor):
+        if value.ndim != 0 or value.dtype.is_floating_point or value.dtype.is_complex:
+            raise TypeError(f"{name} must contain integers")
+        value = value.item()
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TypeError(f"{name} must contain integers")
+    return int(value)
+
+
+def _scaled_vector(vector: torch.Tensor) -> tuple[torch.Tensor, float]:
+    scale = float(vector.abs().amax()) if vector.numel() else 0.
+    return (vector / scale if scale and math.isfinite(scale) else vector), scale
+
+
+def _unit_vector(vector: torch.Tensor) -> torch.Tensor | None:
+    scaled, scale = _scaled_vector(vector)
+    return scaled / torch.linalg.vector_norm(scaled) if scale else None
+
+
+@dataclass(frozen=True)
+class Episode:
+    """One immutable-at-the-boundary write revision.
+
+    ``occurrence`` is one-based per exact key.  ``sequence`` is global write
+    order; timestamps may arrive out of order.  Returned tensors are clones.
+    """
+
+    key: torch.Tensor
+    value: torch.Tensor
+    timestamp: int
+    version: int
+    occurrence: int
+    sequence: int
+
+    def _clone(self) -> "Episode":
+        return Episode(self.key.clone(), self.value.clone(), self.timestamp,
+                       self.version, self.occurrence, self.sequence)
+
+
+@dataclass(frozen=True)
+class Eviction:
+    """A fact removed to make room, including every revision that was lost."""
+
+    key: torch.Tensor
+    revisions: tuple[Episode, ...]
+    insertion: int
+    reason: str = "capacity"
+
+
+@dataclass(frozen=True)
+class WriteResult:
+    written: tuple[Episode, ...]
+    evicted: tuple[Eviction, ...]
+
+
+@dataclass(frozen=True)
+class Match:
+    episode: Episode
+    distance: float
+
+
+@dataclass
+class _Fact:
+    key: torch.Tensor
+    insertion: int
+    revisions: list[Episode]
+    occurrence_count: int = 0
+
+
+class EpisodicTier:
+    """Versioned exact associative memory bounded by ``capacity`` facts.
+
+    The latest accepted write is the default query result, irrespective of its
+    timestamp or caller-supplied version label.  ``version`` defaults to the
+    occurrence number.  Revising a key does not refresh its FIFO eviction age.
+    Erase and eviction never silently replace a fact with an approximation.
+    """
+
+    def __init__(self, capacity: int = 1024):
+        if isinstance(capacity, bool) or not isinstance(capacity, Integral) or capacity < 1:
+            raise ValueError("capacity must be a positive integer")
+        self.capacity = int(capacity)
+        self._facts: dict[KeyId, _Fact] = {}
+        self._buckets: dict[int, list[KeyId]] = {}
+        self._order: OrderedDict[KeyId, None] = OrderedDict()
+        self._next_sequence = 0
+
+    def __len__(self) -> int:
+        return len(self._facts)
+
+    @property
+    def revision_count(self) -> int:
+        return sum(len(fact.revisions) for fact in self._facts.values())
+
+    def _bucket(self, key_id: KeyId) -> list[KeyId]:
+        return self._buckets.setdefault(_key_hash(key_id), [])
+
+    def _find(self, key_id: KeyId) -> _Fact | None:
+        # Never use a hash/digest match as evidence that two tensors are equal.
+        for candidate in self._buckets.get(_key_hash(key_id), ()):
+            if candidate == key_id:
+                return self._facts[key_id]
+        return None
+
+    def _insert(self, key_id: KeyId, fact: _Fact) -> None:
+        self._bucket(key_id).append(key_id)
+        self._facts[key_id] = fact
+        self._order[key_id] = None
+
+    def _drop(self, key_id: KeyId) -> _Fact:
+        fact = self._facts.pop(key_id)
+        del self._order[key_id]
+        bucket = self._buckets[_key_hash(key_id)]
+        bucket.remove(key_id)
+        if not bucket:
+            del self._buckets[_key_hash(key_id)]
+        return fact
+
+    @staticmethod
+    def _eviction(fact: _Fact) -> Eviction:
+        return Eviction(fact.key.clone(), tuple(x._clone() for x in fact.revisions),
+                        fact.insertion)
+
+    def _evict_oldest(self) -> Eviction:
+        key_id = next(iter(self._order))
+        return self._eviction(self._drop(key_id))
+
+    @staticmethod
+    def _metadata(values, batch: int, name: str) -> list[int | None]:
+        if values is None:
+            return [None] * batch
+        if isinstance(values, torch.Tensor):
+            if values.ndim == 0:
+                return [_integer(values, name)] * batch
+            if values.ndim != 1 or len(values) != batch:
+                raise ValueError(f"{name} must be scalar or have batch length {batch}")
+            return [_integer(x, name) for x in values]
+        if isinstance(values, Integral) and not isinstance(values, bool):
+            return [_integer(values, name)] * batch
+        if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
+            if len(values) != batch:
+                raise ValueError(f"{name} must be scalar or have batch length {batch}")
+            return [_integer(x, name) for x in values]
+        raise TypeError(f"{name} must contain integers")
+
+    def write(self, keys: torch.Tensor, values: torch.Tensor, *,
+              timestamps=None, versions=None) -> WriteResult:
+        """Write one ``[D]`` pair or equally batched ``[B,D]``/``[B,V]`` pairs.
+
+        Scalar metadata broadcast over a batch.  Duplicate keys within a batch
+        are processed in order, so the last one is latest.  Input validation is
+        completed before the tier is mutated; all input tensors are cloned.
+        """
+        if not isinstance(keys, torch.Tensor) or not isinstance(values, torch.Tensor):
+            raise TypeError("keys and values must be torch.Tensor instances")
+        if keys.ndim == 1:
+            if values.ndim != 1:
+                raise ValueError("stream keys require a stream value vector")
+            keys, values = keys.unsqueeze(0), values.unsqueeze(0)
+        elif keys.ndim == 2:
+            if values.ndim != 2 or values.shape[0] != keys.shape[0]:
+                raise ValueError("batched keys and values must have equal batch dimensions")
+        else:
+            raise ValueError("keys must have shape [D] or [B,D]")
+        batch = keys.shape[0]
+        times = self._metadata(timestamps, batch, "timestamps")
+        nums = self._metadata(versions, batch, "versions")
+        if any(x is not None and x < 0 for x in nums):
+            raise ValueError("versions must be non-negative")
+        # Clone and validate every row before any eviction or write can occur.
+        key_rows = [_cpu_vector(k, "keys") for k in keys]
+        value_rows = [_cpu_vector(v, "values") for v in values]
+
+        written, evicted = [], []
+        for key, value, timestamp, version in zip(key_rows, value_rows, times, nums, strict=True):
+            key_id = _key_id(key)
+            fact = self._find(key_id)
+            if fact is None and len(self) == self.capacity:
+                evicted.append(self._evict_oldest())
+            sequence = self._next_sequence
+            self._next_sequence += 1
+            if fact is None:
+                fact = _Fact(key.clone(), sequence, [])
+                self._insert(key_id, fact)
+            occurrence = fact.occurrence_count + 1
+            fact.occurrence_count = occurrence
+            episode = Episode(key, value, sequence if timestamp is None else timestamp,
+                              occurrence if version is None else version, occurrence, sequence)
+            fact.revisions.append(episode)
+            written.append(episode._clone())
+        return WriteResult(tuple(written), tuple(evicted))
+
+    @staticmethod
+    def _occurrence(occurrence: int) -> int:
+        occurrence = _integer(occurrence, "occurrence")
+        if occurrence == 0 or occurrence < -1:
+            raise ValueError("occurrence must be -1 (latest) or a positive one-based index")
+        return occurrence
+
+    def query(self, key: torch.Tensor, *, occurrence: int = -1) -> Episode | None:
+        """Return an exact key's latest or one-based nth retained revision."""
+        occurrence = self._occurrence(occurrence)
+        vector = _cpu_vector(key, "key")
+        fact = self._find(_key_id(vector))
+        if fact is None:
+            return None
+        if occurrence == -1:
+            return fact.revisions[-1]._clone()
+        for episode in fact.revisions:
+            if episode.occurrence == occurrence:
+                return episode._clone()
+        return None
+
+    def nearest(self, key: torch.Tensor, *, top_k: int = 1,
+                tolerance: float | None = None, cosine: bool = False) -> tuple[Match, ...]:
+        """Rank latest revisions by Euclidean or cosine distance.
+
+        Results at distance <= ``tolerance`` are retained; ties use FIFO key
+        insertion order. Cosine distance involving a zero vector is defined as
+        1. Approximate matching uses finite real vectors. This helper never creates or
+        approximates a value: every result is a retained exact Episode.
+        """
+        if isinstance(top_k, bool) or not isinstance(top_k, Integral) or top_k < 1:
+            raise ValueError("top_k must be a positive integer")
+        if tolerance is not None and (tolerance < 0 or not math.isfinite(tolerance)):
+            raise ValueError("tolerance must be finite and non-negative")
+        query = _cpu_vector(key, "key")
+        if query.is_complex() or not torch.isfinite(query).all():
+            raise ValueError("nearest query must be finite and real")
+        query = query.to(torch.float64)
+        unit_query = _unit_vector(query) if cosine else None
+        ranked = []
+        for key_id in self._order:
+            fact = self._facts[key_id]
+            if fact.key.shape != query.shape or fact.key.is_complex() or not torch.isfinite(fact.key).all():
+                continue
+            candidate = fact.key.to(torch.float64)
+            if cosine:
+                unit_candidate = _unit_vector(candidate)
+                distance = (1. if unit_query is None or unit_candidate is None else
+                            float((1 - torch.dot(unit_query, unit_candidate)).clamp(0, 2)))
+            else:
+                diff, scale = _scaled_vector(query - candidate)
+                distance = float(torch.linalg.vector_norm(diff)) * scale if math.isfinite(scale) else scale
+            if tolerance is None or distance <= tolerance:
+                ranked.append((distance, fact.insertion, fact.revisions[-1]._clone()))
+        ranked.sort(key=lambda row: (row[0], row[1]))
+        return tuple(Match(episode, distance) for distance, _, episode in ranked[:top_k])
+
+    def time_range(self, start: int | None = None, end: int | None = None, *,
+                   key: torch.Tensor | None = None) -> tuple[Episode, ...]:
+        """Return retained revisions in half-open time ``[start, end)``.
+
+        Ordering is ``(timestamp, global write sequence)``.  An optional exact
+        key restricts the result to that fact; unrelated facts are unaffected.
+        """
+        if start is not None:
+            start = _integer(start, "start")
+        if end is not None:
+            end = _integer(end, "end")
+        if start is not None and end is not None and end < start:
+            raise ValueError("end must not precede start")
+        key_id = None if key is None else _key_id(_cpu_vector(key, "key"))
+        episodes = []
+        for candidate_id in self._order:
+            if key_id is not None and candidate_id != key_id:
+                continue
+            for episode in self._facts[candidate_id].revisions:
+                if ((start is None or episode.timestamp >= start)
+                        and (end is None or episode.timestamp < end)):
+                    episodes.append(episode._clone())
+        episodes.sort(key=lambda x: (x.timestamp, x.sequence))
+        return tuple(episodes)
+
+    def erase(self, key: torch.Tensor, *, occurrence: int | None = None) -> tuple[Episode, ...]:
+        """Erase one exact fact, or only its nth revision, returning what was removed."""
+        vector = _cpu_vector(key, "key")
+        key_id = _key_id(vector)
+        fact = self._find(key_id)
+        if fact is None:
+            return ()
+        if occurrence is None:
+            return tuple(x._clone() for x in self._drop(key_id).revisions)
+        occurrence = self._occurrence(occurrence)
+        if occurrence == -1:
+            index = len(fact.revisions) - 1
+        else:
+            index = next((i for i, episode in enumerate(fact.revisions)
+                          if episode.occurrence == occurrence), None)
+            if index is None:
+                return ()
+        removed = fact.revisions.pop(index)
+        # Occurrences denote original write order and are not renumbered.
+        if not fact.revisions:
+            self._drop(key_id)
+        return (removed._clone(),)
+
+    def clear(self) -> int:
+        """Erase every fact and revision; return the number of distinct keys removed."""
+        count = len(self)
+        self._facts.clear()
+        self._buckets.clear()
+        self._order.clear()
+        self._next_sequence = 0
+        return count
+
+    def snapshot(self) -> dict:
+        """Return an independent weights-only-safe snapshot (no tier objects)."""
+        facts = []
+        for key_id in self._order:
+            fact = self._facts[key_id]
+            revisions = [{"value": episode.value.clone(), "timestamp": episode.timestamp,
+                          "version": episode.version, "occurrence": episode.occurrence,
+                          "sequence": episode.sequence} for episode in fact.revisions]
+            facts.append({"key": fact.key.clone(), "insertion": fact.insertion,
+                          "occurrence_count": fact.occurrence_count,
+                          "revisions": revisions})
+        return {"format": 1, "capacity": self.capacity,
+                "next_sequence": self._next_sequence, "facts": facts}
+
+    @classmethod
+    def restore(cls, snapshot: Mapping) -> "EpisodicTier":
+        """Reconstruct and validate a snapshot without importing pickled objects."""
+        if not isinstance(snapshot, Mapping) or snapshot.get("format") != 1:
+            raise ValueError("unsupported episodic snapshot")
+        tier = cls(snapshot["capacity"])
+        next_sequence = _integer(snapshot["next_sequence"], "next_sequence")
+        if next_sequence < 0 or not isinstance(snapshot["facts"], list):
+            raise ValueError("invalid episodic snapshot")
+        if len(snapshot["facts"]) > tier.capacity:
+            raise ValueError("snapshot exceeds capacity")
+        sequences = set()
+        for raw_fact in snapshot["facts"]:
+            key = _cpu_vector(raw_fact["key"], "snapshot key")
+            key_id = _key_id(key)
+            if tier._find(key_id) is not None or not isinstance(raw_fact["revisions"], list):
+                raise ValueError("duplicate or malformed fact in snapshot")
+            insertion = _integer(raw_fact["insertion"], "insertion")
+            occurrence_count = _integer(raw_fact["occurrence_count"], "occurrence_count")
+            fact = _Fact(key, insertion, [], occurrence_count)
+            if not raw_fact["revisions"]:
+                raise ValueError("snapshot facts must have revisions")
+            previous_occurrence = 0
+            for raw in raw_fact["revisions"]:
+                value = _cpu_vector(raw["value"], "snapshot value")
+                timestamp = _integer(raw["timestamp"], "timestamp")
+                version = _integer(raw["version"], "version")
+                occurrence = _integer(raw["occurrence"], "occurrence")
+                sequence = _integer(raw["sequence"], "sequence")
+                if (occurrence <= previous_occurrence or occurrence > occurrence_count
+                        or version < 0 or sequence < 0
+                        or sequence >= next_sequence or sequence in sequences
+                        or insertion < 0 or insertion >= next_sequence):
+                    raise ValueError("invalid revision metadata in snapshot")
+                if fact.revisions and sequence <= fact.revisions[-1].sequence:
+                    raise ValueError("non-monotonic revision order in snapshot")
+                previous_occurrence = occurrence
+                sequences.add(sequence)
+                fact.revisions.append(Episode(key.clone(), value, timestamp, version,
+                                              occurrence, sequence))
+            tier._insert(key_id, fact)
+        tier._next_sequence = next_sequence
+        return tier

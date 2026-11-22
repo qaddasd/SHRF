@@ -20,6 +20,24 @@ _PTR = ctypes.POINTER(ctypes.c_double)
 _NATIVE = {"win32": "shrf_core.dll", "darwin": "libshrf_core.dylib"}
 
 
+class NativePrefillError(ValueError):
+    """A streaming prefill stopped after accepting a prefix.
+
+    The decoder state includes ``accepted`` tokens. Retry only the unaccepted
+    suffix, or call :meth:`RustSHRF.reset` before replaying the whole input.
+    ``partial_output`` owns its storage and is safe to keep across a retry.
+    """
+
+    def __init__(self, accepted, partial_output):
+        self.accepted = accepted
+        self.accepted_count = accepted
+        self.accepted_position = accepted
+        self.partial_output = partial_output
+        super().__init__(
+            f"Native prefill rejected input or projection after {accepted} accepted tokens"
+        )
+
+
 class RustSHRF:
     def __init__(self, layer, library_path=None):
         root = Path(__file__).resolve().parent.parent
@@ -28,7 +46,8 @@ class RustSHRF:
                             _NATIVE.get(sys.platform, "libshrf_core.so"))
         if not Path(library_path).is_file():
             raise FileNotFoundError("Build the decoder with cargo build --release --manifest-path rust/shrf-core/Cargo.toml")
-        lib = self.lib = ctypes.CDLL(str(Path(library_path).resolve()))
+        self.library_path = Path(library_path).resolve()
+        lib = self.lib = ctypes.CDLL(str(self.library_path))
         if not hasattr(lib, "shrf_abi_version") or lib.shrf_abi_version() != 5:
             raise RuntimeError("Rebuild the native library for the current SHRF ABI")
         lib.shrf_new.argtypes = [_Config]
@@ -67,17 +86,44 @@ class RustSHRF:
     def _ptr(array):
         return array.ctypes.data_as(_PTR)
 
+    @staticmethod
+    def _disjoint(left, right):
+        if not left.nbytes or not right.nbytes:
+            return True
+        left_start, right_start = left.ctypes.data, right.ctypes.data
+        return left_start + left.nbytes <= right_start or right_start + right.nbytes <= left_start
+
+    @staticmethod
+    def _output_array(out, shape):
+        if (out.shape != shape or out.device.type != "cpu" or out.dtype != torch.float64
+                or not out.is_contiguous()):
+            raise ValueError(
+                "Native output must be a contiguous float64 CPU tensor with the input shape"
+            )
+        return out.detach().numpy()
+
     def step(self, x, *, write_weight=1.0):
+        out = torch.empty(self.d, dtype=torch.float64)
+        self.step_into(x, out, write_weight=write_weight)
+        return out.to(x.dtype)
+
+    def step_into(self, x, out, *, write_weight=1.0):
+        """Decode into a caller-owned FP64 tensor without returning its storage.
+
+        Reusing ``out`` avoids per-call output allocation. The input and output
+        must not overlap; copy any result that must survive a later reuse.
+        """
         if x.shape != (self.d,) or x.device.type != "cpu" or not x.is_floating_point():
             raise ValueError("Native decoder expects a floating-point CPU tensor of shape [d_model]")
         if not math.isfinite(write_weight) or not 0 <= write_weight <= 1:
             raise ValueError("write_weight must be finite and in [0, 1]")
+        dst = self._output_array(out, (self.d,))
         src = x.detach().to(torch.float64).contiguous().numpy()
-        out = np.empty(self.d, dtype=np.float64)
+        if not self._disjoint(src, dst):
+            raise ValueError("Native input and output buffers must be disjoint")
         with self._lock:
-            if not self.lib.shrf_step(self._live_handle(), self._ptr(src), self._ptr(out), write_weight):
+            if not self.lib.shrf_step(self._live_handle(), self._ptr(src), self._ptr(dst), write_weight):
                 raise ValueError("Native input or projection must be finite and within the accumulation range")
-        return torch.from_numpy(out).to(x.dtype)
 
     def _live_handle(self):
         if self._handle is None:
@@ -85,9 +131,26 @@ class RustSHRF:
         return self._handle
 
     def prefill(self, x, *, write_weight=None):
-        """Stream [time, width] through the same state in one FFI call."""
+        """Stream [time, width] through the same state in one FFI call.
+
+        :class:`NativePrefillError` exposes an accepted prefix and independent
+        partial output if a later projection fails. Retry only its suffix, or
+        reset before replaying the full input.
+        """
+        out = torch.empty(x.shape, dtype=torch.float64)
+        self.prefill_into(x, out, write_weight=write_weight)
+        return out.to(x.dtype)
+
+    def prefill_into(self, x, out, *, write_weight=None):
+        """Prefill into caller-owned FP64 storage without returning that storage.
+
+        ``out`` must have exactly ``x.shape`` and be disjoint from the input and
+        optional weights. On partial failure the exception's ``partial_output``
+        is an independent copy, so reusing ``out`` cannot invalidate it.
+        """
         if x.ndim != 2 or x.shape[1] != self.d or x.device.type != "cpu" or not x.is_floating_point():
             raise ValueError("Native prefill expects a floating-point CPU tensor of shape [time, d_model]")
+        dst = self._output_array(out, x.shape)
         weight = None
         if write_weight is not None:
             if write_weight.shape != (x.shape[0],) or write_weight.device.type != "cpu":
@@ -96,13 +159,16 @@ class RustSHRF:
             if not (np.isfinite(weight) & (weight >= 0) & (weight <= 1)).all():
                 raise ValueError("write_weight must be finite and in [0, 1]")
         src = x.detach().to(torch.float64).contiguous().numpy()
-        out = np.empty_like(src)
+        if not self._disjoint(src, dst):
+            raise ValueError("Native input and output buffers must be disjoint")
+        if weight is not None and not self._disjoint(weight, dst):
+            raise ValueError("Native weight and output buffers must be disjoint")
         with self._lock:
-            accepted = self.lib.shrf_decode(self._live_handle(), self._ptr(src), self._ptr(out), len(src),
+            accepted = self.lib.shrf_decode(self._live_handle(), self._ptr(src), self._ptr(dst), len(src),
                                             None if weight is None else self._ptr(weight))
             if accepted != len(src):
-                raise ValueError(f"Native prefill rejected input or projection after {accepted} accepted tokens")
-        return torch.from_numpy(out).to(x.dtype)
+                partial = out[:accepted].detach().clone().to(x.dtype)
+                raise NativePrefillError(accepted, partial)
 
     def reset(self):
         with self._lock:

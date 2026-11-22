@@ -6,27 +6,85 @@ from .stats import ridge
 
 def _restore_sketch(layer, state, batch, tree, leaf, end):
     sketch = layer.sketch
-    rows = state.tape.recover(tree, leaf, 0, end, batch=batch)
-    if rows is None:
+    # IDTape's ordered limit is sufficient to bound both decoded rows and the
+    # much larger per-row sketch contributions without changing its API.
+    total = state.heap.new_zeros(sketch.dim, dtype=torch.float64)
+    start, found = 0, False
+    while start < end:
+        rows = state.tape.recover(tree, leaf, start, end, batch=batch, limit=256)
+        if rows is None:
+            break
+        found = True
+        key = rows.key.to(state.heap)
+        value = rows.value.to(state.heap)
+        weight = rows.weight.to(state.heap)
+        phi = sketch.tree_features(tree, key)
+        if state.key_origin is not None:
+            key = key - state.key_origin[batch, tree]
+            value = value - state.value_origin[batch]
+            phi = phi - state.feature_origin[batch, tree]
+        if state.extra_time is not None:
+            age = end - 1 - rows.time.to(state.count.device)
+            weight = weight * layer._discount(age, weight)
+        contribution = sketch.contribution(key, phi, value) * weight[:, None]
+        total += contribution.sum(0, dtype=torch.float64)
+        start = int(rows.time[-1]) + 1
+    if not found:
         raise ValueError("The tape is missing observations for a leaf selected for admission")
-    key = rows.key.to(state.heap)
-    value = rows.value.to(state.heap)
-    weight = rows.weight.to(state.heap)
-    phi = sketch.tree_features(tree, key)
-    if state.key_origin is not None:
-        key = key - state.key_origin[batch, tree]
-        value = value - state.value_origin[batch]
-        phi = phi - state.feature_origin[batch, tree]
-    if state.extra_time is not None:
-        age = end - 1 - rows.time.to(state.count.device)
-        weight = weight * layer._discount(age, weight)
-    return (sketch.contribution(key, phi, value) * weight[:, None]).sum(0, dtype=torch.float64).to(state.heap)
+    return total.to(state.heap)
+
+
+def _validate_state(layer, state):
+    cfg = layer.cfg
+    heap, extra, slots = state.heap, state.extra, state.leaf_slots
+    batch, trees = heap.shape[:2] if heap.ndim >= 2 else (None, None)
+    if (heap.ndim != 4 or batch is None
+            or heap.shape[1:] != (cfg.n_trees, cfg.n_nodes, layer.lay.dim)
+            or state.count.shape != (batch,)
+            or state.count.dtype != torch.long
+            or state.count.device != heap.device
+            or bool((state.count < 0).any())):
+        raise ValueError("State heap and token counts are inconsistent with the layer")
+    if layer.sketch is None:
+        if extra.shape != (batch, trees, 0, 0) or slots.numel() != 0:
+            raise ValueError("State has sketch storage without a sketch")
+    elif (extra.ndim != 4 or extra.shape[:2] != (batch, trees)
+          or extra.shape[2] < 1 or extra.shape[3] != layer.sketch.dim
+          or slots.shape != (batch, trees, cfg.n_leaves)
+          or slots.dtype != torch.long or slots.device != heap.device):
+        raise ValueError("State sketch storage and leaf slots are inconsistent")
+    if extra.device != heap.device or extra.dtype != heap.dtype:
+        raise ValueError("State heap and sketch storage must share device and dtype")
+
+    decaying = cfg.decay < 1
+    clocks = state.heap_time, state.extra_time
+    if (not decaying and any(clock is not None for clock in clocks)) or (
+            decaying and any(clock is None for clock in clocks)):
+        raise ValueError("State timestamps are inconsistent with decay")
+    if decaying:
+        expected = heap.shape[:-1], extra.shape[:-1]
+        for clock, shape in zip(clocks, expected, strict=True):
+            if clock.shape != shape or clock.dtype != torch.long or clock.device != heap.device:
+                raise ValueError("State timestamps have inconsistent shape, dtype, or device")
+            ages = state.count.reshape(batch, *([1] * (clock.ndim - 1))) - clock
+            if bool(((clock < 0) | (ages < 0)).any()):
+                raise ValueError("State timestamps lie outside the recorded token interval")
+
+    if layer.sketch is not None:
+        if bool(((slots < 0) | (slots >= extra.shape[2])).any()):
+            raise ValueError("Leaf slot index lies outside sketch storage")
+        ordered = slots.sort(dim=-1).values
+        if bool(((ordered[..., 1:] == ordered[..., :-1]) & (ordered[..., 1:] != 0)).any()):
+            raise ValueError("Leaf slots must be unique within each batch and tree")
 
 
 def consolidate(layer, state, budget):
     cfg = layer.cfg
     if state.route_version != layer._route_version:
         raise ValueError("Routing changed. Reinitialize the state before consolidation.")
+    if state.decay != layer.cfg.decay:
+        raise ValueError("State decay differs from the layer configuration")
+    _validate_state(layer, state)
     budget = cfg.sketch_budget if budget is None else budget
     if budget is None:
         raise ValueError("Provide a per-tree sketch slot budget")

@@ -21,8 +21,25 @@ from .curriculum_data import (
     public_examples,
     teacher_examples,
 )
-from .fable import ASSISTANT_END, ASSISTANT_START, IGNORE, atomic_write, evaluate
+from .fable import (
+    ASSISTANT_END,
+    ASSISTANT_START,
+    IGNORE,
+    atomic_write,
+    evaluate,
+    prefill_prompt,
+)
 from .language import TinyDecoder
+
+OFFICIAL_TEST_DOMAINS = frozenset({"gsm8k"})
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024*1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def prompt_bytes(prompt):
@@ -147,10 +164,18 @@ def score(model, validation):
     return {domain: evaluate(model, batches)[0] for domain, batches in validation.items()}
 
 
+def development_macro_bpb(scores):
+    development = {domain: value for domain, value in scores.items()
+                   if domain not in OFFICIAL_TEST_DOMAINS}
+    if not development:
+        raise ValueError("Best-checkpoint selection needs at least one development domain")
+    return sum(development.values())/len(development)
+
+
 @torch.inference_mode()
 def greedy(model, prompt, device, context, max_bytes, numeric=False):
-    prefix = torch.tensor([list(prompt_bytes(prompt)[-context:])], device=device)
-    logits, state, _ = model(prefix)
+    prefix = torch.tensor([list(prompt_bytes(prompt))], device=device)
+    logits, state = prefill_prompt(model, prefix, context)
     output = bytearray()
     for _ in range(max_bytes):
         token = logits[:, -1].argmax(-1, keepdim=True)
@@ -164,9 +189,14 @@ def greedy(model, prompt, device, context, max_bytes, numeric=False):
     return output.decode("utf-8", errors="replace").strip()
 
 
-def numeric_equal(text, reference):
+def parse_numeric_answer(text):
     match = re.fullmatch(r"\s*(?:Answer:\s*)?([+-]?\d+(?:\.\d+)?)\s*\.?\s*", text, re.IGNORECASE)
-    return bool(match and Decimal(match[1]) == Decimal(reference))
+    return Decimal(match[1]) if match else None
+
+
+def numeric_equal(text, reference):
+    number = parse_numeric_answer(text)
+    return number is not None and number == Decimal(reference)
 
 
 def exact_scores(model, evaluation, args):
@@ -175,10 +205,14 @@ def exact_scores(model, evaluation, args):
     for domain, cases in evaluation.items():
         if not cases[0].number:
             continue
-        correct = sum(numeric_equal(
-            greedy(model, row.prompt, args.device, args.context, 32, numeric=True), row.number,
-        ) for row in cases)
-        report[domain] = {"correct": correct, "total": len(cases)}
+        rows = []
+        for row in cases:
+            prediction = greedy(model, row.prompt, args.device, args.context, 32, numeric=True)
+            correct = numeric_equal(prediction, row.number)
+            rows.append({"prompt": row.prompt, "answer": row.number,
+                         "prediction": prediction, "correct": correct})
+        report[domain] = {"correct": sum(row["correct"] for row in rows), "total": len(rows),
+                          "rows": rows}
     return report
 
 
@@ -192,8 +226,7 @@ def train(args):
         raise ValueError("Training dimensions and learning rate must be positive")
     if not 0 <= args.teacher_fraction <= 1:
         raise ValueError("Teacher fraction must be in [0, 1]")
-    parent_bytes = args.checkpoint.read_bytes()
-    parent_hash = hashlib.sha256(parent_bytes).hexdigest()
+    parent_hash = file_sha256(args.checkpoint)
     parent = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     arch = {**parent["metadata"]["architecture"], "context": args.context}
     model = TinyDecoder(**arch).to(args.device)
@@ -202,13 +235,22 @@ def train(args):
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=.01)
     training, teachers, evaluation, counts, teacher_counts, fingerprint = prepare(args)
     validation = val_batches(evaluation, args)
+    data_files = {
+        "gsm_train": args.sources/"gsm_train.jsonl", "gsm_test": args.sources/"gsm_test.jsonl",
+        "mbpp": args.sources/"mbpp.jsonl", "sciq": args.sources/"sciq.jsonl", "dolly": args.dolly,
+        "oasst": args.oasst, "teacher": args.teacher,
+    }
+    development_domains = sorted(set(validation)-OFFICIAL_TEST_DOMAINS)
     metadata = {
         "architecture": arch, "source": "balanced STEM and writing curriculum",
         "parent_steps": parent["step"], "parent_sha256": parent_hash,
+        "data_sha256": {name: file_sha256(path) for name, path in data_files.items() if path is not None},
         "examples_per_source": counts, "examples_per_domain": {k: len(v) for k, v in training.items()},
         "teacher_examples_per_source": teacher_counts, "teacher_fraction": args.teacher_fraction,
         "teacher_examples_per_domain": {k: len(v) for k, v in teachers.items()},
         "training_sha256": fingerprint, "seed": args.seed, "batch": args.batch, "lr": args.lr,
+        "checkpoint_selection": {"metric": "macro_bpb", "development_domains": development_domains,
+                                 "excluded_official_test_domains": sorted(OFFICIAL_TEST_DOMAINS)},
         "objective": "assistant text with 4x weight on numeric answers and 0.2x on end tags",
     }
     args.output.mkdir(parents=True, exist_ok=True)
@@ -250,9 +292,11 @@ def train(args):
         if step != 1 and step % args.eval_every and step != args.steps:
             continue
         bpb = score(model, validation)
-        macro = sum(bpb.values())/len(bpb)
+        macro = development_macro_bpb(bpb)
+        official_test_bpb = {domain: bpb[domain] for domain in OFFICIAL_TEST_DOMAINS if domain in bpb}
         report["curve"].append({
             "stage_step": step, "bpb": bpb, "macro_bpb": macro,
+            "official_test_bpb": official_test_bpb,
             "samples": step*args.batch, "assistant_bytes": assistant_bytes,
             "teacher_examples_seen": teacher_examples_seen,
             "seconds": perf_counter()-start,

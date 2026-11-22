@@ -16,14 +16,15 @@ from torch.nn import functional as F
 from shrf.arithmetic import DecimalArithmetic, structured_answer
 
 from .code_checks import check
+from .curriculum import file_sha256, numeric_equal, prompt_key, save_json
 from .curriculum import greedy as byte_greedy
-from .curriculum import numeric_equal, prompt_key, save_json
 from .curriculum_data import gsm_cases, openassistant_examples
-from .fable import ASSISTANT_START, IGNORE, atomic_write
+from .fable import ASSISTANT_START, IGNORE, atomic_write, prefill_prompt
 from .language import TinyDecoder
 from .reasoning_data import (
     ReasoningCase,
     arithmetic_cases,
+    school_cases,
     tensorov_cases,
     verified_cases,
 )
@@ -32,6 +33,10 @@ from .reasoning_tokenizer import ASSISTANT, END, FINAL, USER, WORK, ReasoningTok
 DOMAINS = ("en", "ru", "math", "code", "logic")
 MATH_SCHEDULE = ("arithmetic", "math", "arithmetic", "en", "arithmetic", "math", "ru",
                  "arithmetic", "math", "code", "arithmetic", "logic")
+SCHOOL_SCHEDULE = ("school", "math", "school", "en", "arithmetic", "school", "ru",
+                   "school", "math", "code", "arithmetic", "logic")
+REPLAY_SCHEDULE = ("logic", "math", "code", "en", "logic", "school", "ru",
+                   "logic", "code", "arithmetic", "logic", "math")
 
 
 def encode(case, tokenizer, context, *, allow_prefix=False):
@@ -86,6 +91,47 @@ def unique_sample(rows, count, predicate=lambda _: True):
     return result
 
 
+def complete_tensorov_count(pools):
+    return sum(encoded[1][-1] == END for domain in DOMAINS
+               for encoded in pools.get(domain, {}).get("tensorov", []))
+
+
+def case_language(prompt):
+    return "ru" if re.search("[А-Яа-яЁё]", prompt) else "en"
+
+
+def stratified_arithmetic_exam(rows, per_cell=4):
+    pairs = defaultdict(dict)
+    operations = ("+", "-", "*", "/")
+    for row in rows:
+        matched = [operation for operation in operations if f" {operation} " in row.prompt]
+        if len(matched) != 1:
+            raise ValueError("Arithmetic exam rows must contain exactly one supported operation")
+        expression = row.prompt.split(" ", maxsplit=1)[1]
+        pairs[(matched[0], expression)][case_language(row.prompt)] = row
+    selected = []
+    for operation in operations:
+        complete = [pair for (op, _), pair in pairs.items()
+                    if op == operation and {"en", "ru"} <= pair.keys()]
+        if len(complete) < per_cell:
+            raise ValueError(f"Need {per_cell} bilingual pairs for arithmetic {operation}")
+        for pair in complete[:per_cell]:
+            selected.extend((pair["en"], pair["ru"]))
+    return selected
+
+
+def choose_pool_kind(domain_pool, rng, tensorov_ceiling=.48):
+    if "gsm8k" in domain_pool and (len(domain_pool) == 1 or rng.random() < .35):
+        return "gsm8k"
+    if "tensorov" not in domain_pool:
+        return "other"
+    if "other" not in domain_pool:
+        return "tensorov"
+    total = sum(map(len, domain_pool.values()))
+    tensorov_prob = min(tensorov_ceiling, len(domain_pool["tensorov"])/total)
+    return "tensorov" if rng.random() < tensorov_prob else "other"
+
+
 def prepare(args, parent_context, tokenizer=None):
     rng = random.Random(args.seed)
     tensorov = tensorov_cases(args.tensorov, args.seed)
@@ -98,9 +144,12 @@ def prepare(args, parent_context, tokenizer=None):
     math_focus = args.gsm_train is not None
     arithmetic_train = list(arithmetic_cases(args.seed)) if math_focus else []
     arithmetic_test = list(arithmetic_cases(args.seed, heldout=True)) if math_focus else []
+    school_train = list(school_cases(args.seed)) if args.school_math else []
+    school_test = list(school_cases(args.seed, heldout=True)) if args.school_math else []
     rng_for_arithmetic = random.Random(args.seed+83)
     rng_for_arithmetic.shuffle(arithmetic_test)
     reserved.update(prompt_key(row.prompt) for row in arithmetic_test)
+    reserved.update(prompt_key(row.prompt) for row in school_test)
     heldout = {}
     for language in ("en", "ru"):
         heldout[language] = unique_sample(
@@ -123,16 +172,19 @@ def prepare(args, parent_context, tokenizer=None):
             and prompt_key(row.prompt+" Reply with only the number.") not in reserved]
     if tokenizer is None:
         tokenizer = ReasoningTokenizer.fit(
-            (text for row in (*data, *arithmetic_train) for text in (row.prompt, row.work, row.answer[:900])),
+            (text for row in (*data, *arithmetic_train, *school_train)
+             for text in (row.prompt, row.work, row.answer[:900])),
             args.vocab_size,
         )
     pools = {domain: defaultdict(list) for domain in DOMAINS}
     if math_focus:
         pools["arithmetic"] = defaultdict(list)
+    if args.school_math:
+        pools["school"] = defaultdict(list)
     counts = Counter()
     domains_by_source = defaultdict(Counter)
     partial_tensorov = 0
-    for row in (*data, *arithmetic_train):
+    for row in (*data, *arithmetic_train, *school_train):
         is_tensorov = row.source.startswith("tensorov/")
         encoded = encode(row, tokenizer, args.context, allow_prefix=is_tensorov)
         if encoded is None:
@@ -141,11 +193,14 @@ def prepare(args, parent_context, tokenizer=None):
         kind = "tensorov" if is_tensorov else "other"
         if row.source == "GSM8K train":
             kind = "gsm8k"
+        if row.source.startswith("verified-school/"):
+            domain = "school"
+            kind = row.source.split("/", maxsplit=1)[1]
         pools[domain][kind].append(encoded)
         counts[row.source] += 1
         domains_by_source[row.source][row.domain] += 1
         partial_tensorov += int(is_tensorov and encoded[1][-1] != END)
-    if not any(pools[domain].get("tensorov") for domain in DOMAINS):
+    if not complete_tensorov_count(pools):
         raise ValueError("No complete Tensorov examples fit this training context")
     if any(not pools[domain] for domain in DOMAINS):
         raise ValueError("Every requested domain needs training examples")
@@ -158,11 +213,9 @@ def prepare(args, parent_context, tokenizer=None):
     exam["gsm8k"] = unique_sample(gsm, 24, lambda row: encode(row, tokenizer, args.context) is not None
                                  and len(row.prompt.encode()) + 24 <= parent_context)
     if math_focus:
-        arithmetic_by_op = {
-            op: [row for row in arithmetic_test if f" {op} " in row.prompt]
-            for op in ("+", "-", "*", "/")
-        }
-        exam["arithmetic"] = [row for rows in arithmetic_by_op.values() for row in rows[:8]]
+        exam["arithmetic"] = stratified_arithmetic_exam(arithmetic_test)
+    for family in pools.get("school", {}):
+        exam[f"school_{family}"] = [row for row in school_test if row.source == f"verified-school/{family}"][:24]
     composition = {k: dict(v) for k, v in domains_by_source.items()}
     return tokenizer, pools, heldout, exam, dict(counts), composition, partial_tensorov
 
@@ -189,23 +242,45 @@ def warm_start(parent, tokenizer, context):
 
 
 @torch.inference_mode()
-def decode(model, tokenizer, prompt, device, context, limit=96, *, show_work=False):
-    prefix = torch.tensor([tokenizer.prompt(prompt)[-context:]], device=device)
-    logits, state, _ = model(prefix)
-    tokens = []
-    for _ in range(limit):
+def decode_batch(model, tokenizer, prompts, device, context, limit, *, show_work=False, pixels=None):
+    if min(context, limit) < 1:
+        raise ValueError("Context and generation limit must be positive")
+    prompts = [tokenizer.prompt(prompt) for prompt in prompts]
+    if not prompts:
+        return []
+    lengths = [len(prompt) for prompt in prompts]
+    shortest, longest = min(lengths), max(lengths)
+    ids = torch.tensor([prompt[:shortest] for prompt in prompts], device=device)
+    first_chunk = {} if pixels is None else {"pixels": pixels}
+    logits, state = prefill_prompt(model, ids, context, **first_chunk)
+    outputs = [[] for _ in prompts]
+    finished = [False] * len(prompts)
+    for pos in range(shortest, longest+limit):
         logits[:, -1, [USER, ASSISTANT]] = -torch.inf
-        token = logits[:, -1].argmax(-1, keepdim=True)
-        value = int(token.item())
-        if value == END:
+        next_ids = logits[:, -1].argmax(-1).tolist()
+        for i, length in enumerate(lengths):
+            if pos < length:
+                # Feed the remaining prompt tokens at their original positions.
+                next_ids[i] = prompts[i][pos]
+            elif not finished[i]:
+                if next_ids[i] != END:
+                    outputs[i].append(next_ids[i])
+                finished[i] = next_ids[i] == END or len(outputs[i]) == limit
+        if all(finished):
             break
-        tokens.append(value)
-        logits, state, _ = model(token, state)
-    if not show_work and FINAL in tokens:
-        tokens = tokens[tokens.index(FINAL)+1:]
-    if not show_work:
-        tokens = [token for token in tokens if token not in (WORK, FINAL)]
-    return tokenizer.decode(tokens).strip()
+        logits, state, _ = model(torch.tensor(next_ids, device=device)[:, None], state)
+    if show_work:
+        return [tokenizer.decode(tokens).strip() for tokens in outputs]
+    result = []
+    for tokens in outputs:
+        if FINAL in tokens:
+            tokens = tokens[tokens.index(FINAL)+1:]
+        result.append(tokenizer.decode([token for token in tokens if token not in (WORK, FINAL)]).strip())
+    return result
+
+
+def decode(model, tokenizer, prompt, device, context, limit=96, *, show_work=False):
+    return decode_batch(model, tokenizer, [prompt], device, context, limit, show_work=show_work)[0]
 
 
 @torch.inference_mode()
@@ -238,26 +313,34 @@ def passed(case, response):
     return check(response, ((-4,), (0,), (7,)), lambda x: a*x-b)[1]
 
 
-def exam_scores(model, exam, device, context, tokenizer=None):
+def exam_scores(model, exam, device, context, tokenizer=None, batch_size=12):
     model.eval()
     result = {}
     for domain, cases in exam.items():
         correct = 0
         by_language = defaultdict(Counter)
-        for case in cases:
-            limit = {"code": 64, "arithmetic": 12}.get(domain, 40)
-            if tokenizer:
-                response = decode(model, tokenizer, case.prompt, device, context, limit)
-            else:
-                response = byte_greedy(model, case.prompt, device, context, limit,
-                                       numeric=case.domain == "math")
+        limit = {"code": 64, "arithmetic": 12}.get(domain, 40)
+        if tokenizer:
+            cases = sorted(cases, key=lambda case: len(tokenizer.prompt(case.prompt)))
+            responses = []
+            for start in range(0, len(cases), batch_size):
+                batch = cases[start:start+batch_size]
+                responses.extend(decode_batch(model, tokenizer, [case.prompt for case in batch],
+                                              device, context, limit))
+        else:
+            responses = [byte_greedy(model, case.prompt, device, context, limit,
+                                     numeric=case.domain == "math") for case in cases]
+        rows = []
+        for case, response in zip(cases, responses, strict=True):
             is_correct = passed(case, response)
             correct += is_correct
-            language = "ru" if re.search("[А-Яа-я]", case.prompt) else "en"
+            language = case_language(case.prompt)
             by_language[language]["correct"] += is_correct
             by_language[language]["total"] += 1
+            rows.append({"prompt": case.prompt, "answer": case.answer, "prediction": response,
+                         "correct": is_correct, "language": language, "source": case.source})
         result[domain] = {"correct": correct, "total": len(cases),
-                          "languages": {k: dict(v) for k, v in by_language.items()}}
+                          "languages": {k: dict(v) for k, v in by_language.items()}, "rows": rows}
     return result
 
 
@@ -265,6 +348,8 @@ def train(args):
     torch.manual_seed(args.seed)
     rng = random.Random(args.seed+1)
     parent = torch.load(args.parent, map_location="cpu", weights_only=True)
+    if args.school_math:
+        rng.seed(args.seed + 1 + parent["step"])
     parent_context = parent["metadata"]["architecture"]["context"]
     parent_tokenizer = ReasoningTokenizer(parent["words"]) if "words" in parent else None
     args.output.mkdir(parents=True, exist_ok=True)
@@ -282,14 +367,24 @@ def train(args):
         {"params": [embed], "lr": args.lr*2},
         {"params": [p for p in model.parameters() if p is not embed]},
     ], lr=args.lr, weight_decay=.01)
+    data_files = {"tensorov": args.tensorov, "oasst": args.oasst, "gsm_test": args.gsm_test,
+                  "gsm_train": args.gsm_train}
     metadata = {
         "architecture": architecture, "parent_step": parent["step"],
         "parameters": sum(p.numel() for p in model.parameters()),
         "examples": counts, "composition": composition,
         "tensorov_file": args.tensorov.name, "tensorov_bytes": args.tensorov.stat().st_size,
         "tensorov_answer_prefixes": partial_tensorov,
+        "tensorov_complete_answers": complete_tensorov_count(pools),
+        "parent_sha256": file_sha256(args.parent),
+        "data_sha256": {name: file_sha256(path) for name, path in data_files.items() if path is not None},
+        "tensorov_sampling_policy": "min(0.48, eligible Tensorov fraction) whenever other data exist",
         "seed": args.seed, "batch": args.batch, "vocabulary": len(tokenizer.bytes),
         "math_focus": args.gsm_train is not None,
+        "school_math": args.school_math,
+        "logic_replay": args.logic_replay,
+        "parent_checkpoint": args.parent.parent.name + "/" + args.parent.name,
+        "learning_rate": args.lr,
     }
     report = {"metadata": metadata, "curve": [], "training_samples": {}}
     print(metadata, flush=True)
@@ -301,17 +396,23 @@ def train(args):
     started = time.perf_counter()
     samples = Counter()
     schedule = MATH_SCHEDULE if args.gsm_train is not None else DOMAINS
+    if args.school_math:
+        schedule = SCHOOL_SCHEDULE
+        if not pools["school"]:
+            raise ValueError("No school exercises fit this training context")
+    if args.logic_replay:
+        schedule = REPLAY_SCHEDULE
     for step in range(1, args.steps+1):
         model.train()
         domain = schedule[(step-1) % len(schedule)]
         domain_pool = pools[domain]
         collected = []
         for _ in range(args.batch):
-            if "gsm8k" in domain_pool and (len(domain_pool) == 1 or rng.random() < .35):
-                kind = "gsm8k"
+            if domain == "school":
+                kind = rng.choice(tuple(domain_pool))
             else:
-                kind = ("tensorov" if "tensorov" in domain_pool and
-                        ("other" not in domain_pool or rng.random() < .48) else "other")
+                # Cap Tensorov sampling by its unique eligible source share in every run.
+                kind = choose_pool_kind(domain_pool, rng)
             collected.append(rng.choice(domain_pool[kind]))
             samples[f"{domain}/{kind}"] += 1
         ids, targets, weights, valid = make_batch(collected, args.device)
@@ -367,6 +468,10 @@ def main():
     for name in ("parent", "tensorov", "oasst", "gsm-test", "output"):
         training.add_argument("--"+name, type=Path, required=True)
     training.add_argument("--gsm-train", type=Path, help="Enable mathematics-focused training with GSM8K train")
+    training.add_argument("--school-math", action="store_true",
+                          help="Mix in bilingual arithmetic, algebra, physics, and word problems")
+    training.add_argument("--logic-replay", action="store_true",
+                          help="Increase logic and code rehearsal and cap Tensorov sampling by source size")
     training.add_argument("--steps", type=int, default=360)
     training.add_argument("--batch", type=int, default=6)
     training.add_argument("--context", type=int, default=144)
@@ -385,6 +490,10 @@ def main():
     args = parser.parse_args()
     torch.set_num_threads(2)
     if args.mode == "train":
+        if args.school_math and args.gsm_train is None:
+            parser.error("--school-math requires --gsm-train")
+        if args.logic_replay and not args.school_math:
+            parser.error("--logic-replay requires --school-math")
         if min(args.steps, args.batch, args.context, args.eval_every) < 1 or not math.isfinite(args.lr) or args.lr <= 0:
             parser.error("Training dimensions and learning rate must be positive")
         train(args)

@@ -1,5 +1,6 @@
 import pytest
 
+from experiments.reasoning_data import school_cases
 from shrf.arithmetic import (
     DecimalArithmetic,
     DigitCell,
@@ -60,3 +61,9 @@ def test_decoding_requires_exact_transition_certification():
         parameter.data.zero_()
     with pytest.raises(ValueError, match="failed certification"):
         DecimalArithmetic(cell)
+
+
+def test_specialist_solves_school_families_in_both_languages(engine):
+    for case in school_cases(62, heldout=True):
+        assert structured_answer(engine, case.prompt) == case.answer
+    assert structured_answer(engine, "Find x: 2y - 3 = 5. Give a number.") is None

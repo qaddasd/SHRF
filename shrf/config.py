@@ -47,6 +47,8 @@ class SHRFConfig:
             raise ValueError("context_lags must be an integer in [0, 16]")
         if not math.isfinite(self.gate_power) or not 1 <= self.gate_power <= 16:
             raise ValueError("gate_power must be finite and in [1, 16]")
+        if not math.isfinite(self.load_balance_weight) or self.load_balance_weight < 0:
+            raise ValueError("load_balance_weight must be finite and non-negative")
         if not 0 < self.decay <= 1:
             raise ValueError("decay must be in (0, 1]")
         if self.sketch_budget is not None and not 0 <= self.sketch_budget <= self.n_leaves:

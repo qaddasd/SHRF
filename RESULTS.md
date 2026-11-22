@@ -2,6 +2,17 @@
 
 [Numerical and portability follow-up](docs/HARDENING.md)
 
+## Decoder training status
+
+| Run | Outcome | Evidence |
+|---|---|---|
+| SHRF 100M direct-answer pilot | GSM8K 0/64 with a 12-token generation cap | [Raw pilot metrics](results/shrf_100m_direct.json) |
+| SHRF Vision smoke | 499,762,740 parameters, two updates with resume, 421 supervised tokens, two inference checks scored 0/2 | [Raw smoke metrics](results/shrf_500m_vision_smoke.json) |
+| SHRF Vision Colab trial | Last observed at step 50 of 10,000, step-5 resume state verified after disconnection | [Run status](docs/DISTILLATION.md) |
+
+Same-sample teacher comparisons on GSM8K and ChartQA, the no-image ChartQA
+control, and the final held-out code diagnostic remain pending for SHRF Vision.
+
 ## Calculated resident state
 
 Decimal GB, batch one, d=4,096, 32 layers. MHA/GQA KV uses FP16. SHRF stores FP32 moments in PyTorch. The FP16 column is a storage-only model.
@@ -26,15 +37,12 @@ Prefill is averaged over causal prefixes. The estimates omit sorting and transce
 
 ## Synthetic recall
 
-PyTorch 2.6.0+cu124, device cuda (GeForce GTX 1650 in the recorded CUDA runs). One decoder block, d=48, E=2, D=3, r=8, q=16, m=6, beam 2. The recorded runs use 160 AdamW steps, batch 12, and fresh random evaluation episodes. The model learned its write gate from loss without an oracle mask. The query-only control disables every write.
+The reproducible table below contains only seed 73 from [the raw run](results/experiments_seed73.json): PyTorch 2.6.0+cu124, device cuda, one decoder block, d=48, E=2, D=3, r=8, q=16, m=6, beam 2, 160 AdamW steps, batch 12, and fresh random evaluation episodes. The model learned its write gate from loss without an oracle mask. The query-only control disables every write.
+
+The previously published seed-37 CUDA/160-step rows and their associated dense-load, distance, and decoy values are **legacy/unverified** and are excluded here. The currently available [seed-37 file](results/experiments.json) records a different two-step CPU smoke run and has no needle run; it does not substantiate those legacy values. The separate seed-37 ablations below have their own raw file.
 
 | Task | Seed | Accuracy | Query-only | Chance | Scored tokens | Train seconds |
 |---|---:|---:|---:|---:|---:|---:|
-| mqar | 37 | 100.0% | 2.3% | 6.25% | 512 | 6.24 |
-| semantic_alias | 37 | 100.0% | 7.6% | 6.25% | 512 | 5.59 |
-| induction_span | 37 | 100.0% | 3.6% | 3.12% | 384 | 5.60 |
-| dense_cluster | 37 | 100.0% | 5.1% | 6.25% | 512 | 5.89 |
-| needle | 37 | 100.0% | 7.0% | 6.25% | 128 | 14.69 |
 | mqar | 73 | 100.0% | 5.7% | 6.25% | 512 | 13.49 |
 | semantic_alias | 73 | 100.0% | 6.6% | 6.25% | 512 | 9.86 |
 | induction_span | 73 | 100.0% | 2.6% | 3.12% | 384 | 9.94 |
@@ -49,11 +57,7 @@ PyTorch 2.6.0+cu124, device cuda (GeForce GTX 1650 in the recorded CUDA runs). O
 | Dense cluster | Bind nearby but distinct key vectors to separate payloads | Interference as distinct bindings per episode increase |
 | Needle | Recover an independent payload far from the query | Accuracy declines as distractors start carrying competing facts |
 
-Seed 37. Exact autoregressive span 100.0% (128 spans). Dense load 4 keys 100.0%, 12 keys 100.0%, 20 keys 98.6%. Needle accuracy by context length and relative position 512@0.05 100.0% (16 answers), 512@0.5 100.0% (16 answers), 512@0.95 100.0% (16 answers), 2048@0.05 100.0% (16 answers), 2048@0.5 100.0% (16 answers), 2048@0.95 100.0% (16 answers), 8192@0.05 100.0% (16 answers), 8192@0.5 100.0% (16 answers), 8192@0.95 100.0% (16 answers).
-
-Needle at 2,048 tokens with competing key/value decoys drawn from the same vocabulary (queried key excluded). 0% decoy slots → 100.0%, 1% decoy slots → 100.0%, 5% decoy slots → 100.0%, 25% decoy slots → 100.0%. Each ratio scored on 32 queries.
-
-Seed 73. Exact autoregressive span 100.0% (128 spans). Dense load 4 keys 100.0%, 12 keys 100.0%, 20 keys 99.6%. Needle accuracy by context length and relative position 512@0.05 100.0% (16 answers), 512@0.5 100.0% (16 answers), 512@0.95 100.0% (16 answers), 2048@0.05 100.0% (16 answers), 2048@0.5 100.0% (16 answers), 2048@0.95 100.0% (16 answers), 8192@0.05 100.0% (16 answers), 8192@0.5 100.0% (16 answers), 8192@0.95 100.0% (16 answers), 128000@0.05 87.5% (8 answers).
+Seed 73 ([raw details](results/experiments_seed73.json)). Exact autoregressive span 100.0% (128 spans). Dense load 4 keys 100.0%, 12 keys 100.0%, 20 keys 99.6%. Needle accuracy by context length and relative position 512@0.05 100.0% (16 answers), 512@0.5 100.0% (16 answers), 512@0.95 100.0% (16 answers), 2048@0.05 100.0% (16 answers), 2048@0.5 100.0% (16 answers), 2048@0.95 100.0% (16 answers), 8192@0.05 100.0% (16 answers), 8192@0.5 100.0% (16 answers), 8192@0.95 100.0% (16 answers), 128000@0.05 87.5% (8 answers).
 
 Needle at 2,048 tokens with competing key/value decoys drawn from the same vocabulary (queried key excluded). 0% decoy slots → 100.0%, 1% decoy slots → 100.0%, 5% decoy slots → 100.0%, 25% decoy slots → 100.0%. Each ratio scored on 32 queries.
 
@@ -61,7 +65,7 @@ The 128k probe uses few needles, short trained contexts, and few evaluation epis
 
 ## Ablations
 
-Single seed, 120 training steps. The held-out alias evaluation uses six bindings per episode by default. The load test increases this to sixteen.
+Single seed 37, 120 training steps ([raw ablations](results/ablations_v2.json)). The held-out alias evaluation uses six bindings per episode by default. The load test increases this to sixteen.
 
 | Variant | 6 bindings | 16 bindings | 16 bindings, noise 0.75 |
 |---|---:|---:|---:|
@@ -117,15 +121,14 @@ Shrinkage mean-estimation MSE on 8,192 independently sampled child nodes per row
 
 ## Measured CPU decode
 
-Intel Core i5-10400F at 2.90 GHz (nominal).
-Batch one, one Torch thread, median of three runs. Rust includes its Python FFI wrapper. PyTorch uses FP32 state, Rust FP64. These rows compare SHRF implementations on the same machine and inputs.
+Recorded audit harness on an Intel Core i5-10400F at 2.90 GHz (nominal); the selected raw JSON leaves its CPU metadata as `null`. Batch one, one Torch thread, 300 tokens per repeat, median of three repeats. Rust includes its Python FFI wrapper. PyTorch uses FP32 state, Rust FP64. These rows compare SHRF implementations on the same machine and inputs. [Raw audit JSON](results/rust_bench_audit.json).
 
-| Shape (d, E, D, r, q, m, B) | Tokens/run | PyTorch ms/token | Rust ms/token | Speedup | Max absolute difference |
-|---|---:|---:|---:|---:|---:|
-| 64, 4, 6, 8, 32, 8, 2 | 300 | 6.701 | 0.306 | 21.9× | 1.16e-06 |
-| 4096, 4, 11, 8, 64, 8, 2 | 300 | 10.560 | 1.131 | 9.3× | 1.53e-06 |
+| Shape (d, E, D, r, q, m, B) | Tokens/run | Repeats | PyTorch ms/token | Rust ms/token | Speedup | Max absolute difference |
+|---|---:|---:|---:|---:|---:|---:|
+| 64, 4, 6, 8, 32, 8, 2 | 300 | 3 | 5.686 | 0.256 | 22.2× | 1.16e-06 |
+| 4096, 4, 11, 8, 64, 8, 2 | 300 | 3 | 9.350 | 0.961 | 9.7× | 1.53e-06 |
 
-The large row measures one SHRF layer. It supplies no end-to-end Transformer or wall-clock GPU comparison with fused MHA/GQA.
+The benchmark checks maximum absolute difference only over the first 64 token outputs, not all 300 timed tokens. The large row measures one SHRF layer. It supplies no end-to-end Transformer or wall-clock GPU comparison with fused MHA/GQA.
 
 ## Contextual decoder revision
 
@@ -144,7 +147,7 @@ The two-layer, width-64 byte models see identical batches for each seed and hold
 | shrf_gated | 82,988 | 2.720 | 2.687 |
 | local_only | 74,240 | 2.710 | 2.689 |
 
-Lower bits per byte is better. This small, short-context corpus is a language-model sanity check. The local-only control measures how much of the short-context gain is attributable to the local path.
+Lower bits per byte is better. This small, short-context corpus is a language-model sanity check. Gated SHRF is 0.010 bpb worse than local-only on seed 45 and 0.001 bpb better on seed 79; two seeds do not resolve whether the forest contributes useful short-text modeling beyond the local path. These are not parameter-, FLOP-, or latency-matched comparisons.
 
 ### Long-range contribution in the combined decoder
 

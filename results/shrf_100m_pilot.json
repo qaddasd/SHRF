@@ -1,0 +1,218 @@
+{
+  "metadata": {
+    "architecture": {
+      "width": 1024,
+      "layers": 14,
+      "mlp_hidden": 2176,
+      "context": 256,
+      "vocab_size": 4096
+    },
+    "parameters": 100364660,
+    "corpus": {
+      "format": "shrf-100m-corpus-1",
+      "context": 256,
+      "seed": 42,
+      "sources": {
+        "gsm_train": {
+          "name": "gsm_train.jsonl",
+          "bytes": 375168
+        },
+        "gsm_test": {
+          "name": "gsm_test.jsonl",
+          "bytes": 92442
+        },
+        "tensorov": {
+          "name": "sft_core_train.parquet",
+          "bytes": 1289909712
+        },
+        "oasst": {
+          "name": "2023-04-12_oasst_ready.messages.jsonl.gz",
+          "bytes": 34196309
+        },
+        "mbpp": {
+          "name": "mbpp.jsonl",
+          "bytes": 99284
+        }
+      },
+      "vocab_size": 4096,
+      "train_counts": {
+        "gsm8k": 247,
+        "tensorov": 265,
+        "oasst-en": 1866,
+        "oasst-ru": 343,
+        "mbpp": 288,
+        "verified": 7785
+      },
+      "validation_counts": {
+        "gsm8k-test": 32,
+        "gsm8k": 6,
+        "tensorov": 10,
+        "oasst-en": 32,
+        "oasst-ru": 15,
+        "mbpp": 8,
+        "verified": 32
+      },
+      "train_supervised_tokens": 413825
+    },
+    "corpus_sha256": "3e92d29777eb5823d86aa5b4fe19bafeaf674cf1a8598bae828b517183f59caa",
+    "seed": 42,
+    "learning_rate": 0.0003,
+    "microbatch": 1,
+    "accumulate": 2,
+    "amp": true,
+    "device": "cuda",
+    "gpu": "NVIDIA GeForce GTX 1650"
+  },
+  "curve": [
+    {
+      "step": 1,
+      "loss": 9.0720853805542,
+      "seconds": 3.2835713000004034
+    },
+    {
+      "step": 10,
+      "loss": 5.927023410797119,
+      "seconds": 35.00706920000039
+    },
+    {
+      "step": 20,
+      "loss": 4.874423027038574,
+      "seconds": 71.15033680000033
+    },
+    {
+      "step": 30,
+      "loss": 4.8233819007873535,
+      "seconds": 108.43670110000039
+    },
+    {
+      "step": 40,
+      "loss": 4.053030490875244,
+      "seconds": 143.31847100000005
+    },
+    {
+      "step": 50,
+      "loss": 5.034279823303223,
+      "seconds": 185.4894921
+    },
+    {
+      "step": 60,
+      "loss": 3.9646122455596924,
+      "seconds": 221.8712717000003
+    },
+    {
+      "step": 70,
+      "loss": 4.261257171630859,
+      "seconds": 259.2527632000001
+    },
+    {
+      "step": 80,
+      "loss": 4.626264572143555,
+      "seconds": 297.98846360000016
+    },
+    {
+      "step": 90,
+      "loss": 4.167322158813477,
+      "seconds": 345.1612133000003
+    },
+    {
+      "step": 100,
+      "loss": 4.882929801940918,
+      "seconds": 375.4665207000003
+    },
+    {
+      "step": 110,
+      "loss": 4.410943031311035,
+      "seconds": 409.6045720000002
+    },
+    {
+      "step": 120,
+      "loss": 3.8161134719848633,
+      "seconds": 449.07931450000024
+    }
+  ],
+  "samples": {
+    "oasst-en": 28,
+    "oasst-ru": 30,
+    "gsm8k": 73,
+    "verified": 38,
+    "tensorov": 61,
+    "mbpp": 10
+  },
+  "skipped_updates": 0,
+  "before": {
+    "gsm8k-test": {
+      "nll": 8.986931638598938,
+      "target_tokens": 482,
+      "examples": 4
+    },
+    "gsm8k": {
+      "nll": 8.958430138883422,
+      "target_tokens": 397,
+      "examples": 4
+    },
+    "tensorov": {
+      "nll": 8.924043940571906,
+      "target_tokens": 515,
+      "examples": 4
+    },
+    "oasst-en": {
+      "nll": 8.879899597167968,
+      "target_tokens": 480,
+      "examples": 4
+    },
+    "oasst-ru": {
+      "nll": 8.984959074467897,
+      "target_tokens": 439,
+      "examples": 4
+    },
+    "mbpp": {
+      "nll": 8.828553849037247,
+      "target_tokens": 495,
+      "examples": 4
+    },
+    "verified": {
+      "nll": 8.913300485321969,
+      "target_tokens": 66,
+      "examples": 4
+    }
+  },
+  "peak_cuda_allocated_bytes": 1911354368,
+  "peak_cuda_reserved_bytes": 2300575744,
+  "after": {
+    "gsm8k-test": {
+      "nll": 3.6282301780099195,
+      "target_tokens": 482,
+      "examples": 4
+    },
+    "gsm8k": {
+      "nll": 3.6930301387604296,
+      "target_tokens": 397,
+      "examples": 4
+    },
+    "tensorov": {
+      "nll": 3.620950050724363,
+      "target_tokens": 515,
+      "examples": 4
+    },
+    "oasst-en": {
+      "nll": 3.765577761332194,
+      "target_tokens": 480,
+      "examples": 4
+    },
+    "oasst-ru": {
+      "nll": 3.9466148150537443,
+      "target_tokens": 439,
+      "examples": 4
+    },
+    "mbpp": {
+      "nll": 4.651799673985953,
+      "target_tokens": 495,
+      "examples": 4
+    },
+    "verified": {
+      "nll": 3.4668738914258554,
+      "target_tokens": 66,
+      "examples": 4
+    }
+  }
+}

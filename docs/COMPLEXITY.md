@@ -28,9 +28,13 @@ per layer per generated token with T cached tokens are
 The two attention matmuls use d query channels for both MHA and GQA.
 These omit softmax, normalization and memory movement.
 
-For SHRF, use F(p)=2p³/3+2p²q as the leading LU factor/solve count and
-include moment formation, accumulation, centering, read, shrinkage, and
-projection terms in the executable calculator. Prefill performs the same
+The reference ridge implementation uses Cholesky factorization followed by two
+triangular solves. Accordingly, SHRF uses F(p)=p³/3+2p²q as the leading
+factor/solve count for q right-hand sides, with the same two-FLOP multiply-add
+convention as above. An LU factorization would instead lead with 2p³/3, but LU
+and Cholesky conventions are not mixed in this estimate. The calculator also
+includes moment formation, accumulation, centering, read, shrinkage, and
+projection terms. Prefill performs the same
 fits, plus segmented scan/gather/scatter and integer sorting at each depth.
 Per chunk C, the number of events at a depth is at most 2 C E B per
 sequence, and the event vector has length S or X.

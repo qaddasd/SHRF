@@ -1,0 +1,93 @@
+{
+  "run": "shrf_500m_vision_smoke",
+  "status": "two optimizer updates completed and inference checkpoints loaded",
+  "environment": {
+    "platform": "Google Colab",
+    "gpu": "Tesla T4",
+    "gpu_memory_bytes": 15637086208,
+    "torch": "2.14.1+cu130",
+    "cuda": "13.0",
+    "pyarrow": "23.0.1",
+    "bootstrap_test_result": {"passed": 52, "skipped": 1},
+    "workspace_test_result": {"passed": 55}
+  },
+  "initialization": {
+    "method": "SHRF 100M warm start with widened feed-forward layers and new vision encoder",
+    "parent_step": 100,
+    "parent_parameters": 100364660,
+    "parent_weights_sha256": "5b62e9d8b87732f4d421f3cb0549e513387ddb8f3185e02a90da009b9297ab80",
+    "parent_corpus_sha256": "9dd0942e1b39b6479f6a288e56b314d6fc1cacb0870d88f2f846cad2b00b1773",
+    "max_absolute_logit_delta_on_text_probe": 0.000002384185791015625
+  },
+  "student": {
+    "parameters": 499762740,
+    "parameter_limit": 500000000,
+    "width": 1024,
+    "layers": 14,
+    "mlp_hidden": 11456,
+    "context": 384,
+    "vocab_size": 4096,
+    "image_size": [128, 128],
+    "image_prefix_tokens": 64
+  },
+  "teacher": {
+    "served_id": "LiquidAI/LFM3-Omni-2B-GGUF:Q4_K_M",
+    "revision": "d508b88f08a5b4286f2d2805a6a8d69a0ff44c72",
+    "server": "llama.cpp b12608",
+    "inference_device": "remote CPU",
+    "vision_probe_expected": ["blue", "red", "green"],
+    "vision_probe_observed": ["Blue", "Red", "Green"],
+    "math_collection": {"questions": 2, "accepted": 1, "attempts_per_question_max": 2, "max_tokens": 512, "rejected_wrong_answer": 1},
+    "chart_collection": {"questions": 2, "accepted": 1, "attempts_per_question_max": 1, "max_tokens": 160, "rejected_wrong_answer": 1},
+    "collection_temperature": 0.4,
+    "math_explanations_manually_reviewed": 1
+  },
+  "data": {
+    "imported_text_rows": 90969,
+    "filtered_text_train_rows_before_tokenization": 74572,
+    "tokenized_train_rows_including_reformulations": 37758,
+    "used_train_rows": 4,
+    "used_by_source": {"chartqa": 2, "gsm8k": 1, "teacher-math": 1},
+    "chartqa": {
+      "train_shard_raw_rows": 9433,
+      "train_rows_dropped_by_heldout_image_hash": 22,
+      "prepared_train_rows": 64,
+      "tokenized_train_rows_with_explanation_variant": 65,
+      "official_validation_raw_rows": 1920,
+      "official_test_raw_rows": 2500
+    }
+  },
+  "training": {
+    "accumulate": 2,
+    "microbatch": 1,
+    "updates": 2,
+    "skipped_updates": 0,
+    "resumed_between_updates": true,
+    "curve": [
+      {"step": 1, "loss": 2.708977222442627, "cumulative_step_seconds": 8.112741255999936, "validation_nll": 5.686909357143568},
+      {"step": 2, "loss": 5.7918243408203125, "cumulative_step_seconds": 16.013733712999965, "validation_nll": 4.1262141042731315}
+    ],
+    "validation_examples_per_source": 1,
+    "input_tokens": 825,
+    "supervised_tokens": 421,
+    "image_prefix_tokens": 128,
+    "peak_cuda_allocated_bytes": 9081503232,
+    "peak_cuda_reserved_bytes": 9464446976,
+    "best_validation_step": 2,
+    "final_step": 2
+  },
+  "inference_check": {
+    "text": {"expected": "10", "generated": "2eraeraeraeraeraeraerae", "correct": false},
+    "image": {"expected": "39.5", "generated": "24444444444444444444444", "correct": false}
+  },
+  "artifacts": {
+    "remote_directory": "/content/SHRF/checkpoints/shrf_500m_vision_smoke",
+    "best_weights_bytes": 999828897,
+    "final_weights_bytes": 999829654,
+    "resume_state_bytes": 5997523027
+  },
+  "historical_baseline": {
+    "model": "SHRF 100M", "dataset": "GSM8K", "correct": 0, "total": 64, "max_new_tokens": 12,
+    "questions_sha256": "b43f848b32b5e4424393ba57b448b0afb35b39741fa7fb62d6d9f6312c2c9eea"
+  }
+}
