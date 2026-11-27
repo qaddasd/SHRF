@@ -97,6 +97,7 @@ class Eviction:
 class WriteResult:
     written: tuple[Episode, ...]
     evicted: tuple[Eviction, ...]
+    pruned: tuple[Episode, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -122,10 +123,15 @@ class EpisodicTier:
     Erase and eviction never silently replace a fact with an approximation.
     """
 
-    def __init__(self, capacity: int = 1024):
+    def __init__(self, capacity: int = 1024, *, revisions_per_key: int | None = None):
         if isinstance(capacity, bool) or not isinstance(capacity, Integral) or capacity < 1:
             raise ValueError("capacity must be a positive integer")
+        if revisions_per_key is not None:
+            revisions_per_key = _integer(revisions_per_key, "revisions_per_key")
+            if revisions_per_key < 1:
+                raise ValueError("revisions_per_key must be positive")
         self.capacity = int(capacity)
+        self.revisions_per_key = revisions_per_key
         self._facts: dict[KeyId, _Fact] = {}
         self._buckets: dict[int, list[KeyId]] = {}
         self._order: OrderedDict[KeyId, None] = OrderedDict()
@@ -217,7 +223,7 @@ class EpisodicTier:
         key_rows = [_cpu_vector(k, "keys") for k in keys]
         value_rows = [_cpu_vector(v, "values") for v in values]
 
-        written, evicted = [], []
+        written, evicted, pruned = [], [], []
         for key, value, timestamp, version in zip(key_rows, value_rows, times, nums, strict=True):
             key_id = _key_id(key)
             fact = self._find(key_id)
@@ -233,8 +239,10 @@ class EpisodicTier:
             episode = Episode(key, value, sequence if timestamp is None else timestamp,
                               occurrence if version is None else version, occurrence, sequence)
             fact.revisions.append(episode)
+            if self.revisions_per_key is not None and len(fact.revisions) > self.revisions_per_key:
+                pruned.append(fact.revisions.pop(0)._clone())
             written.append(episode._clone())
-        return WriteResult(tuple(written), tuple(evicted))
+        return WriteResult(tuple(written), tuple(evicted), tuple(pruned))
 
     @staticmethod
     def _occurrence(occurrence: int) -> int:
@@ -289,9 +297,9 @@ class EpisodicTier:
                 diff, scale = _scaled_vector(query - candidate)
                 distance = float(torch.linalg.vector_norm(diff)) * scale if math.isfinite(scale) else scale
             if tolerance is None or distance <= tolerance:
-                ranked.append((distance, fact.insertion, fact.revisions[-1]._clone()))
+                ranked.append((distance, fact.insertion, fact.revisions[-1]))
         ranked.sort(key=lambda row: (row[0], row[1]))
-        return tuple(Match(episode, distance) for distance, _, episode in ranked[:top_k])
+        return tuple(Match(episode._clone(), distance) for distance, _, episode in ranked[:top_k])
 
     def time_range(self, start: int | None = None, end: int | None = None, *,
                    key: torch.Tensor | None = None) -> tuple[Episode, ...]:
@@ -361,7 +369,7 @@ class EpisodicTier:
             facts.append({"key": fact.key.clone(), "insertion": fact.insertion,
                           "occurrence_count": fact.occurrence_count,
                           "revisions": revisions})
-        return {"format": 1, "capacity": self.capacity,
+        return {"format": 1, "capacity": self.capacity, "revisions_per_key": self.revisions_per_key,
                 "next_sequence": self._next_sequence, "facts": facts}
 
     @classmethod
@@ -369,7 +377,7 @@ class EpisodicTier:
         """Reconstruct and validate a snapshot without importing pickled objects."""
         if not isinstance(snapshot, Mapping) or snapshot.get("format") != 1:
             raise ValueError("unsupported episodic snapshot")
-        tier = cls(snapshot["capacity"])
+        tier = cls(snapshot["capacity"], revisions_per_key=snapshot.get("revisions_per_key"))
         next_sequence = _integer(snapshot["next_sequence"], "next_sequence")
         if next_sequence < 0 or not isinstance(snapshot["facts"], list):
             raise ValueError("invalid episodic snapshot")
@@ -386,6 +394,8 @@ class EpisodicTier:
             fact = _Fact(key, insertion, [], occurrence_count)
             if not raw_fact["revisions"]:
                 raise ValueError("snapshot facts must have revisions")
+            if tier.revisions_per_key is not None and len(raw_fact["revisions"]) > tier.revisions_per_key:
+                raise ValueError("snapshot exceeds revisions_per_key")
             previous_occurrence = 0
             for raw in raw_fact["revisions"]:
                 value = _cpu_vector(raw["value"], "snapshot value")

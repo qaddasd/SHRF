@@ -5,19 +5,39 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "shrf"
 version = "0.1.0"
-description = "Shrinkage Heap Regression Forest memory for language models"
+description = "Dual-mode Semantic + Routed Associative Delta-Forest (SHRF-Omega) and Shrinkage Heap Regression Forest memory for language models"
 readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.10"
+keywords = ["language-models", "recurrent-memory", "linear-attention", "deltanet", "pytorch"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = ["numpy>=1.26", "torch>=2.6"]
+
+[project.scripts]
+shrf-inspect-snapshot = "shrf.inspect_snapshot:main"
 
 [project.optional-dependencies]
 dev = ["build>=1.2", "ruff>=0.11"]
 reasoning = ["pyarrow>=21"]
+vision = ["Pillow>=10", "pyarrow>=21"]
 test = ["Pillow>=10", "pytest>=9"]
 
 [tool.setuptools.packages.find]
 include = ["shrf*"]
 namespaces = false
+
+[tool.setuptools.package-data]
+shrf = ["_native/*.dll", "_native/*.so", "_native/*.dylib"]
 
 [tool.ruff]
 target-version = "py310"

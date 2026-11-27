@@ -1,5 +1,83 @@
 # SHRF experiments and accounting
 
+## Streaming and parameter-matched checks
+
+On a GTX 1650 with PyTorch 2.6.0+cu124, the single-layer padding test uses
+a batch of two 128-token inputs and five timed repeats. It tests a single
+right-pad position and alternating validity with opposite phases in the two
+rows. The test checks each row's valid output against a compact
+single-row run and confirms that only valid tokens advance the clock.
+
+| Prefill | Release 2e131df | Current implementation |
+|---|---:|---:|
+| Unmasked | 32.92 ms | 31.42 ms |
+| One right-pad position | 1,680.31 ms | 46.85 ms |
+| Alternating validity | 1,560.72 ms | 21.46 ms |
+
+Median latency fell by about 36× with one right-pad position and 73× with
+alternating validity, compared with the earlier SHRF release.
+[Baseline timings](results/masked_prefill_baseline.json) and
+[current timings](results/masked_prefill.json).
+
+The archived short-context language probe uses two layers, width 32, context 48,
+and 11,520 training tokens per model and seed on Python documentation.
+Models receive the same batches within each seed. Matching FFN widths
+leaves fewer than 140 parameters between the largest and smallest models.
+The table reports the mean over seeds 45 and 79. Lower bits per byte is better.
+
+| Decoder | Parameters | Validation bits/byte |
+|---|---:|---:|
+| Local only | 29,536 | 4.344 |
+| Gated SHRF | 29,452 | 4.405 |
+| GQA | 29,472 | 4.823 |
+| Hybrid SHRF/GQA | 29,397 | 4.825 |
+
+On this short-context task the local decoder had the best mean validation
+score. Training time varies substantially by architecture. The probe matches
+parameters and token budget approximately and exactly, respectively.
+[Per-seed runs and throughput](results/memory_comparison.json).
+
+### Held-out document prefixes up to 2,048 bytes
+
+Four two-layer byte decoders trained for 30 updates at context 48 and batch
+size two. The test scores the same final 32 bytes of each of 24 windows drawn
+from seven held-out Python documentation topics. The input to each scored
+suffix includes 0, 192, 512, or 2,048 preceding bytes. Results are means over
+training seeds 45 and 79. Cache size counts retained recurrent tensors for
+batch two and excludes weights, temporary activations, and allocator overhead.
+Peak CUDA allocation is the largest increase over the allocation immediately
+before scoring a prefix. It includes temporary tensors and the recurrent cache.
+
+| Decoder | 0 bytes | 192 bytes | 512 bytes | 2,048 bytes | Cache at 2,048 | Bytes/s at 2,048 | Peak CUDA increase |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Local only | 5.2323 | 5.2327 | 5.2327 | 5.2327 | 1.5 KiB | 34,401 | 0.17 MiB |
+| GQA | 5.3386 | 5.3236 | 5.3242 | 5.3246 | 1,040.0 KiB | 29,608 | 3.48 MiB |
+| Gated SHRF | 5.2603 | 5.2580 | 5.2582 | 5.2580 | 214.4 KiB | 2,334 | 18.63 MiB |
+| Hybrid SHRF/GQA | 5.4268 | 5.4078 | 5.4090 | 5.4086 | 626.5 KiB | 4,415 | 19.16 MiB |
+
+The loss columns report bits per byte, with lower values preferred.
+The gated SHRF cache stayed at 214.4 KiB at every tested length. At 2,048
+prefix bytes it held about one fifth as much recurrent data as GQA. GQA
+processed the same inputs 12.7× faster, and gated SHRF's peak allocation
+increase was 5.4× larger. The local-only decoder reached the lowest loss, and
+gated SHRF gained about 0.002 bits/byte from the longest prefix versus zero
+prefix. The limited held-out sample and short-context training constrain what
+this experiment establishes about general language modeling.
+[Per-seed measurements and protocol](results/long_context_comparison.json).
+
+### SHRF-Omega parameter-matched GPU comparison (GTX 1650)
+
+Across three seeds (`45`, `79`, `101`) with parameter-matched SwiGLU FFNs on an NVIDIA GeForce GTX 1650 (`torch 2.6.0+cu124`), `shrf_omega` (`TinyDecoder("shrf_omega")`) outperforms GQA on Python documentation modeling (`context=96`, `180` steps) and long-context prefix extrapolation (`0`–`2,048` bytes), while solving dynamic associative recall and length extrapolation where both `local_only` and `gqa` fail:
+
+| Model | Params (LM) | Val BPB (96) | Prefix 0 BPB | Prefix 2,048 BPB | Train tok/s | KV-Overwrite | MQAR | NIAH-512 (96→512) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `local_only` | 99,200 | **2.675** | **2.940** | **2.856** | 52,842 | 6.1% | 7.4% | 8.1% |
+| `gqa` | 99,264 | 3.082 | 3.343 | 4.448 | **54,218** | **100.0%** | 25.3% | 10.4% |
+| `shrf_omega` | 99,358 | 2.780 | 3.093 | 3.068 | 18,151 | 84.0% *(100, 100, 52)* | **100.0%** | **99.7%** |
+
+- Language & 0–2,048 prefix probe (`99k` params): [omega_memory_comparison.json](results/omega_memory_comparison.json)
+- Associative suite (`56k` matched params, `width=48`, `2` layers, `220` steps): [omega_associative_benchmark.json](results/omega_associative_benchmark.json)
+
 [Numerical and portability follow-up](docs/HARDENING.md)
 
 ## Decoder training status

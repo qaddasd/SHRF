@@ -7,6 +7,7 @@ import json
 import math
 import sys
 import time
+from itertools import pairwise
 from pathlib import Path
 from pydoc_data.topics import topics
 
@@ -14,7 +15,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from shrf import SHRFConfig, SHRFLayer
+from shrf import SHRFConfig, SHRFDeltaConfig, SHRFDeltaLayer, SHRFLayer
+from shrf._stream import stream_transaction
 from shrf.integration import CausalLocalMixer, RMSNorm, SwiGLU, memory_output_gate
 
 
@@ -51,6 +53,18 @@ class TopicCorpus:
         start = self.offsets[topic] + sample-prior
         ids = self.data[start[:, None] + torch.arange(self.context+1)].to(device, dtype=torch.long)
         return ids[:, :-1], ids[:, 1:]
+
+    def windows(self, length, size, rng):
+        """Pair distinct within-document windows using compact index sampling."""
+        offsets = [*self.offsets.tolist(), len(self.data)]
+        counts = [max(right - left - length + 1, 0) for left, right in pairwise(offsets)]
+        ends = torch.tensor(counts).cumsum(0)
+        if size > int(ends[-1]):
+            raise ValueError("Held-out documents do not contain enough windows at the requested length")
+        indices = torch.tensor(rng.sample(range(int(ends[-1])), size), dtype=torch.long)
+        topic = torch.searchsorted(ends, indices, right=True)
+        starts = self.offsets[topic] + indices - F.pad(ends, (1, 0))[topic]
+        return self.data[starts[:, None] + torch.arange(length)], len(topic.unique())
 
 
 class GQAMixer(nn.Module):
@@ -96,21 +110,30 @@ class GQAMixer(nn.Module):
 
 
 class TinyDecoder(nn.Module):
-    def __init__(self, kind, width, layers, context, vocab_size=256):
+    def __init__(self, kind, width, layers, context, vocab_size=256, *, mlp_hidden=None):
         super().__init__()
         self.embed = nn.Embedding(vocab_size, width)
         nn.init.normal_(self.embed.weight, std=.08)
         self.before = nn.ModuleList(RMSNorm(width) for _ in range(layers))
         self.after = nn.ModuleList(RMSNorm(width) for _ in range(layers))
-        self.mlp = nn.ModuleList(SwiGLU(width, 2*width) for _ in range(layers))
+        self.mlp = nn.ModuleList(SwiGLU(width, 2*width if mlp_hidden is None else mlp_hidden)
+                                 for _ in range(layers))
         self.final = RMSNorm(width)
-        local_names = ("shrf_local", "shrf_gated", "local_only")
+        local_names = ("shrf_local", "shrf_gated", "shrf_omega", "local_only")
         local = (nn.ModuleList(CausalLocalMixer(width) for _ in range(layers))
                  if kind in local_names else None)
         if kind == "gqa":
             self.mix = nn.ModuleList(GQAMixer(width) for _ in range(layers))
         elif kind == "local_only":
             self.mix = local
+        elif kind == "shrf_omega":
+            cfg = SHRFDeltaConfig(
+                d_model=width,
+                r_key=12 if width >= 32 else max(4, width),
+                d_value=16 if width >= 32 else max(4, width),
+                chunk_size=context,
+            )
+            self.mix = nn.ModuleList(SHRFDeltaLayer(cfg) for _ in range(layers))
         else:
             cfg = SHRFConfig(d_model=width, n_trees=2, depth=3, r_key=8, d_value=24,
                              sketch_rank=6, beam=2, chunk_size=context,
@@ -124,11 +147,28 @@ class TinyDecoder(nn.Module):
                 )
             else:
                 self.mix = nn.ModuleList(SHRFLayer(cfg) for _ in range(layers))
-        self.local = local if kind in ("shrf_local", "shrf_gated") else None
+        self.local = local if kind in ("shrf_local", "shrf_gated", "shrf_omega") else None
         self.gates = (nn.ModuleList(memory_output_gate(width, -3.) for _ in range(layers))
                       if kind == "shrf_gated" else None)
 
-    def forward(self, ids, states=None, *, write_weight=None):
+    def forward(self, ids, states=None, *, write_weight=None, valid_mask=None, logits_to_keep=None):
+        if states is not None and len(states) != len(self.mix):
+            raise ValueError("Expected one recurrent state per decoder block")
+        with stream_transaction():
+            return self._decode(ids, states, write_weight, valid_mask, logits_to_keep)
+
+    def prefill(self, ids, states=None, *, chunk_size=None, valid_mask=None):
+        chunk = ids.shape[1] if chunk_size is None else chunk_size
+        if chunk < 1 or ids.shape[1] == 0:
+            raise ValueError("Prompt and prefill chunk size must be nonempty")
+        if valid_mask is not None and valid_mask.shape != ids.shape:
+            raise ValueError(f"Expected valid_mask of shape {tuple(ids.shape)}, got {tuple(valid_mask.shape)}")
+        for start in range(0, ids.shape[1], chunk):
+            mask = None if valid_mask is None else valid_mask[:, start:start + chunk]
+            logits, states, _ = self(ids[:, start:start + chunk], states, valid_mask=mask)
+        return logits, states
+
+    def _decode(self, ids, states, write_weight, valid_mask, logits_to_keep):
         x = self.embed(ids)
         aux, new = x.new_zeros(()), []
         for i, mix in enumerate(self.mix):
@@ -138,19 +178,25 @@ class TinyDecoder(nn.Module):
                 memory, history = state, None
             else:
                 memory, history = state
-            if isinstance(mix, SHRFLayer):
-                h, state = mix(norm, memory, write_weight=write_weight)
+            if isinstance(mix, (SHRFLayer, SHRFDeltaLayer)):
+                h, state = mix(norm, memory, write_weight=write_weight, valid_mask=valid_mask)
                 aux = aux + mix.last_aux
+            elif isinstance(mix, CausalLocalMixer):
+                h, state = mix(norm, memory, valid_mask=valid_mask)
             else:
                 h, state = mix(norm, memory)
             if self.gates is not None:
                 h = h * self.gates[i](norm).sigmoid()
             if self.local is not None:
-                local, history = self.local[i](norm, history)
+                local, history = self.local[i](norm, history, valid_mask=valid_mask)
                 h, state = h+local, (state, history)
             x = x+h
             x = x+self.mlp[i](self.after[i](x))
             new.append(state)
+        if logits_to_keep is not None:
+            if type(logits_to_keep) is not int or logits_to_keep < 0:
+                raise ValueError("logits_to_keep must be a non-negative integer")
+            x = x[:, -logits_to_keep:] if logits_to_keep else x[:, :0]
         return F.linear(self.final(x), self.embed.weight), new, aux
 
 
@@ -166,10 +212,10 @@ def validate(model, corpus, args):
     return sum(losses)/len(losses)
 
 
-def run(kind, train, validation, args):
+def run(kind, train, validation, args, *, mlp_hidden=None, context_probe=None):
     torch.manual_seed(args.seed)
     rng = torch.Generator().manual_seed(args.seed + 1)
-    model = TinyDecoder(kind, args.width, args.layers, args.context).to(args.device)
+    model = TinyDecoder(kind, args.width, args.layers, args.context, mlp_hidden=mlp_hidden).to(args.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=.01)
     synchronize = torch.cuda.synchronize if args.device == "cuda" else lambda: None
     curve = []
@@ -193,11 +239,14 @@ def run(kind, train, validation, args):
             model.train()
             synchronize()
             start = time.perf_counter()
-    return {"parameters": sum(p.numel() for p in model.parameters()),
-                "total_seconds": total_seconds, "tokens": args.steps*args.batch*args.context,
-                "tokens_per_second": args.steps*args.batch*args.context/total_seconds,
-                "val_bpb": curve[-1]["val_bpb"], "curve": curve,
-                "validation_targets": args.eval_batches*args.batch*args.context}
+    result = {"parameters": sum(p.numel() for p in model.parameters()),
+              "total_seconds": total_seconds, "tokens": args.steps*args.batch*args.context,
+              "tokens_per_second": args.steps*args.batch*args.context/total_seconds,
+              "val_bpb": curve[-1]["val_bpb"], "curve": curve,
+              "validation_targets": args.eval_batches*args.batch*args.context}
+    if context_probe is not None:
+        result["context_probe"] = context_probe(model)
+    return result
 
 
 def main():
@@ -213,7 +262,7 @@ def main():
     p.add_argument("--seed", type=int, default=45)
     p.add_argument("--lr", type=float, default=.002)
     p.add_argument("--output", type=Path, default=Path("results/language.json"))
-    names = ("gqa", "shrf", "shrf_context", "shrf_local", "shrf_gated", "local_only")
+    names = ("gqa", "shrf", "shrf_context", "shrf_local", "shrf_gated", "shrf_omega", "local_only")
     p.add_argument("--models", nargs="+", choices=(*names, "hybrid"), default=list(names))
     args = p.parse_args()
     torch.set_num_threads(2)

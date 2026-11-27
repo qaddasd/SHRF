@@ -280,7 +280,7 @@ def train(args):
         ids, targets, write_weight, importance = batch_cases(sampled, args.device)
         model.train()
         optimizer.zero_grad(set_to_none=True)
-        logits, states, aux = model(ids, write_weight=write_weight)
+        logits, states, aux = model(ids, write_weight=write_weight, valid_mask=write_weight.bool())
         del states
         byte_loss = F.cross_entropy(logits.flatten(0, 1), targets.flatten(),
                                     ignore_index=IGNORE, reduction="none")

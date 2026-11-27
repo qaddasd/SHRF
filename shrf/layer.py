@@ -3,18 +3,27 @@ from __future__ import annotations
 
 import math
 import warnings
-from contextlib import nullcontext
-from dataclasses import dataclass, replace
+from contextlib import closing
+from dataclasses import dataclass
+from uuid import uuid4
 
 import torch
 from torch import Tensor, nn
 
+from ._stream import (
+    compact_mask,
+    gather_time,
+    mask_spans,
+    normalize_mask,
+    stream_transaction,
+    tensor_stamp,
+)
 from .config import SHRFConfig
 from .routing import RouteLevel, Routing
 from .scans import causal_prefix, coalesce_rows
 from .sketch import ResidualSketch
 from .stats import StatLayout, contribution, ridge, shrinkage_lambda
-from .tape import IDTape, Recovery
+from .tape import IDTape
 
 
 @dataclass
@@ -55,26 +64,82 @@ class SHRFLayer(nn.Module):
                                      cfg.sketch_bandwidth, cfg.seed + 1)
                        if cfg.sketch_width else None)
         self._route_version = 0
+        self._stream_owner = uuid4().hex
         self.last_aux = 0.0
+
+    def _stream_stamp(self):
+        tensors = (self.W_k, self.W_v.weight, self.write_gate.weight, self.write_gate.bias,
+                   self.context_mix, self.routing.dirs, self.routing.theta)
+        if self.sketch is not None:
+            tensors += (self.sketch.omega, self.sketch.phase)
+        versions = tuple(tensor_stamp(t) for t in tensors if t is not None)
+        config = tuple((name, value) for name, value in vars(self.cfg).items()
+                       if name not in ("max_state_bytes", "chunk_size"))
+        return config, (self.routing.E, self.routing.D, self.routing.B, self.routing.tau), versions
+
+    def _bind_state(self, state):
+        state._owner = self._stream_owner
+        state._stamp = self._stream_stamp()
+
+    def _check_owner(self, state):
+        if state.route_version != self._route_version:
+            raise ValueError("Routing changed. Initialize an empty state or replay the archive.")
+        if state.decay != self.cfg.decay:
+            raise ValueError("State decay differs from the layer configuration")
+        owner = getattr(state, "_owner", None)
+        if owner is not None and owner != self._stream_owner:
+            raise ValueError("Recurrent state belongs to a different SHRF layer")
+        if owner is not None and state._stamp != self._stream_stamp():
+            raise ValueError("Memory parameters changed. Initialize an empty state or replay the archive.")
+
+    def state_bytes(self, batch=1, dtype=None, *, slots=None):
+        """Estimate the recurrent tensor bytes, including origins once populated."""
+        c = self.cfg
+        if type(batch) is not int or batch < 0:
+            raise ValueError("Batch size must be a non-negative integer")
+        if dtype is None:
+            dtype = torch.float64 if self.W_k.dtype == torch.float64 else torch.float32
+        if dtype not in (torch.float32, torch.float64):
+            raise ValueError("SHRF accumulators require float32 or float64")
+        nodes, sketch_rows, sketch_width, leaves = c.n_nodes, 0, 0, 0
+        if self.sketch is not None:
+            slots = c.sketch_slots if slots is None else slots
+            if type(slots) is not int or not 0 <= slots <= c.n_leaves:
+                raise ValueError("Invalid sketch slot count")
+            sketch_rows, sketch_width, leaves = slots + 1, self.sketch.dim, c.n_leaves
+        feature_width = 0 if self.sketch is None else self.sketch.m
+        floats = c.n_trees * (nodes * self.lay.dim + sketch_rows * sketch_width
+                              + (2 + c.context_lags) * c.r_key + feature_width) + c.d_value
+        clocks = (nodes + sketch_rows) if c.decay < 1 else 0
+        integers = c.n_trees * (leaves + clocks) + 1
+        return batch * ((8 if dtype == torch.float64 else 4) * floats + 8 * integers)
+
+    def _check_allocation(self, batch, dtype, *, slots=None):
+        size = self.state_bytes(batch, dtype, slots=slots)
+        limit = self.cfg.max_state_bytes
+        if limit is not None and size > limit:
+            raise ValueError(f"Recurrent state needs {size:,} bytes, above max_state_bytes={limit:,}")
 
     def init_state(self, B, device=None, dtype=None, tape=None):
         c = self.cfg
         device = self.W_k.device if device is None else device
         dtype = (torch.float64 if self.W_k.dtype == torch.float64 else torch.float32) if dtype is None else dtype
-        if dtype not in (torch.float32, torch.float64):
-            raise ValueError("SHRF accumulators require float32 or float64")
+        self._check_allocation(B, dtype)
         heap = torch.zeros(B, c.n_trees, c.n_nodes, self.lay.dim, device=device, dtype=dtype)
         extra = heap.new_empty((B, c.n_trees, 0, 0))
         slots = torch.empty(0, device=device, dtype=torch.long)
         if self.sketch is not None:
-            extra = heap.new_zeros((B, c.n_trees, c.n_leaves + 1, self.sketch.dim))
-            slots = torch.arange(1, c.n_leaves + 1, device=device).expand(B, c.n_trees, -1).clone()
+            extra = heap.new_zeros((B, c.n_trees, c.sketch_slots + 1, self.sketch.dim))
+            slots = torch.zeros((B, c.n_trees, c.n_leaves), device=device, dtype=torch.long)
+            slots[..., :c.sketch_slots] = torch.arange(1, c.sketch_slots + 1, device=device)
         history = (heap.new_zeros((B, c.context_lags, c.n_trees, c.r_key))
                    if c.context_lags else None)
         count = torch.zeros(B, device=device, dtype=torch.long)
         clocks = tuple(count.new_zeros(tensor.shape[:-1]) for tensor in (heap, extra)) if c.decay < 1 else (None, None)
-        return SHRFState(heap, extra, slots, heap.new_zeros((B, c.n_trees, c.r_key)),
-                         count, self._route_version, tape, history, *clocks, c.decay)
+        state = SHRFState(heap, extra, slots, heap.new_zeros((B, c.n_trees, c.r_key)),
+                          count, self._route_version, tape, history, *clocks, c.decay)
+        self._bind_state(state)
+        return state
 
     @staticmethod
     def _group(nodes, size):
@@ -101,7 +166,7 @@ class SHRFLayer(nn.Module):
         return prefix + (delta if scale is None else delta * scale)
 
     @staticmethod
-    def _commit(heap, groups, rows, backpropagate, coalesce=False):
+    def _commit(heap, groups, rows, backpropagate, coalesce=False, *, tx=None):
         flat = heap.flatten(0, 2)
         if backpropagate:
             index = torch.cat([group.reshape(-1) for group in groups])
@@ -112,13 +177,18 @@ class SHRFLayer(nn.Module):
                 index = torch.cat([group.reshape(-1) for group in groups])
                 values = torch.cat([row.flatten(0, -2) for row in rows])
                 index, values = coalesce_rows(index, values)
+                if tx is not None:
+                    tx.remember_rows(flat, index)
                 flat.index_add_(0, index, values)
             else:
+                if tx is not None:
+                    touched = torch.cat([group.reshape(-1) for group in groups]).unique()
+                    tx.remember_rows(flat, touched)
                 for group, row in zip(groups, rows, strict=False):
                     flat.index_add_(0, group.reshape(-1), row.flatten(0, -2))
         return heap
 
-    def _commit_decayed(self, heap, clock, groups, rows, end, scale, keep_graph):
+    def _commit_decayed(self, heap, clock, groups, rows, end, scale, keep_graph, tx):
         index = torch.cat([group.reshape(-1) for group in groups])
         values = torch.cat([row.flatten(0, -2) for row in rows])
         flat, times = heap.flatten(0, 2), clock.flatten()
@@ -130,7 +200,11 @@ class SHRFLayer(nn.Module):
             if keep_graph:
                 flat = flat.index_copy(0, index, values)
             else:
+                if tx is not None:
+                    tx.remember_rows(flat, index)
                 flat.index_copy_(0, index, values)
+        if tx is not None:
+            tx.remember_rows(times, index)
         times.index_copy_(0, index, end_time)
         return flat.reshape_as(heap)
 
@@ -146,17 +220,23 @@ class SHRFLayer(nn.Module):
         history = padded[:, -lags:]
         return contextual.tanh(), history if keep_graph else history.detach().clone()
 
-    def _node_balance(self, route, probability, token_weight=None):
+    def _balance_totals(self, route, probability, token_weight=None):
         group = self._group(route.node, self.cfg.n_nodes).reshape(-1)
         mass = route.mass.detach()
         if token_weight is not None:
             mass = mass * token_weight[..., None, None]
-        _, totals = coalesce_rows(group, torch.stack((mass, mass * probability), -1).reshape(-1, 2))
+        return coalesce_rows(group, torch.stack((mass, mass * probability), -1).reshape(-1, 2))
+
+    @staticmethod
+    def _balance_loss(totals):
         visits, right = totals.unbind(-1)
         midpoint_error = right / visits.clamp_min(1e-8) - 0.5
         return (visits * midpoint_error.square()).sum() / visits.sum().clamp_min(1e-8)
 
-    def _chunk(self, k, v, gate, state, balance, balance_weight, valid=None):
+    def _node_balance(self, route, probability, token_weight=None):
+        return self._balance_loss(self._balance_totals(route, probability, token_weight)[1])
+
+    def _chunk(self, k, v, gate, state, balance, balance_weight, valid_batch=None, tx=None):
         c = self.cfg
         kw = k
         trajectory = k
@@ -177,10 +257,10 @@ class SHRFLayer(nn.Module):
         else:
             read = write = route
         key_origin, value_origin, feature_origin = state.key_origin, state.value_origin, state.feature_origin
-        if key_origin is None or valid is not None or bool((state.count == 0).any()):
+        if key_origin is None or valid_batch is not None or bool((state.count == 0).any()):
             fresh = state.count == 0
-            if valid is not None:
-                fresh = fresh & valid[:, 0]
+            if valid_batch is not None:
+                fresh = fresh & valid_batch
             if key_origin is None:
                 key_origin = torch.zeros_like(k[:, 0])
                 value_origin = torch.zeros_like(v[:, 0])
@@ -206,7 +286,8 @@ class SHRFLayer(nn.Module):
         scaled_gate = gate
         if clock is not None:
             offsets = torch.arange(elapsed, device=k.device)
-            time = (state.count[:, None] + offsets)[:, :, None, None]
+            row_offsets = offsets if valid_batch is None else offsets * valid_batch[:, None]
+            time = (state.count[:, None] + row_offsets)[:, :, None, None]
             scaled_gate = gate * self._discount(-offsets, gate)
             prefix_scale = self._discount((offsets-1).clamp_min(0), k)[None, :, None, None, None]
             end_scale = self._discount(offsets[-1], k)
@@ -265,79 +346,68 @@ class SHRFLayer(nn.Module):
             previous_pred = parent_pred + correction
             result = result + (rd.mass.unsqueeze(-1) * correction).sum(-2)
             if balance:
-                aux.append(self._node_balance(read[depth-1], rd.right_probability, balance_weight))
+                aux.append(self._balance_totals(read[depth-1], rd.right_probability, balance_weight))
 
-        valid_batch = None if valid is None else valid[:, 0]
-        if state.tape is not None and (valid_batch is None or bool(valid_batch.any())):
+        if state.tape is not None:
             state.tape.record(state.count, kw, v, gate, write[-1].node - c.n_leaves, write[-1].mass,
                               valid_batch=valid_batch)
 
         keep_graph = torch.is_grad_enabled() and not c.detach_chunks
         coalesce = c.coalesce_writes and k.shape[1] > 1
-        restore_invalid = valid_batch is not None and not bool(valid_batch.all())
-        if restore_invalid:
-            previous_heap = state.heap if keep_graph else state.heap.clone()
-            previous_heap_time = None if clock is None else clock.clone()
+        if valid_batch is not None:
+            groups = [group[valid_batch] for group in groups]
+            rows = [row[valid_batch] for row in rows]
             if use_sketch:
-                previous_extra = state.extra if keep_graph else state.extra.clone()
-                previous_extra_time = None if state.extra_time is None else state.extra_time.clone()
-        end = state.count + (elapsed if valid is None else valid.sum(1).to(state.count.dtype))
+                write_slots, extra_rows = write_slots[valid_batch], extra_rows[valid_batch]
+        end = state.count + (elapsed if valid_batch is None else elapsed * valid_batch.to(state.count.dtype))
         if clock is None:
-            state.heap = self._commit(state.heap, groups, rows, keep_graph, coalesce)
+            state.heap = self._commit(state.heap, groups, rows, keep_graph, coalesce, tx=tx)
             if use_sketch:
-                state.extra = self._commit(state.extra, [write_slots], [extra_rows], keep_graph, coalesce)
+                state.extra = self._commit(state.extra, [write_slots], [extra_rows], keep_graph, coalesce, tx=tx)
         else:
-            state.heap = self._commit_decayed(state.heap, clock, groups, rows, end, end_scale, keep_graph)
+            state.heap = self._commit_decayed(state.heap, clock, groups, rows, end, end_scale, keep_graph, tx)
             if use_sketch:
                 state.extra = self._commit_decayed(state.extra, state.extra_time, [write_slots],
-                                                   [extra_rows], end, end_scale, keep_graph)
-        if restore_invalid:
-            state.heap = torch.where(valid_batch[:, None, None, None], state.heap, previous_heap)
-            if previous_heap_time is not None:
-                state.heap_time = torch.where(valid_batch[:, None, None], state.heap_time, previous_heap_time)
-            if use_sketch:
-                state.extra = torch.where(valid_batch[:, None, None, None], state.extra, previous_extra)
-                if previous_extra_time is not None:
-                    state.extra_time = torch.where(valid_batch[:, None, None],
-                                                   state.extra_time, previous_extra_time)
+                                                   [extra_rows], end, end_scale, keep_graph, tx)
         last_key = k[:, -1] if keep_graph else k[:, -1].detach().clone()
         state.previous_key = (last_key if valid_batch is None else
                               torch.where(valid_batch[:, None, None], last_key, state.previous_key))
         state.count = end
-        if valid is None or bool(valid.any()):
-            state.key_origin, state.value_origin, state.feature_origin = key_origin, value_origin, feature_origin
+        state.key_origin, state.value_origin, state.feature_origin = key_origin, value_origin, feature_origin
         result = result + (counts[0] > 1e-8) * value_origin[:, None, None]
-        return result.mean(-2), torch.stack(aux).mean() if aux else k.new_zeros(())
+        if valid_batch is not None:
+            result = result.masked_fill(~valid_batch[:, None, None, None], 0)
+        return result.mean(-2), aux
 
     def forward(self, x, state=None, return_aux=False, *, write_weight=None, valid_mask=None):
         if x.ndim != 3 or x.shape[-1] != self.cfg.d_model:
             raise ValueError("Expected x with shape [batch, time, d_model]")
         B, T, _ = x.shape
+        supplied = state is not None
         if state is None:
             state = self.init_state(B, device=x.device)
-        if state.route_version != self._route_version:
-            raise ValueError("Routing changed. Initialize an empty state or replay the archive.")
-        if state.decay != self.cfg.decay:
-            raise ValueError("State decay differs from the layer configuration")
+        else:
+            self._check_owner(state)
         if state.heap.shape[0] != B or state.heap.device != x.device:
             raise ValueError("State batch or device does not match the input")
+        if (state.heap.shape[1:] != (self.cfg.n_trees, self.cfg.n_nodes, self.lay.dim)
+                or not state.heap.is_contiguous() or not state.extra.is_contiguous()
+                or state.count.shape != (B,) or state.count.dtype != torch.long or state.count.device != x.device):
+            raise ValueError("Invalid recurrent storage for this layer")
         if write_weight is not None and write_weight.shape != (B, T):
             raise ValueError("Expected write_weight with shape [batch, time]")
-        if valid_mask is not None:
-            if valid_mask.shape != (B, T):
-                raise ValueError("Expected valid_mask with shape [batch, time]")
-            valid_mask = valid_mask.to(device=x.device)
-            if valid_mask.dtype != torch.bool:
-                if not bool(((valid_mask == 0) | (valid_mask == 1)).all()):
-                    raise ValueError("valid_mask must contain only booleans or 0/1 values")
-                valid_mask = valid_mask != 0
+        valid_mask = normalize_mask(valid_mask, (B, T), x.device)
         if not T or not B:
-            self.last_aux = x.new_zeros(())
-            return (x, state, self.last_aux) if return_aux else (x, state)
-        if valid_mask is not None and bool(valid_mask.all()):
-            valid_mask = None
+            with stream_transaction() as transaction:
+                transaction.watch_aux(self)
+                aux = self.last_aux = x.new_zeros(())
+            return (x, state, aux) if return_aux else (x, state)
 
         c = self.cfg
+        if supplied:
+            lengths = T if valid_mask is None else valid_mask.sum(1)
+            if not bool(((state.count >= 0) & (state.count <= torch.iinfo(torch.long).max - lengths)).all()):
+                raise ValueError("Recurrent token positions must fit the non-negative int64 range")
         if not bool(torch.isfinite(x).all()):
             raise ValueError("SHRF inputs must be finite")
         # Project in model precision. Keep float32/64 for moments and solves.
@@ -357,57 +427,70 @@ class SHRFLayer(nn.Module):
             gate = gate.pow(c.gate_power)
         weight = None
         if write_weight is not None:
+            if write_weight.is_complex() or not bool(((write_weight >= 0) & (write_weight <= 1)).all()):
+                raise ValueError("write_weight must be real, finite and in [0, 1]")
             weight = write_weight.to(device=x.device, dtype=gate.dtype)
-            if not bool(((weight >= 0) & (weight <= 1)).all()):
-                raise ValueError("write_weight must be finite and in [0, 1]")
             gate = gate * weight
+        valid_mask, order = compact_mask(valid_mask)
+        if order is not None:
+            raw_keys, values, gate = (gather_time(field, order) for field in (raw_keys, values, gate))
+            if weight is not None:
+                weight = gather_time(weight, order)
         if valid_mask is not None:
             gate = gate * valid_mask.to(gate.dtype)
-        output, aux_total = [], raw_keys.new_zeros(())
+        output, balance_chunks = [], []
         keep_graph = torch.is_grad_enabled() and not c.detach_chunks
-        balance = (c.load_balance_weight != 0 and
-                   (return_aux or torch.is_grad_enabled() or valid_mask is not None))
+        balance = c.load_balance_weight != 0 and (return_aux or torch.is_grad_enabled())
         balance_weight = weight.detach() if balance and weight is not None else None
         if balance and valid_mask is not None:
             valid_weight = valid_mask.to(gate.dtype).detach()
             balance_weight = valid_weight if balance_weight is None else balance_weight * valid_weight
-        # A masked row advances on its own clock. Validate and project the
-        # entire input before committing any of these token-wise updates.
-        chunk = 1 if valid_mask is not None else c.chunk_size
+        chunk = c.chunk_size
         if c.decay < 1 and chunk > 1:
             # Keep chunk-local inverse powers bounded even for very short half-lives.
             chunk = min(chunk, max(1, int(16 / -math.log(c.decay))))
-        live_state = state
-        archive_write = nullcontext()
-        if state.tape is not None and T > chunk:
-            # Each chunk records independently. Keep a savepoint for the whole
-            # call and stage state until all those writes have succeeded.
-            archive_write = state.tape._transaction()
-            state = replace(state, heap=state.heap if keep_graph else state.heap.clone(),
-                            extra=state.extra if keep_graph else state.extra.clone(),
-                            heap_time=None if state.heap_time is None else state.heap_time.clone(),
-                            extra_time=None if state.extra_time is None else state.extra_time.clone())
-        with archive_write:
+        with stream_transaction() as transaction:
+            tx = transaction if supplied else None
+            if tx is not None:
+                tx.watch(state)
+                if getattr(state, "_owner", None) is None:
+                    self._bind_state(state)
             with torch.autocast(device_type=x.device.type, enabled=False):
-                for start in range(0, T, chunk):
-                    end = min(start + chunk, T)
-                    previous_history = state.key_history
-                    keys, history = self._contextual_keys(raw_keys[:, start:end], previous_history, keep_graph)
-                    chunk_weight = None if balance_weight is None else balance_weight[:, start:end]
-                    chunk_valid = None if valid_mask is None else valid_mask[:, start:end]
-                    y, aux = self._chunk(keys, values[:, start:end], gate[:, start:end], state,
-                                         balance, chunk_weight, chunk_valid)
-                    state.key_history = (history if chunk_valid is None or history is None else
-                                         torch.where(chunk_valid[:, :, None, None], history, previous_history))
-                    output.append(y)
-                    aux_total = aux_total + (end-start if chunk_weight is None else chunk_weight.sum()) * aux
+                for left, right, valid_batch, any_valid in mask_spans(valid_mask, T):
+                    if not any_valid:
+                        output.append(values.new_zeros((B, right-left, c.d_value)))
+                        continue
+                    for start in range(left, right, chunk):
+                        end = min(start + chunk, right)
+                        previous_history = state.key_history
+                        keys, history = self._contextual_keys(
+                            raw_keys[:, start:end], previous_history, keep_graph)
+                        chunk_weight = None if balance_weight is None else balance_weight[:, start:end]
+                        y, stats = self._chunk(keys, values[:, start:end], gate[:, start:end], state,
+                                              balance, chunk_weight, valid_batch, tx)
+                        state.key_history = (history if valid_batch is None or history is None else
+                                             torch.where(valid_batch[:, None, None, None],
+                                                         history, previous_history))
+                        output.append(y)
+                        if stats:
+                            balance_chunks.append(stats)
             y = self.W_o(torch.cat(output, 1).to(self.W_o.weight.dtype))
-        if state is not live_state:
-            vars(live_state).update(vars(state))
-            state = live_state
-        normalizer = T if balance_weight is None else balance_weight.sum().clamp_min(1e-8)
-        self.last_aux = c.load_balance_weight * aux_total / normalizer
-        return (y, state, self.last_aux) if return_aux else (y, state)
+            if order is not None:
+                y = gather_time(y, order.argsort(dim=1))
+            balance_losses = []
+            for chunks in zip(*balance_chunks, strict=True):
+                if len(chunks) == 1:
+                    totals = chunks[0][1]
+                else:
+                    nodes, parts = zip(*chunks, strict=True)
+                    _, totals = coalesce_rows(torch.cat(nodes), torch.cat(parts))
+                balance_losses.append(self._balance_loss(totals))
+            aux = c.load_balance_weight * torch.stack(balance_losses).mean() if balance_losses else y.new_zeros(())
+            if not bool(torch.isfinite(y).all() & torch.isfinite(aux)):
+                raise ValueError("SHRF produced non-finite output or routing loss")
+            transaction.watch_aux(self)
+            self.last_aux = aux
+        return (y, state, aux) if return_aux else (y, state)
 
     @torch.no_grad()
     def step(self, x_t, state, *, write_weight=None, valid_mask=None):
@@ -418,8 +501,10 @@ class SHRFLayer(nn.Module):
 
     @torch.no_grad()
     def refine_directions(self, keys, values, min_support=8):
-        self.routing.calibrate(keys, values, self.cfg.ridge, min_support)
-        self._route_version += 1
+        if values.ndim != 2 or values.shape[-1] != self.cfg.d_value:
+            raise ValueError("Calibration values must match d_value")
+        if self.routing.calibrate(keys, values, self.cfg.ridge, min_support):
+            self._route_version += 1
 
     @torch.no_grad()
     def consolidate(self, state, budget=None):
@@ -434,34 +519,50 @@ class SHRFLayer(nn.Module):
         limit drops observations, a warning makes the earliest-row truncation
         explicit instead of silently presenting it as an exact recovery.
         """
-        if limit is not None and limit < 1:
+        if limit is not None and (type(limit) is not int or limit < 1):
             raise ValueError("Invalid recovery limit")
-        rows = tape.recover(tree, leaf, t_start, t_end, batch=batch,
-                            limit=None if limit is None else limit + 1)
-        if rows is None:
-            return None
         c = self.cfg
         if query.shape != (c.r_key,):
             raise ValueError("Recovery query must be a single projected key")
-        if limit is not None and rows.time.shape[0] > limit:
+        base = extra = None
+        used = 0
+        truncated = False
+        with closing(tape.iter_recover(tree, leaf, t_start, t_end, batch=batch,
+                                       limit=None if limit is None else limit + 1)) as pages:
+            for rows in pages:
+                stop = rows.found if limit is None else min(rows.found, limit - used)
+                truncated = stop < rows.found
+                if stop == 0:
+                    break
+                key, value = rows.key[:stop].double(), rows.value[:stop].double()
+                weight = rows.weight[:stop].double() * self._discount(t_end - 1 - rows.time[:stop], key)
+                if base is None:
+                    key_origin, value_origin = key[0], value[0]
+                    base = key.new_zeros(self.lay.dim)
+                    if self.sketch is not None:
+                        feature_origin = self.sketch.tree_features(tree, key_origin)
+                        extra = key.new_zeros(self.sketch.dim)
+                    out_dtype = rows.value.dtype
+                keys, values = key - key_origin, value - value_origin
+                base += (contribution(keys, values, self.lay) * weight[:, None]).sum(0)
+                if self.sketch is not None:
+                    phi = self.sketch.tree_features(tree, key) - feature_origin
+                    extra += (self.sketch.contribution(keys, phi, values) * weight[:, None]).sum(0)
+                used += stop
+                if truncated:
+                    break
+        if base is None:
+            return None
+        if truncated:
             warnings.warn(
                 f"Recovery truncated to the earliest {limit} observations in "
                 f"[{t_start}, {t_end}); use limit=None for an exact refit.",
                 UserWarning, stacklevel=2)
-            rows = Recovery(*(column[:limit] for column in
-                              (rows.time, rows.key, rows.value, rows.weight)))
-        key, val, weight = rows.key.double(), rows.value.double(), rows.weight.double().unsqueeze(-1)
-        weight = weight * self._discount(t_end - 1 - rows.time, weight).unsqueeze(-1)
-        query = query.to(key)
-        key_origin, value_origin = key[0], val[0]
-        base = (contribution(key - key_origin, val - value_origin, self.lay) * weight).sum(0)
+        query = query.to(base)
         if self.sketch is None:
             pred = ridge(base, query - key_origin, self.lay, c.ridge)["pred"]
         else:
-            phi = self.sketch.tree_features(tree, key)
             phi_query = self.sketch.tree_features(tree, query)
-            extra = (self.sketch.contribution(key - key_origin, phi - phi[0],
-                                              val - value_origin) * weight).sum(0)
-            pred = self.sketch.joint(base, extra, query - key_origin, phi_query - phi[0],
+            pred = self.sketch.joint(base, extra, query - key_origin, phi_query - feature_origin,
                                     self.lay, c.ridge, c.sketch_ridge)["pred"]
-        return (pred + value_origin).to(rows.value.dtype) if base[0] > 1e-8 else pred.to(rows.value.dtype)
+        return (pred + value_origin if base[0] > 1e-8 else pred).to(out_dtype)

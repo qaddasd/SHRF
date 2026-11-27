@@ -1,0 +1,646 @@
+{
+  "status": "complete",
+  "config": {
+    "device": "cuda",
+    "models": [
+      "local_only",
+      "gqa",
+      "shrf_gated",
+      "hybrid"
+    ],
+    "seeds": [
+      45,
+      79
+    ],
+    "width": 32,
+    "layers": 2,
+    "context": 48,
+    "batch": 2,
+    "steps": 30,
+    "eval_every": 15,
+    "eval_batches": 4,
+    "lr": 0.002,
+    "prefix_lengths": [
+      0,
+      192,
+      512,
+      2048
+    ],
+    "score_bytes": 32,
+    "long_windows": 24
+  },
+  "platform": "Windows-10-10.0.19045-SP0",
+  "python": "3.10.11",
+  "torch": "2.6.0+cu124",
+  "gpu": "NVIDIA GeForce GTX 1650",
+  "source": {
+    "code_sha256": "fdfe82d5d684a9c584f4ebe270eb388a16fa641b783d21152fcdabcec1290195"
+  },
+  "train": {
+    "topics": [
+      "typesseq-mutable",
+      "compound",
+      "yield",
+      "continue",
+      "while",
+      "raise",
+      "else",
+      "unary",
+      "await",
+      "bltin-type-objects",
+      "types",
+      "assert",
+      "try",
+      "in",
+      "bitwise",
+      "truth",
+      "subscriptions",
+      "specialnames",
+      "floating",
+      "bltin-null-object",
+      "booleans",
+      "operator-summary",
+      "nonlocal",
+      "attribute-references",
+      "slicings",
+      "execmodel",
+      "strings",
+      "string-methods",
+      "naming",
+      "typesseq",
+      "power",
+      "sequence-types",
+      "bltin-ellipsis-object",
+      "dict",
+      "dynamic-features",
+      "objects",
+      "numeric-types",
+      "typesmethods",
+      "identifiers",
+      "function",
+      "shifting",
+      "numbers",
+      "with",
+      "id-classes",
+      "del",
+      "atom-identifiers",
+      "debugger",
+      "break",
+      "exprlists",
+      "global",
+      "typesmodules",
+      "binary",
+      "augassign",
+      "exceptions",
+      "for",
+      "context-managers",
+      "imaginary",
+      "lambda",
+      "return",
+      "integers",
+      "formatstrings",
+      "specialattrs",
+      "import"
+    ],
+    "bytes": 379848,
+    "sha256": "9a1251ea191ff5a8786513e789cabc755383a85da38bb923563224d8b7e6a4c9"
+  },
+  "validation": {
+    "topics": [
+      "atom-literals",
+      "typesmapping",
+      "lists",
+      "class",
+      "async",
+      "assignment",
+      "typesfunctions",
+      "pass",
+      "attribute-access",
+      "conversions",
+      "callable-types",
+      "bltin-code-objects",
+      "customization",
+      "comparisons",
+      "calls"
+    ],
+    "bytes": 79612,
+    "sha256": "31f1c1dce5fc087384cdcb9ce4db9a438bfa209f5f44a2fafca97da708e35861"
+  },
+  "ffn_hidden": {
+    "local_only": 88,
+    "gqa": 78,
+    "shrf_gated": 64,
+    "hybrid": 82
+  },
+  "runs": {
+    "45": {
+      "local_only": {
+        "parameters": 29536,
+        "total_seconds": 0.9698302000015246,
+        "tokens": 2880,
+        "tokens_per_second": 2969.591996614946,
+        "val_bpb": 5.114338981538322,
+        "curve": [
+          {
+            "step": 1,
+            "train_nll": 5.649868011474609,
+            "val_bpb": 7.84245806638222
+          },
+          {
+            "step": 15,
+            "train_nll": 4.616818428039551,
+            "val_bpb": 6.258021288010212
+          },
+          {
+            "step": 30,
+            "train_nll": 3.5568549633026123,
+            "val_bpb": 5.114338981538322
+          }
+        ],
+        "validation_targets": 384,
+        "context_probe": {
+          "0": {
+            "bits_per_byte": 5.2181423208093864,
+            "scored_bytes": 768,
+            "tokens_per_second": 16384.384485366343,
+            "max_state_bytes": 1536,
+            "peak_cuda_allocated_above_baseline_bytes": 136192
+          },
+          "192": {
+            "bits_per_byte": 5.21843712773674,
+            "scored_bytes": 768,
+            "tokens_per_second": 29655.552086054606,
+            "max_state_bytes": 1536,
+            "peak_cuda_allocated_above_baseline_bytes": 159232
+          },
+          "512": {
+            "bits_per_byte": 5.21843712773674,
+            "scored_bytes": 768,
+            "tokens_per_second": 32351.28900906614,
+            "max_state_bytes": 1536,
+            "peak_cuda_allocated_above_baseline_bytes": 160256
+          },
+          "2048": {
+            "bits_per_byte": 5.21843712773674,
+            "scored_bytes": 768,
+            "tokens_per_second": 33812.078132225724,
+            "max_state_bytes": 1536,
+            "peak_cuda_allocated_above_baseline_bytes": 179712
+          }
+        }
+      },
+      "gqa": {
+        "parameters": 29472,
+        "total_seconds": 0.37388430000100925,
+        "tokens": 2880,
+        "tokens_per_second": 7702.917720782139,
+        "val_bpb": 5.24956249056234,
+        "curve": [
+          {
+            "step": 1,
+            "train_nll": 5.649913311004639,
+            "val_bpb": 7.91421438780171
+          },
+          {
+            "step": 15,
+            "train_nll": 4.514310836791992,
+            "val_bpb": 6.353467187690149
+          },
+          {
+            "step": 30,
+            "train_nll": 3.514777898788452,
+            "val_bpb": 5.24956249056234
+          }
+        ],
+        "validation_targets": 384,
+        "context_probe": {
+          "0": {
+            "bits_per_byte": 5.309401790138245,
+            "scored_bytes": 768,
+            "tokens_per_second": 19406.97539195096,
+            "max_state_bytes": 16384,
+            "peak_cuda_allocated_above_baseline_bytes": 150528
+          },
+          "192": {
+            "bits_per_byte": 5.303833593842585,
+            "scored_bytes": 768,
+            "tokens_per_second": 26862.928609734656,
+            "max_state_bytes": 114688,
+            "peak_cuda_allocated_above_baseline_bytes": 411136
+          },
+          "512": {
+            "bits_per_byte": 5.304150013256398,
+            "scored_bytes": 768,
+            "tokens_per_second": 28367.808100100723,
+            "max_state_bytes": 278528,
+            "peak_cuda_allocated_above_baseline_bytes": 954880
+          },
+          "2048": {
+            "bits_per_byte": 5.305131030960694,
+            "scored_bytes": 768,
+            "tokens_per_second": 30022.155773617607,
+            "max_state_bytes": 1064960,
+            "peak_cuda_allocated_above_baseline_bytes": 3645952
+          }
+        }
+      },
+      "shrf_gated": {
+        "parameters": 29452,
+        "total_seconds": 3.9171995999986393,
+        "tokens": 2880,
+        "tokens_per_second": 735.2191090801194,
+        "val_bpb": 5.245362158280318,
+        "curve": [
+          {
+            "step": 1,
+            "train_nll": 5.625642776489258,
+            "val_bpb": 7.965472784995465
+          },
+          {
+            "step": 15,
+            "train_nll": 4.694022178649902,
+            "val_bpb": 6.4880482555218695
+          },
+          {
+            "step": 30,
+            "train_nll": 3.6343023777008057,
+            "val_bpb": 5.245362158280318
+          }
+        ],
+        "validation_targets": 384,
+        "context_probe": {
+          "0": {
+            "bits_per_byte": 5.302879090130297,
+            "scored_bytes": 768,
+            "tokens_per_second": 1701.5883706908742,
+            "max_state_bytes": 219552,
+            "peak_cuda_allocated_above_baseline_bytes": 13192704
+          },
+          "192": {
+            "bits_per_byte": 5.301117213863533,
+            "scored_bytes": 768,
+            "tokens_per_second": 2211.122100455387,
+            "max_state_bytes": 219552,
+            "peak_cuda_allocated_above_baseline_bytes": 19514368
+          },
+          "512": {
+            "bits_per_byte": 5.301214785354122,
+            "scored_bytes": 768,
+            "tokens_per_second": 2251.619748610115,
+            "max_state_bytes": 219552,
+            "peak_cuda_allocated_above_baseline_bytes": 19515392
+          },
+          "2048": {
+            "bits_per_byte": 5.30077978390254,
+            "scored_bytes": 768,
+            "tokens_per_second": 2360.192482963136,
+            "max_state_bytes": 219552,
+            "peak_cuda_allocated_above_baseline_bytes": 19534848
+          }
+        }
+      },
+      "hybrid": {
+        "parameters": 29397,
+        "total_seconds": 1.7625852000019222,
+        "tokens": 2880,
+        "tokens_per_second": 1633.9635666955896,
+        "val_bpb": 5.304163542558265,
+        "curve": [
+          {
+            "step": 1,
+            "train_nll": 5.680171966552734,
+            "val_bpb": 7.9510315737851665
+          },
+          {
+            "step": 15,
+            "train_nll": 4.578505039215088,
+            "val_bpb": 6.464849687729636
+          },
+          {
+            "step": 30,
+            "train_nll": 3.5844593048095703,
+            "val_bpb": 5.304163542558265
+          }
+        ],
+        "validation_targets": 384,
+        "context_probe": {
+          "0": {
+            "bits_per_byte": 5.395977483953506,
+            "scored_bytes": 768,
+            "tokens_per_second": 3124.8105481826356,
+            "max_state_bytes": 117200,
+            "peak_cuda_allocated_above_baseline_bytes": 12880384
+          },
+          "192": {
+            "bits_per_byte": 5.37849315439129,
+            "scored_bytes": 768,
+            "tokens_per_second": 4348.937167799274,
+            "max_state_bytes": 166352,
+            "peak_cuda_allocated_above_baseline_bytes": 19604992
+          },
+          "512": {
+            "bits_per_byte": 5.378763396463346,
+            "scored_bytes": 768,
+            "tokens_per_second": 4464.898836673512,
+            "max_state_bytes": 248272,
+            "peak_cuda_allocated_above_baseline_bytes": 19679744
+          },
+          "2048": {
+            "bits_per_byte": 5.376833493146688,
+            "scored_bytes": 768,
+            "tokens_per_second": 4576.310723871216,
+            "max_state_bytes": 641488,
+            "peak_cuda_allocated_above_baseline_bytes": 20092416
+          }
+        }
+      }
+    },
+    "79": {
+      "local_only": {
+        "parameters": 29536,
+        "total_seconds": 0.28070450000086566,
+        "tokens": 2880,
+        "tokens_per_second": 10259.899645324953,
+        "val_bpb": 5.148228162890838,
+        "curve": [
+          {
+            "step": 1,
+            "train_nll": 5.552021503448486,
+            "val_bpb": 7.853682858056084
+          },
+          {
+            "step": 15,
+            "train_nll": 4.402077674865723,
+            "val_bpb": 6.42215017913872
+          },
+          {
+            "step": 30,
+            "train_nll": 3.6505143642425537,
+            "val_bpb": 5.148228162890838
+          }
+        ],
+        "validation_targets": 384,
+        "context_probe": {
+          "0": {
+            "bits_per_byte": 5.246368858727144,
+            "scored_bytes": 768,
+            "tokens_per_second": 21666.02721911488,
+            "max_state_bytes": 1536,
+            "peak_cuda_allocated_above_baseline_bytes": 136192
+          },
+          "192": {
+            "bits_per_byte": 5.2469663551200165,
+            "scored_bytes": 768,
+            "tokens_per_second": 32796.92626452755,
+            "max_state_bytes": 1536,
+            "peak_cuda_allocated_above_baseline_bytes": 159232
+          },
+          "512": {
+            "bits_per_byte": 5.2469663551200165,
+            "scored_bytes": 768,
+            "tokens_per_second": 33802.099271723935,
+            "max_state_bytes": 1536,
+            "peak_cuda_allocated_above_baseline_bytes": 160256
+          },
+          "2048": {
+            "bits_per_byte": 5.2469663551200165,
+            "scored_bytes": 768,
+            "tokens_per_second": 34989.10830826338,
+            "max_state_bytes": 1536,
+            "peak_cuda_allocated_above_baseline_bytes": 179712
+          }
+        }
+      },
+      "gqa": {
+        "parameters": 29472,
+        "total_seconds": 0.33105559999967227,
+        "tokens": 2880,
+        "tokens_per_second": 8699.44504790993,
+        "val_bpb": 5.327795420639347,
+        "curve": [
+          {
+            "step": 1,
+            "train_nll": 5.589879512786865,
+            "val_bpb": 8.097789013297975
+          },
+          {
+            "step": 15,
+            "train_nll": 4.618074893951416,
+            "val_bpb": 6.581705707615484
+          },
+          {
+            "step": 30,
+            "train_nll": 3.7126801013946533,
+            "val_bpb": 5.327795420639347
+          }
+        ],
+        "validation_targets": 384,
+        "context_probe": {
+          "0": {
+            "bits_per_byte": 5.36782406732614,
+            "scored_bytes": 768,
+            "tokens_per_second": 19489.615691610157,
+            "max_state_bytes": 16384,
+            "peak_cuda_allocated_above_baseline_bytes": 150528
+          },
+          "192": {
+            "bits_per_byte": 5.343363748815851,
+            "scored_bytes": 768,
+            "tokens_per_second": 27516.680964213,
+            "max_state_bytes": 114688,
+            "peak_cuda_allocated_above_baseline_bytes": 411136
+          },
+          "512": {
+            "bits_per_byte": 5.3441955142429745,
+            "scored_bytes": 768,
+            "tokens_per_second": 29803.29278915343,
+            "max_state_bytes": 278528,
+            "peak_cuda_allocated_above_baseline_bytes": 954880
+          },
+          "2048": {
+            "bits_per_byte": 5.344056609588628,
+            "scored_bytes": 768,
+            "tokens_per_second": 29193.445112490346,
+            "max_state_bytes": 1064960,
+            "peak_cuda_allocated_above_baseline_bytes": 3645952
+          }
+        }
+      },
+      "shrf_gated": {
+        "parameters": 29452,
+        "total_seconds": 3.4959255999983725,
+        "tokens": 2880,
+        "tokens_per_second": 823.8161590170399,
+        "val_bpb": 5.046325604540884,
+        "curve": [
+          {
+            "step": 1,
+            "train_nll": 5.6007843017578125,
+            "val_bpb": 7.90128576400575
+          },
+          {
+            "step": 15,
+            "train_nll": 4.4399638175964355,
+            "val_bpb": 6.360128763688668
+          },
+          {
+            "step": 30,
+            "train_nll": 3.6526920795440674,
+            "val_bpb": 5.046325604540884
+          }
+        ],
+        "validation_targets": 384,
+        "context_probe": {
+          "0": {
+            "bits_per_byte": 5.217750544330721,
+            "scored_bytes": 768,
+            "tokens_per_second": 1672.3627894903902,
+            "max_state_bytes": 219552,
+            "peak_cuda_allocated_above_baseline_bytes": 13192704
+          },
+          "192": {
+            "bits_per_byte": 5.2149398605314445,
+            "scored_bytes": 768,
+            "tokens_per_second": 2250.6942675954424,
+            "max_state_bytes": 219552,
+            "peak_cuda_allocated_above_baseline_bytes": 19514368
+          },
+          "512": {
+            "bits_per_byte": 5.215216408634032,
+            "scored_bytes": 768,
+            "tokens_per_second": 2210.291156933532,
+            "max_state_bytes": 219552,
+            "peak_cuda_allocated_above_baseline_bytes": 19515392
+          },
+          "2048": {
+            "bits_per_byte": 5.21530767409409,
+            "scored_bytes": 768,
+            "tokens_per_second": 2306.882222197706,
+            "max_state_bytes": 219552,
+            "peak_cuda_allocated_above_baseline_bytes": 19534848
+          }
+        }
+      },
+      "hybrid": {
+        "parameters": 29397,
+        "total_seconds": 1.8743508999996266,
+        "tokens": 2880,
+        "tokens_per_second": 1536.5319268662947,
+        "val_bpb": 5.367307402779172,
+        "curve": [
+          {
+            "step": 1,
+            "train_nll": 5.657066822052002,
+            "val_bpb": 8.094267324556256
+          },
+          {
+            "step": 15,
+            "train_nll": 4.706580638885498,
+            "val_bpb": 6.687906714349777
+          },
+          {
+            "step": 30,
+            "train_nll": 3.783515691757202,
+            "val_bpb": 5.367307402779172
+          }
+        ],
+        "validation_targets": 384,
+        "context_probe": {
+          "0": {
+            "bits_per_byte": 5.457545811109859,
+            "scored_bytes": 768,
+            "tokens_per_second": 2955.427307438434,
+            "max_state_bytes": 117200,
+            "peak_cuda_allocated_above_baseline_bytes": 12880384
+          },
+          "192": {
+            "bits_per_byte": 5.437188110072127,
+            "scored_bytes": 768,
+            "tokens_per_second": 4248.064191287855,
+            "max_state_bytes": 166352,
+            "peak_cuda_allocated_above_baseline_bytes": 19604992
+          },
+          "512": {
+            "bits_per_byte": 5.439316596022981,
+            "scored_bytes": 768,
+            "tokens_per_second": 4151.2503749921325,
+            "max_state_bytes": 248272,
+            "peak_cuda_allocated_above_baseline_bytes": 19679744
+          },
+          "2048": {
+            "bits_per_byte": 5.440284485718261,
+            "scored_bytes": 768,
+            "tokens_per_second": 4252.788654132749,
+            "max_state_bytes": 641488,
+            "peak_cuda_allocated_above_baseline_bytes": 20092416
+          }
+        }
+      }
+    }
+  },
+  "context_protocol": {
+    "prefix_bytes": [
+      0,
+      192,
+      512,
+      2048
+    ],
+    "scored_bytes_per_window": 32,
+    "windows": 24,
+    "distinct_topics": 7,
+    "seed": 17,
+    "windows_sha256": "632205f9ffdb4e04b57bdc8b698c103b1c0b1e557927672d0826eeb9ad87f2a9",
+    "batch": 2,
+    "chunk": 48
+  },
+  "summary": {
+    "local_only": {
+      "parameters": 29536,
+      "val_bpb_mean": 5.1312835722145795,
+      "val_bpb_stdev": 0.023963269943225035,
+      "train_tokens_per_second_mean": 6614.745820969949,
+      "context_bpb_mean": {
+        "0": 5.232255589768265,
+        "192": 5.232701741428379,
+        "512": 5.232701741428379,
+        "2048": 5.232701741428379
+      }
+    },
+    "gqa": {
+      "parameters": 29472,
+      "val_bpb_mean": 5.288678955600844,
+      "val_bpb_stdev": 0.05531903536954485,
+      "train_tokens_per_second_mean": 8201.181384346035,
+      "context_bpb_mean": {
+        "0": 5.338612928732193,
+        "192": 5.3235986713292185,
+        "512": 5.3241727637496865,
+        "2048": 5.324593820274661
+      }
+    },
+    "shrf_gated": {
+      "parameters": 29452,
+      "val_bpb_mean": 5.145843881410601,
+      "val_bpb_stdev": 0.14074009685315406,
+      "train_tokens_per_second_mean": 779.5176340485797,
+      "context_bpb_mean": {
+        "0": 5.260314817230508,
+        "192": 5.258028537197489,
+        "512": 5.258215596994077,
+        "2048": 5.258043728998315
+      }
+    },
+    "hybrid": {
+      "parameters": 29397,
+      "val_bpb_mean": 5.335735472668718,
+      "val_bpb_stdev": 0.04464945175249892,
+      "train_tokens_per_second_mean": 1585.2477467809422,
+      "context_bpb_mean": {
+        "0": 5.426761647531682,
+        "192": 5.407840632231709,
+        "512": 5.4090399962431635,
+        "2048": 5.408558989432475
+      }
+    }
+  }
+}

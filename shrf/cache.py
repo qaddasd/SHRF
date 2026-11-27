@@ -20,71 +20,45 @@ from collections.abc import Iterable
 from copy import deepcopy
 from dataclasses import fields
 from typing import TypeAlias
+from uuid import uuid4
 
 import torch
 from torch import Tensor
 
+from .attention import AttentionState, LocalState
+from .delta import SHRFDeltaState
+from .episodic import EpisodicTier
 from .layer import SHRFState
 from .tape import IDTape
 
-BlockState: TypeAlias = SHRFState | tuple[SHRFState, Tensor]
+MemoryState: TypeAlias = SHRFState | SHRFDeltaState | AttentionState | LocalState
+BlockState: TypeAlias = MemoryState | tuple[MemoryState, Tensor]
+
+
+def _is_memory_state(state) -> bool:
+    return isinstance(state, (SHRFState, SHRFDeltaState, AttentionState, LocalState))
+
+
+def _state_batch(state: MemoryState) -> int:
+    return state.count.shape[0]
 
 
 def _is_block_state(state) -> bool:
-    return isinstance(state, SHRFState) or (
+    return _is_memory_state(state) or (
         isinstance(state, tuple) and len(state) == 2
-        and isinstance(state[0], SHRFState) and isinstance(state[1], Tensor)
-        and state[1].ndim == 3 and state[1].shape[0] == state[0].heap.shape[0]
+        and _is_memory_state(state[0]) and isinstance(state[1], Tensor)
+        and state[1].ndim == 3 and state[1].shape[0] == _state_batch(state[0])
     )
 
 
-def _memory_state(state: BlockState) -> SHRFState:
+def _memory_state(state: BlockState) -> MemoryState:
     return state[0] if isinstance(state, tuple) else state
 
 
-def _snapshot_tape(tape: IDTape) -> IDTape:
-    """Force IDTape's snapshot form, never its shared file-reference form."""
-    path, wal, identity, snapshot = tape.__getstate__()
-    if snapshot is None:
-        # ``reference`` checkpoints intentionally point at the same file.  A
-        # cache branch instead needs a private archive, even for divergent row
-        # writes at identical batch/time coordinates.
-        with tape._transaction():
-            snapshot = "\n".join(tape.db.iterdump())
-    restored = IDTape.__new__(IDTape)
-    restored.__setstate__((":memory:", False, identity, snapshot))
-    return restored
-
-
-def _reorder_tape(tape: IDTape, order: list[int]) -> IDTape:
-    """Snapshot an archive and select/copy its batch rows in ``order``."""
-    restored = _snapshot_tape(tape)
-    observations = {}
-    routes = {}
-    for row in restored.db.execute("SELECT batch,t,key,value,gate FROM obs"):
-        observations.setdefault(row[0], []).append(row[1:])
-    for row in restored.db.execute("SELECT batch,tree,leaf,t,mass FROM route"):
-        routes.setdefault(row[0], []).append(row[1:])
-
-    new_observations = []
-    new_routes = []
-    for new_batch, old_batch in enumerate(order):
-        new_observations.extend((new_batch, *row) for row in observations.get(old_batch, ()))
-        new_routes.extend((new_batch, *row) for row in routes.get(old_batch, ()))
-
-    # Duplicate beam indices must duplicate archive rows, rather than remap a
-    # single row or leave stale batches that would conflict on the next write.
-    with restored._transaction():
-        restored.db.execute("DELETE FROM route")
-        restored.db.execute("DELETE FROM obs")
-        restored.db.executemany("INSERT INTO obs VALUES(?,?,?,?,?)", new_observations)
-        restored.db.executemany("INSERT INTO route VALUES(?,?,?,?,?)", new_routes)
-    return restored
-
-
-def _clone_memory(state: SHRFState, order: list[int] | None) -> SHRFState:
-    batch = state.heap.shape[0]
-    index = None if order is None else torch.tensor(order, dtype=torch.long, device=state.heap.device)
+def _clone_memory(state: MemoryState, order: list[int] | None) -> MemoryState:
+    batch = _state_batch(state)
+    anchor = state.count
+    index = None if order is None else torch.tensor(order, dtype=torch.long, device=anchor.device)
     values = {}
     for field in fields(state):
         value = getattr(state, field.name)
@@ -93,22 +67,43 @@ def _clone_memory(state: SHRFState, order: list[int] | None) -> SHRFState:
                       if index is not None and value.ndim and value.shape[0] == batch
                       else value.clone())
         elif isinstance(value, IDTape):
-            copied = _snapshot_tape(value) if order is None else _reorder_tape(value, order)
+            copied = value._copy_prefix(state.count.tolist(), order)
         else:
             copied = deepcopy(value)
         values[field.name] = copied
-    return SHRFState(**values)
+    cloned = type(state)(**values)
+    if hasattr(state, "_owner"):
+        cloned._owner, cloned._stamp = state._owner, state._stamp
+    if hasattr(state, "_decoder_binding"):
+        cloned._decoder_binding = state._decoder_binding
+    return cloned
 
 
 def _clone_state(state: BlockState, order: list[int] | None = None) -> BlockState:
     memory = _clone_memory(_memory_state(state), order)
-    if isinstance(state, SHRFState):
+    if _is_memory_state(state):
         return memory
     history = state[1]
     if order is None:
         return memory, history.clone()
     index = torch.tensor(order, dtype=torch.long, device=history.device)
     return memory, history.index_select(0, index)
+
+
+def _copy_states(states, order=None):
+    copied = [_clone_state(state, order) for state in states]
+    # Each copy is independently addressable, including before its next update.
+    # Preserve the mismatch if the caller supplied an already mixed cache.
+    branches = {}
+    for state in copied:
+        memory = _memory_state(state)
+        binding = getattr(memory, "_decoder_binding", None)
+        if binding is not None:
+            weights, branch = binding
+            if branch not in branches:
+                branches[branch] = uuid4().hex
+            memory._decoder_binding = weights, branches[branch]
+    return copied
 
 
 def _as_indices(indices, *, name: str) -> list[int]:
@@ -144,7 +139,8 @@ class RecurrentCache:
     memory cost linear in all heaps, auxiliary tensors and archived SQLite rows.
     """
 
-    def __init__(self, states: Iterable[BlockState] | BlockState | None = None):
+    def __init__(self, states: Iterable[BlockState] | BlockState | None = None, *,
+                 episodic: EpisodicTier | None = None):
         if states is None:
             self.states = []
         elif _is_block_state(states):
@@ -152,7 +148,10 @@ class RecurrentCache:
         else:
             self.states = list(states)
             if not all(_is_block_state(state) for state in self.states):
-                raise TypeError("Expected a SHRFState or a block state with local history")
+                raise TypeError("Expected a SHRFState, SHRFDeltaState, AttentionState, LocalState, or block tuple")
+        if episodic is not None and not isinstance(episodic, EpisodicTier):
+            raise TypeError("episodic must be an EpisodicTier or None")
+        self.episodic = episodic
 
     @property
     def current(self) -> list[BlockState]:
@@ -171,13 +170,14 @@ class RecurrentCache:
     def append(self, state: BlockState) -> RecurrentCache:
         """Append the live current recurrent state for the next decoder block."""
         if not _is_block_state(state):
-            raise TypeError("Expected a SHRFState or a block state with local history")
+            raise TypeError("Expected a SHRFState, SHRFDeltaState, AttentionState, LocalState, or block tuple")
         self.states.append(state)
         return self
 
     def clone(self) -> RecurrentCache:
         """Return an independent full copy of the current recurrent state."""
-        return RecurrentCache([_clone_state(state) for state in self.states])
+        episodic = None if self.episodic is None else EpisodicTier.restore(self.episodic.snapshot())
+        return RecurrentCache(_copy_states(self.states), episodic=episodic)
 
     fork = clone
 
@@ -191,8 +191,9 @@ class RecurrentCache:
         """Replace current states with a fresh copy of a saved prefix."""
         if not isinstance(prefix, RecurrentCache):
             raise TypeError("prefix must be a RecurrentCache snapshot")
-        restored = [_clone_state(state) for state in prefix.states]
+        restored = _copy_states(prefix.states)
         self.states[:] = restored
+        self.episodic = None if prefix.episodic is None else EpisodicTier.restore(prefix.episodic.snapshot())
         return self
 
     rollback = restore
@@ -201,8 +202,8 @@ class RecurrentCache:
     def _batch_size(self) -> int:
         if not self.states:
             return 0
-        batch = _memory_state(self.states[0]).heap.shape[0]
-        if any(_memory_state(state).heap.shape[0] != batch for state in self.states):
+        batch = _state_batch(_memory_state(self.states[0]))
+        if any(_state_batch(_memory_state(state)) != batch for state in self.states):
             raise ValueError("All recurrent states must have the same batch size")
         return batch
 
@@ -212,7 +213,7 @@ class RecurrentCache:
         batch = self._batch_size()
         if any(index < 0 or index >= batch for index in indices):
             raise IndexError(f"order index outside recurrent batch of size {batch}")
-        reordered = [_clone_state(state, indices) for state in self.states]
+        reordered = _copy_states(self.states, indices)
         self.states[:] = reordered
         return self
 
@@ -222,10 +223,13 @@ class RecurrentCache:
         ``finished`` is either a boolean mask with one entry per batch row or
         an iterable of integer row indices to remove.
         """
+        boolean_tensor = isinstance(finished, Tensor) and finished.dtype == torch.bool
         if isinstance(finished, Tensor):
+            if finished.ndim != 1:
+                raise ValueError("finished must be one-dimensional")
             finished = finished.detach().cpu().tolist()
         raw = list(finished)
-        if raw and all(isinstance(value, bool) for value in raw):
+        if boolean_tensor or (raw and all(isinstance(value, bool) for value in raw)):
             batch = self._batch_size()
             if len(raw) != batch:
                 raise ValueError("finished boolean mask must match the recurrent batch size")

@@ -77,6 +77,29 @@ class TapeTest(unittest.TestCase):
             tape.db.rollback()
             self.assertIsNone(tape.recover_time(0, 2))
 
+    def test_archive_rejects_shape_and_dtype_drift_even_after_legacy_restore(self):
+        keys = torch.ones(1, 2, 1, 2)
+        values = torch.ones(1, 2, 3)
+        leaves = torch.zeros(1, 2, 1, 1, dtype=torch.long)
+        mass = torch.ones_like(leaves, dtype=torch.float32)
+        gate = torch.ones(1, 2)
+        with IDTape() as tape:
+            tape.record(torch.tensor([0]), keys, values, gate, leaves, mass)
+            tape.db.execute("DROP TABLE observation_schema")
+            data = BytesIO()
+            torch.save(tape, data)
+        data.seek(0)
+        with torch.load(data, weights_only=False) as restored:
+            for key, value in ((keys[..., :1], values), (keys, values.double())):
+                with self.assertRaisesRegex(TapeConflictError, "observation schema"):
+                    restored.record(torch.tensor([2]), key, value, gate, leaves, mass)
+            restored.record(torch.tensor([2]), keys, values, gate, leaves, mass)
+            with self.assertRaisesRegex(TapeConflictError, "observation schema"):
+                restored.record(torch.tensor([4]), keys.double(), values, gate, leaves, mass)
+            record = restored.recover_time(0, 6)
+            self.assertEqual(record.time.tolist(), [0, 1, 2, 3])
+            torch.testing.assert_close(record.value, values[0].repeat(2, 1))
+
     @torch.no_grad()
     def test_conflict_in_later_chunk_keeps_archive_and_recurrent_state_at_entry(self):
         layer = SHRFLayer(SHRFConfig(d_model=2, n_trees=1, depth=1, r_key=2, d_value=2,

@@ -2,9 +2,12 @@
 
 ## Checkpoints and retries
 
-`torch.save(state, path)` can serialize a state with an `IDTape`.
-Load a checkpoint you created with `torch.load(path, weights_only=False)`
-and restore compatible weights, routing and decay settings before resuming.
+For portable decoder snapshots, use the
+[tensor-only streaming checkpoint API](STREAMING.md).
+`torch.save(state, path)` can also serialize a state with an `IDTape`.
+Load that legacy checkpoint with `torch.load(path, weights_only=False)`
+when it comes from trusted local storage. Bound states require the same
+live layer and weight revision, so use the portable API for a new instance.
 The default checkpoint embeds a consistent SQLite dump for memory and disk
 tapes and restores it as an independent in-memory archive. Snapshot size
 grows with the archive. For a small checkpoint that reopens an existing
@@ -13,13 +16,19 @@ records its host path and database identity.
 
 Replaying identical observations and route weights is idempotent in the
 archive. A conflicting payload, route, or omitted prior observation raises
-`TapeConflictError`. A failed multi-chunk forward rolls back its archive
-writes and leaves the input recurrent state intact. To provide this behavior,
-archive-backed multi-chunk inference stages the hot moment buffers before committing.
+`TapeConflictError`. A failed recurrent forward rolls back its archive
+writes and all affected recurrent tensors across chunks and decoder blocks.
+The rollback log saves each changed row once per transaction, including
+when a long append revisits the same nodes in multiple chunks.
 Restore a matching state or use a separate archive for a divergent stream.
 Positions with no archived write are omitted from the tape.
-Record operations use SQLite savepoints. A caller's outer transaction
-can still commit or roll back the entire operation.
+Direct `IDTape.record` operations support caller-owned SQLite savepoints.
+An archive records the observed key and value shapes and dtypes. Incompatible
+observations raise `TapeConflictError` before a write. Older consistent tapes
+install their schema on the first successful append.
+Layer and decoder updates require control of their own transaction and accept
+one archive connection per call. A passed-in open transaction is rejected
+before archive or recurrent state is updated.
 
 `IDTape(path, wal=True)` enables SQLite WAL with `synchronous=NORMAL`
 for file-backed tapes. It can improve read/write concurrency. A system
@@ -29,7 +38,13 @@ crash or power loss may roll back recent commits in this mode.
 ## Numerical behavior
 
 PyTorch validates each input call, projection range and user write weights
-before updating any chunk. The native backend rejects a nonfinite token and
+before updating any chunk. Write weights are checked before dtype conversion,
+and logical counters are checked before addition. Non-finite PyTorch
+predictions abort the recurrent transaction. A failed routing calibration
+leaves live directions and thresholds intact across tree depths.
+RMSNorm scales inputs before squaring them to keep large finite activations
+in the numerical range of the computation.
+The native backend rejects a nonfinite token and
 leaves its history and moments untouched. Native prefill validates all raw
 inputs before decoding. A projection range failure during native prefill
 raises `NativePrefillError`, which exposes `accepted_position`,
@@ -38,6 +53,8 @@ starting at `accepted_position`; reset the stream before replaying the full
 input. The constructor checks size arithmetic and enforces a 512 MiB native
 state limit with fallible allocations. Caller-owned `step_into` and
 `prefill_into` APIs reject overlapping input/output and weight/output buffers.
+For `step` and `prefill`, a result beyond the input dtype's range is returned
+in FP64. This also applies to a partial result during a failed prefill.
 
 Rust checks Cholesky pivots before division or square root. If the solve
 fails, the node uses its finite intercept and centered value variance for
@@ -69,10 +86,12 @@ with FP64 moments, a relative discrepancy of 0.000323%. Test
 
 Call `consolidate(state, budget)` at a maintenance boundary to rank
 observed leaves by affine residual mass. Empty leaves stay unassigned.
+A configured `sketch_budget` also limits initial allocation. Use
+`state_bytes(batch)` to size the hot state before creating it.
 A selected leaf can regain a sketch by replaying its archived observations
 with their original route weights, current decay and saved origins. Rebuild
-work is bounded by the selected leaves' archived records and sits outside
-token decoding.
+work streams each leaf's archived records in bounded pages outside token
+decoding. The total rebuild time can grow with the size of the archive.
 
 Full cross-chunk gradients are enabled by default. The resulting graph
 grows with context. Set `detach_chunks=True` for truncated BPTT when its
@@ -83,9 +102,11 @@ Balancing averages the right-branch probability **per visited node** before
 squaring its deviation from one half. The reduction weights node penalties
 by detached visit masses. Opposite imbalances at different nodes therefore
 contribute separately.
-An explicit `write_weight` mask also weights these visit masses and the
-chunk reduction. Right-padding with weight zero leaves the auxiliary loss
-unchanged. An entirely masked batch has zero routing balance loss.
+Visit mass and right-branch mass accumulate across all chunks of a forward
+pass before the node penalty is computed. `write_weight` also scales the
+visit masses. Right padding, interior padding and zero-weight positions leave
+the valid tokens' contributions intact. An entirely masked batch has zero
+routing balance loss.
 
 ## Optional forgetting
 

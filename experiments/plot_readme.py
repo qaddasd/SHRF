@@ -102,6 +102,106 @@ def memory_figure(memory, compact, output):
     image.resize((width, height), Image.Resampling.LANCZOS).save(output, optimize=True)
 
 
+def omega_figure(output: Path):
+    mem_comp = result("omega_memory_comparison")["summary"]
+    assoc = result("omega_associative_benchmark")["summary"]
+
+    width, height = 1140, 420
+    image = Image.new("RGB", (width * SCALE, height * SCALE), BACKGROUND)
+    draw = ImageDraw.Draw(image)
+
+    def box(x0, y0, x1, y1, radius, fill, outline=None):
+        draw.rounded_rectangle(
+            tuple(int(v * SCALE) for v in (x0, y0, x1, y1)),
+            radius=radius * SCALE, fill=fill, outline=outline, width=SCALE if outline else 0,
+        )
+
+    def text(x, y, value, size, *, bold=False, color=INK, anchor="lt"):
+        draw.text((x * SCALE, y * SCALE), value, font=font(size, bold), fill=color, anchor=anchor)
+
+    text(24, 20, "SHRF-Omega vs Local-Only & GQA (GTX 1650 · 3 Seeds)", 25, bold=True)
+    text(24, 52, "Parameter-matched models across associative recall, length extrapolation, and language modeling", 14, color=MUTED)
+
+    # Panel 1: Associative Recall & Extrapolation (MQAR, NIAH-512, KV-Overwrite)
+    p1_x = 24
+    box(p1_x, 86, p1_x + 350, 396, 13, "white")
+    text(p1_x + 20, 104, "ASSOCIATIVE MEMORY", 11, bold=True, color=SHRF)
+    text(p1_x + 20, 124, "Recall & Extrapolation", 20, bold=True)
+    text(p1_x + 20, 152, "Width 48 · ~56k params · 3-seed mean", 12, color=MUTED)
+
+    tasks = [("MQAR", "mqar_mean"), ("NIAH 96->512", "niah_512_mean"), ("KV-Overwrite", "overwrite_mean")]
+    models = [("local_only", "Local", "#9aa9be"), ("gqa", "GQA", BASELINE), ("shrf_omega", "SHRF-Omega", SHRF)]
+    for ti, (tlabel, key) in enumerate(tasks):
+        base_y = 186 + ti * 62
+        text(p1_x + 20, base_y, tlabel, 12, bold=True)
+        for mi, (mkey, mname, mcol) in enumerate(models):
+            val = assoc[mkey][key]
+            by = base_y + 18 + mi * 12
+            box(p1_x + 92, by, p1_x + 296, by + 9, 4, "#e5ebf3")
+            w = max(4, 204 * val)
+            box(p1_x + 92, by, p1_x + 92 + w, by + 9, 4, mcol)
+            text(p1_x + 20, by + 4, mname, 10, color=MUTED, anchor="lm")
+            text(p1_x + 332, by + 4, f"{val*100:5.1f}%", 10, bold=(mkey == "shrf_omega"), color=INK, anchor="rm")
+
+    # Panel 2: Long-context BPB curve (0 -> 2048 bytes)
+    p2_x = 395
+    box(p2_x, 86, p2_x + 350, 396, 13, "white")
+    text(p2_x + 20, 104, "LONG-CONTEXT BPB ↓", 11, bold=True, color=SHRF)
+    text(p2_x + 20, 124, "0 -> 2,048 Bytes Prefix", 20, bold=True)
+    text(p2_x + 20, 152, "Lower bits/byte is better · 99k params", 12, color=MUTED)
+
+    gx0, gx1, gy0, gy1 = p2_x + 48, p2_x + 328, 194, 344
+    prefixes = ["0", "256", "512", "1024", "2048"]
+    y_min, y_max = 2.6, 4.6
+    for y_val in (2.8, 3.2, 3.6, 4.0, 4.4):
+        yy = gy1 - (y_val - y_min) / (y_max - y_min) * (gy1 - gy0)
+        draw.line((gx0 * SCALE, yy * SCALE, gx1 * SCALE, yy * SCALE), fill="#e5ebf3", width=SCALE)
+        text(gx0 - 6, yy, f"{y_val:.1f}", 10, color=MUTED, anchor="rm")
+    for pi, plab in enumerate(prefixes):
+        xx = gx0 + pi / (len(prefixes) - 1) * (gx1 - gx0)
+        text(xx, gy1 + 10, plab, 10, color=MUTED, anchor="mt")
+
+    for mkey, mname, mcol in models:
+        pts = []
+        for pi, plab in enumerate(prefixes):
+            val = mem_comp[mkey]["context_bpb_mean"][plab]
+            xx = gx0 + pi / (len(prefixes) - 1) * (gx1 - gx0)
+            yy = gy1 - (val - y_min) / (y_max - y_min) * (gy1 - gy0)
+            pts.append((xx * SCALE, yy * SCALE))
+        draw.line(pts, fill=mcol, width=3 * SCALE)
+        for px, py in pts:
+            r = 3.5 * SCALE
+            draw.ellipse((px - r, py - r, px + r, py + r), fill=mcol)
+        end_val = mem_comp[mkey]["context_bpb_mean"]["2048"]
+        if mkey == "local_only":
+            text(gx1 - 2, pts[-1][1] / SCALE + 8, f"{mname}: {end_val:.2f}", 10, bold=True, color=mcol, anchor="rt")
+        else:
+            text(gx1 - 2, pts[-1][1] / SCALE - 10, f"{mname}: {end_val:.2f}", 10, bold=True, color=mcol, anchor="rb")
+    text(p2_x + 20, 372, "GQA collapses (+1.10 bpb); SHRF-Omega stays flat", 11, bold=True, color=MUTED)
+
+    # Panel 3: Short-Context LM BPB & Speed
+    p3_x = 766
+    box(p3_x, 86, p3_x + 350, 396, 13, "white")
+    text(p3_x + 20, 104, "LANGUAGE & SPEED", 11, bold=True, color=SHRF)
+    text(p3_x + 20, 124, "Validation BPB & tok/s", 20, bold=True)
+    text(p3_x + 20, 152, "Python docs (ctx=96) · 180 updates", 12, color=MUTED)
+
+    for idx, (mkey, mname, mcol) in enumerate(models):
+        y = 192 + idx * 58
+        bpb = mem_comp[mkey]["val_bpb_mean"]
+        tps = mem_comp[mkey]["train_tokens_per_second_mean"]
+        text(p3_x + 20, y, mname, 13, bold=True, color=INK)
+        text(p3_x + 330, y, f"{bpb:.3f} bpb  |  {tps:,.0f} tok/s", 12, bold=(mkey == "shrf_omega"), color=INK, anchor="rt")
+        box(p3_x + 20, y + 22, p3_x + 330, y + 32, 5, "#e5ebf3")
+        # Show inverted quality bar so shorter BPB -> longer/better bar
+        score = max(0.15, min(1.0, (3.4 - bpb) / (3.4 - 2.5)))
+        box(p3_x + 20, y + 22, p3_x + 20 + 310 * score, y + 32, 5, mcol)
+    text(p3_x + 20, 372, "Beats GQA by 0.30 bpb & 1.38 bpb at ctx=2048", 11, bold=True, color=SHRF)
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    image.resize((width, height), Image.Resampling.LANCZOS).save(output, optimize=True)
+
+
 def main():
     memory = result("complexity")
     reference = next(row for row in memory["contexts"] if row["tokens"] == 128_000)
@@ -134,6 +234,7 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     image.resize((1140, 380), Image.Resampling.LANCZOS).save(output, optimize=True)
     memory_figure(memory, compact, output.with_name("resident-memory.png"))
+    omega_figure(output.with_name("omega-benchmarks.png"))
 
 
 if __name__ == "__main__":

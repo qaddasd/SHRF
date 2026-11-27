@@ -290,6 +290,8 @@ def prefill_prompt(model, ids, chunk_size, **first_chunk):
     """Feed the entire prompt in bounded chunks, retaining recurrent state."""
     if chunk_size < 1 or ids.shape[1] == 0:
         raise ValueError("Prompt and prefill chunk size must be nonempty")
+    if hasattr(model, "prefill"):
+        return model.prefill(ids, chunk_size=chunk_size, **first_chunk)
     logits, states, _ = model(ids[:, :chunk_size], **first_chunk)
     for start in range(chunk_size, ids.shape[1], chunk_size):
         logits, states, _ = model(ids[:, start:start+chunk_size], states)

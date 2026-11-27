@@ -1,6 +1,7 @@
 """Bounded soft routing over a fixed-shape 1-indexed heap."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -30,6 +31,15 @@ def soft_split_diagnostics(keys, values, mass, right_probability, rho):
         raise ValueError("Expected [observations, features] inputs and one-dimensional weights")
     if len(keys) != len(values) or mass.shape != right_probability.shape or len(mass) != len(keys):
         raise ValueError("Split observations and weights must have matching shapes")
+    if not keys.shape[-1] or not values.shape[-1]:
+        raise ValueError("Split observations must have positive feature dimensions")
+    if any(t.device != keys.device or not t.is_floating_point()
+           for t in (keys, values, mass, right_probability)):
+        raise ValueError("Split data must use real floating-point tensors on one device")
+    if (not math.isfinite(rho) or rho <= 0 or not bool(
+            torch.isfinite(keys).all() & torch.isfinite(values).all() & torch.isfinite(mass).all()
+            & (mass >= 0).all() & ((right_probability >= 0) & (right_probability <= 1)).all())):
+        raise ValueError("Split data must be finite with non-negative masses and probabilities in [0, 1]")
     left_mass = mass * (1 - right_probability)
     right_mass = mass * right_probability
     layout = StatLayout(keys.shape[-1], values.shape[-1])
@@ -37,7 +47,7 @@ def soft_split_diagnostics(keys, values, mass, right_probability, rho):
 
     def rss(weights):
         stats = (rows * weights.unsqueeze(-1)).sum(0)
-        return ridge(stats, keys, layout, rho)["rss"]
+        return ridge(stats, keys.new_zeros(keys.shape[-1]), layout, rho)["rss"]
 
     parent_rss = rss(mass)
     return {
@@ -64,10 +74,11 @@ class Routing(nn.Module):
         return RouteLevel(torch.ones(shape, dtype=torch.long, device=keys.device),
                           keys.new_ones(shape), None)
 
-    def descend(self, keys, level):
+    def descend(self, keys, level, *, parameters=None):
         trees = torch.arange(self.E, device=keys.device).unsqueeze(-1)
-        direction = self.dirs[trees, level.node].to(keys.dtype)
-        threshold = self.theta[trees, level.node].to(keys.dtype)
+        dirs, theta = (self.dirs, self.theta) if parameters is None else parameters
+        direction = dirs[trees, level.node].to(keys.dtype)
+        threshold = theta[trees, level.node].to(keys.dtype)
         right = (((direction * keys.unsqueeze(-2)).sum(-1) - threshold) / self.tau).sigmoid()
         child_mass = (level.mass.unsqueeze(-1) * torch.stack((1-right, right), -1)).flatten(-2)
         child_node = torch.stack((2*level.node, 2*level.node + 1), -1).flatten(-2)
@@ -88,6 +99,17 @@ class Routing(nn.Module):
         """Use projected [observations, trees, r] keys and [observations, q] values."""
         if isinstance(min_support, bool) or not isinstance(min_support, int) or min_support < 1:
             raise ValueError("min_support must be an integer >= 1")
+        if (keys.ndim != 3 or keys.shape[1:] != (self.E, self.dirs.shape[-1])
+                or values.ndim != 2 or values.shape[0] != keys.shape[0] or not values.shape[-1]):
+            raise ValueError("Expected projected keys [observations, trees, r] and values [observations, q]")
+        if (keys.device != self.dirs.device or values.device != keys.device
+                or not keys.is_floating_point() or not values.is_floating_point()
+                or not math.isfinite(rho) or rho <= 0
+                or not bool(torch.isfinite(keys).all() & torch.isfinite(values).all())):
+            raise ValueError("Calibration requires finite real data on the routing device and positive ridge")
+        if len(keys) < min_support or self.D == 0:
+            return False
+        keys, values = keys.double(), values.double()
         layout = StatLayout(keys.shape[-1], values.shape[-1])
         level = self.root(keys)
         new_dirs, new_theta = self.dirs.clone(), self.theta.clone()
@@ -101,13 +123,13 @@ class Routing(nn.Module):
                         continue
                     ids, slots = torch.where(mask)
                     k, v, w = keys[ids, e], values[ids], level.mass[ids, e, slots]
-                    if len(k) == 0:
-                        continue
                     stats = (rows[ids, e] * w.unsqueeze(-1)).sum(0)
                     fit = ridge(stats.expand(len(k), -1), k, layout, rho)
                     err = (v - fit["pred"]).square().sum(-1)
                     centered = k - fit["mu_k"]
                     covariance = centered.T @ (centered * (w * err).unsqueeze(-1))
+                    if not bool(torch.isfinite(covariance).all()):
+                        raise ValueError("Calibration covariance exceeded the numerical range")
                     if covariance.trace() > 1e-10:
                         top = torch.linalg.eigh(covariance).eigenvectors[:, -1]
                         base = self.base_dir[e, u].to(top.dtype)
@@ -118,7 +140,10 @@ class Routing(nn.Module):
                     scores, order = (k @ direction).sort()
                     mid = torch.searchsorted(w[order].cumsum(0), 0.5*w.sum()).clamp_max(len(k)-1)
                     new_dirs[e, u], new_theta[e, u] = direction, scores[mid]
-            start, end = 2**depth, 2**(depth+1)
-            self.dirs[:, start:end].copy_(new_dirs[:, start:end])
-            self.theta[:, start:end].copy_(new_theta[:, start:end])
-            level = self.descend(keys, level)
+            if depth + 1 < self.D:
+                level = self.descend(keys, level, parameters=(new_dirs, new_theta))
+        if not bool(torch.isfinite(new_dirs).all() & torch.isfinite(new_theta).all()):
+            raise ValueError("Calibration produced non-finite routing parameters")
+        self.dirs.copy_(new_dirs)
+        self.theta.copy_(new_theta)
+        return True

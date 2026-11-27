@@ -1,0 +1,7 @@
+include LICENSE README.md RESULTS.md SHRF_CRITICAL_AUDIT_AND_ROADMAP.md pytest.ini requirements.txt
+recursive-include docs *.md *.png *.svg
+recursive-include experiments *.py
+recursive-include tests *.py
+recursive-include results *.json
+include rust/shrf-core/Cargo.toml rust/shrf-core/Cargo.lock
+recursive-include rust/shrf-core/src *.rs

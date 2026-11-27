@@ -38,6 +38,6 @@ class ResidualSketch(nn.Module):
         gram = torch.cat((torch.cat((u["G"], j), -1),
                           torch.cat((j.transpose(-1, -2), g), -1)), -2)
         key = torch.cat((k, phi), -1)
-        reg = key.new_tensor([rho] * r + [sketch_rho] * m)
+        reg = key.new_tensor([rho] * r + [sketch_rho] * m, dtype=torch.float64)
         return fit(u["n"], torch.cat((u["a"], a), -1), u["b"], gram,
                    torch.cat((u["C"], c), -2), u["e"], key, reg)

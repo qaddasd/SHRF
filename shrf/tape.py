@@ -32,9 +32,9 @@ class TapeConflictError(sqlite3.IntegrityError):
 class IDTape:
     """SQLite-backed observation archive.
 
-    Archive operations and conflict retries are atomic within SQLite savepoints,
-    not atomic with updates to layer tensors. Snapshot checkpoints reject an
-    active outer transaction, but materialize a full SQL dump in memory.
+    Archive operations and conflict retries use SQLite savepoints. Recurrent
+    updates own their transaction and roll back tensor changes on exceptions.
+    Snapshot checkpoints materialize a full SQL dump in memory.
     Reference checkpoints still name a live database and are not immutable
     snapshots or a cross-process concurrency protocol.
     """
@@ -78,9 +78,63 @@ class IDTape:
             CREATE TABLE IF NOT EXISTS tape_identity(
               singleton INTEGER PRIMARY KEY CHECK(singleton = 1), token TEXT NOT NULL);
         """)
+        self._create_observation_schema()
+
+    def _create_observation_schema(self):
+        self.db.execute("""
+            CREATE TABLE IF NOT EXISTS observation_schema(
+              singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+              version INTEGER NOT NULL, key_header BLOB NOT NULL, value_header BLOB NOT NULL
+            )
+        """)
+
+    def _check_observation_schema(self, payload):
+        if not payload:
+            return
+        _, _, key, value, _ = payload[0]
+        # Each encoded header includes element width, rank and dimensions.
+        headers = key[:10], value[:6]
+        saved = self.db.execute("SELECT version,key_header,value_header FROM observation_schema").fetchone()
+        if saved is None:
+            # One-time migration of tapes written before the schema was stored.
+            existing = self.db.execute(
+                "SELECT 1 FROM obs WHERE substr(key,1,10) != ? OR substr(value,1,6) != ? LIMIT 1",
+                headers,
+            ).fetchone()
+            if existing is not None:
+                raise TapeConflictError("Archive already contains a different observation schema")
+            self.db.execute("INSERT INTO observation_schema VALUES(1,1,?,?)", headers)
+        elif saved != (1, *headers):
+            raise TapeConflictError("Archive already contains a different observation schema")
 
     def _identity(self):
         return self.db.execute("SELECT token FROM tape_identity WHERE singleton=1").fetchone()[0]
+
+    def _copy_prefix(self, counts, order=None):
+        """Copy only rows visible at each logical position, without a full SQL dump."""
+        if self.db.in_transaction:
+            raise RuntimeError("Cannot branch an IDTape with an active transaction")
+        target = IDTape()
+        try:
+            with self._transaction(), target._transaction():
+                schema = self.db.execute(
+                    "SELECT singleton,version,key_header,value_header FROM observation_schema"
+                ).fetchall()
+                target.db.executemany("INSERT INTO observation_schema VALUES(?,?,?,?)", schema)
+                for new, old in enumerate(range(len(counts)) if order is None else order):
+                    args = new, old, counts[old]
+                    target.db.executemany(
+                        "INSERT INTO obs VALUES(?,?,?,?,?)",
+                        self.db.execute("SELECT ?,t,key,value,gate FROM obs WHERE batch=? AND t<?", args),
+                    )
+                    target.db.executemany(
+                        "INSERT INTO route VALUES(?,?,?,?,?)",
+                        self.db.execute("SELECT ?,tree,leaf,t,mass FROM route WHERE batch=? AND t<?", args),
+                    )
+        except BaseException:
+            target.close()
+            raise
+        return target
 
     def __getstate__(self):
         if self.db.in_transaction:
@@ -110,6 +164,7 @@ class IDTape:
                 self.db.execute("SELECT batch,tree,leaf,t FROM route LIMIT 0")
                 if self._identity() != self.identity:
                     raise TapeConflictError("Checkpoint points to a different SQLite archive")
+            self._create_observation_schema()
         except BaseException:
             if self.db is not None:
                 self.db.close()
@@ -121,26 +176,40 @@ class IDTape:
         self.db.execute("SAVEPOINT shrf_tape")
         try:
             yield
+            self.db.execute("RELEASE shrf_tape")
         except BaseException:
-            self.db.execute("ROLLBACK TO shrf_tape")
-            self.db.execute("RELEASE shrf_tape")
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK TO shrf_tape")
+                self.db.execute("RELEASE shrf_tape")
             raise
-        else:
-            self.db.execute("RELEASE shrf_tape")
 
     def record(self, starts, keys, values, gate, leaves, mass, *, valid_batch=None):
         """Archive a chunk, leaving rows without logical time untouched."""
         starts, keys, values, gate, leaves, mass = (
             x.detach().cpu().numpy() for x in (starts, keys, values, gate, leaves, mass))
-        if not all(np.isfinite(array).all() for array in (keys, values, gate, mass)):
-            raise ValueError("Archive observations must be finite")
-        if not ((gate >= 0) & (gate <= 1)).all() or not ((mass >= 0) & (mass <= 1)).all():
-            raise ValueError("Archive gate and route mass must be in [0, 1]")
+        if keys.ndim != 4 or values.ndim != 3 or leaves.ndim != 4:
+            raise ValueError("Invalid archive observation ranks")
         B, C, E, _ = keys.shape
+        if (starts.shape != (B,) or values.shape[:2] != (B, C) or gate.shape != (B, C)
+                or leaves.shape[:3] != (B, C, E) or leaves.shape != mass.shape):
+            raise ValueError("Archive observation shapes must share batch, time and tree dimensions")
         if valid_batch is not None:
             if valid_batch.shape != (B,) or valid_batch.dtype != torch.bool:
                 raise ValueError("Expected a boolean valid_batch mask for archive batch rows")
             valid_batch = valid_batch.detach().cpu().numpy()
+        active_starts = starts if valid_batch is None else starts[valid_batch]
+        if starts.dtype.kind not in "iu" or (active_starts < 0).any() or (
+                active_starts > np.iinfo(np.int64).max - max(0, C-1)).any():
+            raise ValueError("Archive positions must fit the non-negative int64 range")
+        if leaves.dtype.kind not in "iu" or (leaves < 0).any() or (leaves > np.iinfo(np.int64).max).any():
+            raise ValueError("Archive leaves must fit the non-negative int64 range")
+        if keys.dtype.kind != "f" or values.dtype.kind != "f" or any(
+                array.dtype.kind not in "biuf" for array in (gate, mass)):
+            raise ValueError("Archive keys and values must be floating point and weights must be real")
+        if not all(np.isfinite(array).all() for array in (keys, values, gate, mass)):
+            raise ValueError("Archive observations must be finite")
+        if not ((gate >= 0) & (gate <= 1)).all() or not ((mass >= 0) & (mass <= 1)).all():
+            raise ValueError("Archive gate and route mass must be in [0, 1]")
         payload, routes = [], []
         skipped = {}
         # np.save headers are unnecessary: encode dimensionality and dtype with each blob.
@@ -158,13 +227,15 @@ class IDTape:
                     for leaf, w in zip(leaves[b, s, e], mass[b, s, e], strict=False):
                         if w > 0:
                             routes.append((b, e, int(leaf), t, float(w)))
-        try:
-            with self._transaction():
-                self.db.executemany("INSERT INTO obs VALUES(?,?,?,?,?)", payload)
-                self.db.executemany("INSERT INTO route VALUES(?,?,?,?,?)", routes)
-                self._check_skipped(skipped)
-        except sqlite3.IntegrityError:
-            self._record_retry(payload, routes, skipped)
+        with self._transaction():
+            self._check_observation_schema(payload)
+            try:
+                with self._transaction():
+                    self.db.executemany("INSERT INTO obs VALUES(?,?,?,?,?)", payload)
+                    self.db.executemany("INSERT INTO route VALUES(?,?,?,?,?)", routes)
+                    self._check_skipped(skipped)
+            except sqlite3.IntegrityError:
+                self._record_retry(payload, routes, skipped)
 
     def _check_skipped(self, skipped):
         for batch, times in skipped.items():
@@ -256,7 +327,7 @@ class IDTape:
 
     @staticmethod
     def _validate_recovery(limit, mode):
-        if limit is not None and limit < 1:
+        if limit is not None and (type(limit) is not int or not 1 <= limit <= np.iinfo(np.int64).max):
             raise ValueError("Invalid recovery limit")
         if mode not in ("exact", "earliest", "latest"):
             raise ValueError("Recovery mode must be 'exact', 'earliest', or 'latest'")
@@ -269,8 +340,9 @@ class IDTape:
             )
         if limit is None:
             return self.db.execute(sql, parameters).fetchall()
-        offset = max(0, total - limit) if mode == "latest" else 0
-        return self.db.execute(sql + " LIMIT ? OFFSET ?", (*parameters, limit, offset)).fetchall()
+        if mode == "latest":
+            return self.db.execute(sql + " DESC LIMIT ?", (*parameters, limit)).fetchall()[::-1]
+        return self.db.execute(sql + " LIMIT ?", (*parameters, limit)).fetchall()
 
     def recover(self, tree, leaf, t_start, t_end, *, batch=0, limit=None, mode="earliest"):
         """Recover projected key/value/weight ordered by time.
@@ -309,6 +381,27 @@ class IDTape:
             rows = self._rows("SELECT t,key,value,gate FROM obs WHERE " + where + " ORDER BY t",
                               parameters, total, limit, mode)
         return self._recovery(rows, total=total)
+
+    def iter_recover(self, tree, leaf, t_start, t_end, *, batch=0, chunk_size=256, limit=None):
+        """Yield ascending pages from a single read snapshot; close if stopped early."""
+        if t_end < t_start:
+            raise ValueError("Invalid half-open interval")
+        if type(chunk_size) is not int or chunk_size < 1:
+            raise ValueError("chunk_size must be a positive integer")
+        self._validate_recovery(limit, "earliest")
+        query = """
+            SELECT r.t,o.key,o.value,o.gate*r.mass FROM route AS r
+            JOIN obs AS o ON r.batch=o.batch AND r.t=o.t
+            WHERE r.batch=? AND r.tree=? AND r.leaf=? AND r.t>=? AND r.t<?
+            ORDER BY r.t LIMIT ?
+        """
+        with self._transaction():
+            cursor = self.db.execute(query, (batch, tree, leaf, t_start, t_end, -1 if limit is None else limit))
+            try:
+                while rows := cursor.fetchmany(chunk_size):
+                    yield self._recovery(rows, tree)
+            finally:
+                cursor.close()
 
     def _recovery(self, rows, tree=None, total=None):
         if not rows:

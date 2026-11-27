@@ -147,6 +147,26 @@ class LayerTest(unittest.TestCase):
         _, _, empty = layer(output.detach(), return_aux=True, write_weight=torch.zeros_like(mask))
         self.assertEqual(empty.item(), 0.)
 
+    def test_sparse_mask_and_chunk_boundaries_preserve_balance_gradients(self):
+        settings = dict(**self.cfg, context_lags=2, decay=.9, detach_chunks=False)
+        whole = SHRFLayer(SHRFConfig(**settings, chunk_size=32)).double()
+        segmented = SHRFLayer(SHRFConfig(**settings, chunk_size=3)).double()
+        segmented.load_state_dict(whole.state_dict())
+        mask = torch.arange(self.x.shape[1])[None].remainder(torch.tensor([[2], [3]])) == 0
+        weights = torch.linspace(.1, 1., self.x.shape[1], dtype=torch.float64).expand_as(mask)
+
+        def run(layer):
+            x = self.x.double().requires_grad_()
+            y, state, aux = layer(x, valid_mask=mask, write_weight=weights, return_aux=True)
+            gradient, = torch.autograd.grad(aux, x)
+            self.assertEqual(state.count.tolist(), mask.sum(dim=1).tolist())
+            self.assertFalse(y[~mask].count_nonzero())
+            self.assertFalse(gradient[~mask].count_nonzero())
+            return y, aux, gradient
+
+        for left, right in zip(run(whole), run(segmented), strict=True):
+            torch.testing.assert_close(left, right, atol=1e-9, rtol=1e-8)
+
     def test_decay_matches_steps_and_keeps_gradients_across_chunks(self):
         settings = dict(**self.cfg, decay=.86, detach_chunks=False)
         multi = SHRFLayer(SHRFConfig(**settings, chunk_size=5)).double()

@@ -55,6 +55,27 @@ class NativeTest(unittest.TestCase):
                                            atol=1e-10, rtol=1e-9)
 
     @torch.no_grad()
+    def test_half_precision_output_promotes_before_overflow(self):
+        cfg = SHRFConfig(d_model=1, n_trees=1, depth=0, r_key=1, d_value=1,
+                         use_sketch=False, write_lag=0)
+        layer = SHRFLayer(cfg).double()
+        layer.W_k.zero_()
+        layer.W_v.weight.fill_(1.)
+        layer.W_o.weight.fill_(40000.)
+        inputs = torch.tensor([[0.], [4.], [4.]], dtype=torch.float16)
+        with self.decoder(layer) as decoder:
+            expected = decoder.prefill(inputs.double())
+            decoder.reset()
+            output = decoder.prefill(inputs)
+            self.assertEqual(output.dtype, torch.float64)
+            torch.testing.assert_close(output, expected)
+            decoder.reset()
+            self.assertEqual(decoder.step(inputs[0]).dtype, torch.float16)
+            for i in (1, 2):
+                torch.testing.assert_close(decoder.step(inputs[i]), expected[i], check_dtype=False,
+                                           atol=0., rtol=5e-4)
+
+    @torch.no_grad()
     def test_adversarial_tiny_mass_shrinkage_matches_pytorch(self):
         # At tiny positive child mass, fit means and variances still affect the
         # shrinkage hierarchy even though that node's prediction is suppressed.
@@ -147,6 +168,13 @@ class NativeTest(unittest.TestCase):
                 decoder.prefill_into(x, x)
             with self.assertRaisesRegex(ValueError, "float64"):
                 decoder.step_into(x[0], torch.empty(4, dtype=torch.float32))
+            with self.assertRaisesRegex(ValueError, "without gradients"):
+                decoder.step_into(x[0], torch.empty(4, dtype=torch.float64, requires_grad=True))
+            with self.assertRaisesRegex(ValueError, "Native prefill weights"):
+                decoder.prefill(x, write_weight=torch.ones(4, dtype=torch.complex128))
+            version = reused._version
+            decoder.step_into(x[0], reused)
+            self.assertEqual(reused._version, version + 1)
 
             first = decoder.step(x[0])
             snapshot = first.clone()

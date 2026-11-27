@@ -64,9 +64,14 @@ def fit(n, a, b, gram, cross, energy, key, diagonal):
 
 def ridge(stats: Tensor, k: Tensor, lay: StatLayout, rho: float) -> dict:
     u = lay.unpack(stats)
-    return fit(u["n"], u["a"], u["b"], u["G"], u["C"], u["e"], k, k.new_full((lay.r,), rho))
+    return fit(u["n"], u["a"], u["b"], u["G"], u["C"], u["e"], k,
+               k.new_full((lay.r,), rho, dtype=torch.float64))
 
 
 def shrinkage_lambda(n, sigma2, tau2, kappa_min, kappa_max):
+    limits = torch.finfo(n.dtype)
+    if kappa_min < limits.tiny or kappa_max > limits.max:
+        kappa = (sigma2.double() / tau2.double().clamp_min(1e-8)).clamp(kappa_min, kappa_max)
+        return (n.double() / (n.double() + kappa)).to(n.dtype)
     kappa = (sigma2 / tau2.clamp_min(1e-8)).clamp(kappa_min, kappa_max)
     return n / (n + kappa)

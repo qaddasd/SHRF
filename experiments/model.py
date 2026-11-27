@@ -4,6 +4,7 @@ from __future__ import annotations
 from torch import Tensor, nn
 
 from shrf import SHRFConfig, SHRFLayer
+from shrf._stream import stream_transaction
 
 
 class SHRFBlock(nn.Module):
@@ -19,9 +20,10 @@ class SHRFBlock(nn.Module):
         )
 
     def forward(self, x, state=None, write_weight=None):
-        h, state = self.mem(self.ln1(x), state, write_weight=write_weight)
-        x = x + h
-        x = x + self.mlp(self.ln2(x))
+        with stream_transaction():
+            h, state = self.mem(self.ln1(x), state, write_weight=write_weight)
+            x = x + h
+            x = x + self.mlp(self.ln2(x))
         return x, state
 
 
@@ -35,12 +37,16 @@ class SHRFModel(nn.Module):
         self.head = nn.Linear(d, vocab, bias=False)
 
     def forward(self, ids: Tensor, states=None, *, write_weight=None):
+        if states is not None and len(states) != len(self.blocks):
+            raise ValueError("Expected one recurrent state per decoder block")
         h = self.embed(ids)
         new_states = []
         aux = 0.0
-        for i, blk in enumerate(self.blocks):
-            st = states[i] if states is not None else None
-            h, st = blk(h, st, write_weight)
-            new_states.append(st)
-            aux = aux + blk.mem.last_aux
-        return self.head(self.ln_f(h)), new_states, aux
+        with stream_transaction():
+            for i, blk in enumerate(self.blocks):
+                st = states[i] if states is not None else None
+                h, st = blk(h, st, write_weight)
+                new_states.append(st)
+                aux = aux + blk.mem.last_aux
+            logits = self.head(self.ln_f(h))
+        return logits, new_states, aux

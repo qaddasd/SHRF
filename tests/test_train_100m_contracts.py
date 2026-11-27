@@ -9,6 +9,7 @@ from torch.nn import functional as F
 from experiments import run_distill_500m, train_100m
 from experiments.fable import IGNORE, atomic_write
 from experiments.reasoning import make_batch
+from experiments.run_lock import training_lock
 
 
 class IdentityScaler:
@@ -23,13 +24,21 @@ class ToyDecoder(torch.nn.Module):
         self.weight = torch.nn.Parameter(torch.arange(vocab_size*vocab_size, dtype=torch.float32).reshape(
             vocab_size, vocab_size) / 100)
 
-    def forward(self, ids, write_weight=None, checkpoint_blocks=False, pixels=None):
+    def forward(self, ids, valid_mask=None, checkpoint_blocks=False, pixels=None):
         return self.weight[ids], None, self.weight.sum() * .01
+
+
+def test_training_directory_lock_rejects_parallel_writer_and_releases(tmp_path):
+    with training_lock(tmp_path), pytest.raises(RuntimeError, match="training lock"):
+        with training_lock(tmp_path):
+            pytest.fail("The same run admitted a second writer")
+    with training_lock(tmp_path):
+        assert (tmp_path / ".training.lock").is_file()
 
 
 def weighted_terms(model, rows):
     ids, labels, weights, valid = make_batch(rows, torch.device("cpu"))
-    logits, _, aux = model(ids, write_weight=valid, checkpoint_blocks=True)
+    logits, _, aux = model(ids, valid_mask=valid, checkpoint_blocks=True)
     nll = F.cross_entropy(logits.flatten(0, 1), labels.flatten(), ignore_index=IGNORE, reduction="none")
     return (nll * weights.flatten()).sum(), aux
 
@@ -139,6 +148,21 @@ def test_checkpoint_backup_on_filesystem_without_hard_links(tmp_path, monkeypatc
     assert not list(tmp_path.glob("*.tmp"))
 
 
+def test_best_export_reconciles_pending_and_prior_committed_steps(tmp_path):
+    destination = tmp_path / "best.pt"
+    pending = tmp_path / "best.pending.pt"
+    weights = {"probe": torch.tensor([1.0])}
+    train_100m.export_weights(destination, weights, {}, [], 2)
+    train_100m.export_weights(pending, weights, {}, [], 3)
+    train_100m.publish_best_checkpoint(tmp_path, {"best_validation": {"step": 2}})
+    assert pending.exists()
+    train_100m.publish_best_checkpoint(tmp_path, {"best_validation": {"step": 3}})
+    assert not pending.exists()
+    assert torch.load(destination, weights_only=True)["step"] == 3
+    train_100m.publish_best_checkpoint(tmp_path, {"best_validation": {"step": 2}})
+    assert torch.load(destination, weights_only=True)["step"] == 2
+
+
 def test_final_resume_reexports_reevaluates_and_saves_scheduler(tmp_path, monkeypatch):
     corpus_path = tmp_path / "corpus.json.gz"
     row = [[0, 1, 2], [IGNORE, 1, 2], [0., 1., 2.]]
@@ -185,7 +209,8 @@ def test_final_resume_reexports_reevaluates_and_saves_scheduler(tmp_path, monkey
     assert checkpoint["scheduler"]["shrf_total_steps"] == 1
 
 
-def test_resume_recovers_missing_latest_and_retains_original_cosine_horizon(tmp_path, monkeypatch):
+@pytest.mark.parametrize("damage", ["missing", "model", "optimizer", "nonfinite"])
+def test_resume_recovers_latest_and_retains_original_cosine_horizon(tmp_path, monkeypatch, damage):
     corpus_path = tmp_path / "corpus.json.gz"
     row = [[0, 1, 2], [IGNORE, 1, 2], [0., 1., 2.]]
     corpus = {"metadata": {"context": 4, "vocab_size": 4}, "words": [],
@@ -206,7 +231,17 @@ def test_resume_recovers_missing_latest_and_retains_original_cosine_horizon(tmp_
     train_100m.train(args)
     latest = output / "training.pt"
     backup = output / "training.previous.pt"
-    latest.unlink()
+    if damage == "missing":
+        latest.unlink()
+    else:
+        saved = torch.load(latest, map_location="cpu", weights_only=True)
+        if damage == "model":
+            saved["model"].pop(next(iter(saved["model"])))
+        elif damage == "optimizer":
+            next(iter(saved["optimizer"]["state"].values()))["exp_avg"] = torch.zeros(100)
+        else:
+            next(iter(saved["model"].values())).fill_(torch.nan)
+        torch.save(saved, latest)
     assert backup.is_file()
     assert not run_distill_500m.needs_preparation(Namespace(stage="all", output=output))
 

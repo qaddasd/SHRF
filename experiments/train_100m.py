@@ -13,6 +13,7 @@ import time
 from collections import Counter
 from pathlib import Path
 from pickle import UnpicklingError
+from uuid import uuid4
 
 import torch
 from torch.nn import functional as F
@@ -25,6 +26,7 @@ from .curriculum import numeric_equal, parse_numeric_answer, save_json
 from .fable import IGNORE, atomic_write
 from .reasoning import decode, decode_batch, make_batch
 from .reasoning_tokenizer import ASSISTANT, END, FINAL, WORK, ReasoningTokenizer
+from .run_lock import training_lock
 
 
 def corpus_digest(path):
@@ -41,7 +43,7 @@ def batch_loss(model, rows, device, amp, *, training, dtype=torch.float16):
         pixels = torch.stack([image_tensor(Path(row[3])) for row in rows]).to(device)
     ids, labels, weights, valid = make_batch([row[:3] for row in rows], device)
     with torch.autocast(device.type, dtype=dtype, enabled=amp):
-        logits, _, aux = model(ids, write_weight=valid, checkpoint_blocks=training, pixels=pixels)
+        logits, _, aux = model(ids, valid_mask=valid.to(torch.bool), checkpoint_blocks=training, pixels=pixels)
     nll = F.cross_entropy(logits.float().flatten(0, 1), labels.flatten(),
                           ignore_index=IGNORE, reduction="none")
     if training:
@@ -131,12 +133,16 @@ def chart_generation(model, rows, tokenizer, device, amp, context, limit, dtype=
     return {"correct": correct, "total": len(selected), "max_new_tokens": 24}
 
 
-def export_weights(path, weights, metadata, words, step):
-    inference_weights = {
-        name: (tensor.detach().to(device="cpu", dtype=torch.float16)
-               if tensor.is_floating_point() and tensor.numel() >= 4096 else tensor.detach().cpu())
-        for name, tensor in weights.items()
-    }
+def export_weights(path, weights, metadata, words, step, *, fp16=True):
+    inference_weights = {}
+    for name, tensor in weights.items():
+        tensor = tensor.detach().cpu()
+        if tensor.is_floating_point():
+            if not bool(torch.isfinite(tensor).all()):
+                raise FloatingPointError(f"Cannot export non-finite parameter {name!r}")
+            if fp16 and tensor.numel() >= 4096 and bool((tensor.abs() <= torch.finfo(torch.float16).max).all()):
+                tensor = tensor.half()
+        inference_weights[name] = tensor
     with atomic_write(path) as temporary:
         torch.save({"format": "shrf-100m-model-1", "step": step, "model": inference_weights,
                     "metadata": metadata, "words": words}, temporary)
@@ -151,10 +157,46 @@ def copy_training_checkpoint(source, target):
             shutil.copyfile(source, temporary)
 
 
+def publish_best_checkpoint(output, report):
+    """Reconcile inference weights with the best step in the committed training state."""
+    best = report.get("best_validation")
+    if best is None:
+        return
+    destination = output/"best.pt"
+    pending = output/"best.pending.pt"
+    backup = output/"best.previous.pt"
+    expected = report.get("metadata")
+    can_backup = False
+    for candidate in (destination, pending, backup):
+        if not candidate.is_file():
+            continue
+        try:
+            saved = torch.load(candidate, map_location="cpu", weights_only=True, mmap=True)
+            if (not isinstance(saved, dict) or saved.get("format") != "shrf-100m-model-1"
+                    or not isinstance(saved.get("model"), dict) or type(saved.get("step")) is not int
+                    or (expected is not None and saved.get("metadata") != expected)):
+                continue
+            matches = saved["step"] == best["step"]
+            if candidate == destination:
+                can_backup = saved["step"] < best["step"]
+            del saved
+        except (RuntimeError, OSError, EOFError, UnpicklingError, ValueError):
+            continue
+        if matches:
+            if candidate == pending:
+                if can_backup:
+                    copy_training_checkpoint(destination, backup)
+                os.replace(pending, destination)
+            elif candidate == backup:
+                copy_training_checkpoint(backup, destination)
+            return
+    raise RuntimeError(f"Best inference weights for committed step {best['step']} are unavailable")
+
+
 def save_checkpoint(args, model, optimizer, scaler, scheduler, rng, metadata, report, words, step, unique):
     weights = model.state_dict()
     latest = args.output/"training.pt"
-    if args.benchmark_external and latest.exists():
+    if latest.exists():
         copy_training_checkpoint(latest, args.output/"training.previous.pt")
     with atomic_write(latest) as path:
         torch.save({
@@ -167,7 +209,10 @@ def save_checkpoint(args, model, optimizer, scaler, scheduler, rng, metadata, re
             "unique": {source: sorted(indices) for source, indices in unique.items()},
         }, path)
     if step == args.steps:
-        export_weights(args.output/"model.pt", weights, metadata, words, step)
+        export_weights(
+            args.output/"model.pt", weights, metadata, words, step,
+            fp16=not getattr(args, "export_fp32", False),
+        )
 
 
 def make_scheduler(args, optimizer, *, total_steps=None):
@@ -201,12 +246,122 @@ def has_training_checkpoint(output):
     return any((output/name).is_file() for name in ("training.pt", "training.previous.pt"))
 
 
+def load_training_checkpoint(path, *, mmap=False):
+    saved = torch.load(path, map_location="cpu", weights_only=True, mmap=mmap)
+    required = {"model", "optimizer", "scaler", "metadata", "report", "rng"}
+    if (not isinstance(saved, dict) or saved.get("format") != "shrf-100m-training-1"
+            or not required <= saved.keys() or not all(isinstance(saved[key], dict) for key in required - {"rng"})
+            or type(saved.get("step")) is not int or saved["step"] < 0):
+        raise ValueError(f"Invalid training checkpoint structure: {path.name}")
+    return saved
+
+
+def validate_training_state(saved, model, optimizer, scaler, scheduler, args):
+    weights = model.state_dict()
+    if saved["model"].keys() != weights.keys() or any(
+        not isinstance(saved["model"][name], torch.Tensor)
+        or saved["model"][name].layout != torch.strided
+        or saved["model"][name].shape != value.shape
+        or saved["model"][name].dtype != value.dtype
+        for name, value in weights.items()
+    ):
+        raise ValueError("Checkpoint model parameters do not match the decoder")
+    for name, value in saved["model"].items():
+        if value.is_floating_point() and not bool(torch.isfinite(value).all()):
+            raise ValueError(f"Non-finite model checkpoint tensor {name}")
+    groups = saved["optimizer"]["param_groups"]
+    slots = saved["optimizer"]["state"]
+    parameters = {}
+    for current, stored in zip(optimizer.param_groups, groups, strict=True):
+        shared_options = (current.keys() & stored.keys()) - {"lr", "params"}
+        if (not math.isfinite(stored["lr"]) or stored["lr"] < 0
+                or any(stored[name] != current[name] for name in shared_options)):
+            raise ValueError("Invalid checkpoint optimizer group")
+        for parameter, index in zip(current["params"], stored["params"], strict=True):
+            if type(index) is not int or index in parameters:
+                raise ValueError("Invalid checkpoint optimizer parameter index")
+            parameters[index] = parameter
+    for index, slot in slots.items():
+        current = parameters[index]
+        for name in ("step", "exp_avg", "exp_avg_sq", "max_exp_avg_sq"):
+            if name == "max_exp_avg_sq" and name not in slot:
+                continue
+            value = slot[name]
+            if (not isinstance(value, torch.Tensor) or value.layout != torch.strided
+                    or (value.numel() != 1 if name == "step"
+                        else value.shape != current.shape or value.dtype != current.dtype)
+                    or not bool(torch.isfinite(value).all())):
+                raise ValueError(f"Invalid optimizer checkpoint tensor {name}")
+    if scaler.is_enabled() and scaler.state_dict().keys() - saved["scaler"].keys():
+        raise ValueError("Incomplete checkpoint gradient scaler")
+    if scheduler is not None:
+        stored = saved.get("scheduler")
+        if not isinstance(stored, dict) or scheduler.state_dict().keys() - stored.keys():
+            raise ValueError("Incomplete checkpoint learning-rate scheduler")
+        if args.lr_schedule == "cosine" and (type(stored["shrf_total_steps"]) is not int
+                                             or stored["shrf_total_steps"] < 1):
+            raise ValueError("Invalid checkpoint learning-rate horizon")
+    random.Random().setstate(saved["rng"])
+    if "torch_rng" in saved:
+        torch.Generator().set_state(saved["torch_rng"])
+        cuda_rng = saved["cuda_rng"]
+        if args.device == "cuda":
+            torch.Generator(device="cuda").set_state(cuda_rng)
+        elif cuda_rng is not None:
+            raise ValueError("Unexpected CUDA RNG state for CPU training")
+    report = saved["report"]
+    if not isinstance(report.get("curve"), list) or type(report.get("skipped_updates")) is not int:
+        raise ValueError("Invalid checkpoint training report")
+    if report["curve"] and not math.isfinite(report["curve"][-1]["seconds"]):
+        raise ValueError("Invalid checkpoint training elapsed time")
+    return {source: set(indices) for source, indices in saved.get("unique", {}).items()}
+
+
+def recover_training_checkpoint(path, args, metadata, model, optimizer, scaler, scheduler):
+    previous = path.with_name("training.previous.pt")
+    expected_run = None
+    failures = []
+    for candidate in (path, previous):
+        if candidate == previous and not candidate.is_file():
+            break
+        try:
+            saved = load_training_checkpoint(candidate, mmap=args.benchmark_external)
+        except (RuntimeError, OSError, EOFError, UnpicklingError, ValueError) as error:
+            failures.append(error)
+            continue
+        candidate_metadata = metadata.copy()
+        for key in ("parent", "run_id"):
+            if key in saved["metadata"] and key not in candidate_metadata:
+                candidate_metadata[key] = saved["metadata"][key]
+        if (saved["metadata"] != candidate_metadata or
+                (expected_run is not None and candidate_metadata.get("run_id") != expected_run)):
+            raise ValueError("Resume with the same run, corpus, model, precision, and optimizer settings")
+        expected_run = candidate_metadata.get("run_id")
+        try:
+            unique = validate_training_state(saved, model, optimizer, scaler, scheduler, args)
+        except (RuntimeError, TypeError, AttributeError, KeyError, ValueError) as error:
+            failures.append(error)
+            del saved
+            continue
+        if saved["step"] > args.steps:
+            raise ValueError("Requested steps precede the checkpoint's optimizer step")
+        if candidate == previous:
+            print(f"Latest checkpoint invalid ({failures[0]}). Loading {previous.name}", flush=True)
+        return candidate, saved, candidate_metadata, unique
+    raise ValueError(f"No usable training checkpoint: {' | '.join(map(str, failures))}") from failures[-1]
+
+
 def train(args):
+    args.output.mkdir(parents=True, exist_ok=True)
+    with training_lock(args.output):
+        _train(args)
+
+
+def _train(args):
     device = torch.device(args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA was requested but is unavailable")
     amp, autocast_dtype = precision_settings(args, device)
-    args.output.mkdir(parents=True, exist_ok=True)
     resume_path = args.output/"training.pt"
     if not args.resume and (has_training_checkpoint(args.output) or (args.output/"model.pt").exists()):
         raise ValueError("Output already contains a checkpoint. Use --resume or another directory")
@@ -226,6 +381,9 @@ def train(args):
         "width": args.width, "layers": args.layers, "mlp_hidden": args.mlp_hidden,
         "context": corpus["metadata"]["context"], "vocab_size": corpus["metadata"]["vocab_size"],
     }
+    memory_mode = getattr(args, "memory_mode", "shrf")
+    if memory_mode != "shrf":
+        architecture["memory_mode"] = memory_mode
     if args.vision:
         architecture["vision"] = True
         if not corpus["train"].get("chartqa") or not corpus["validation"].get("chartqa"):
@@ -267,6 +425,8 @@ def train(args):
     if args.train_last_blocks:
         metadata["train_last_blocks"] = args.train_last_blocks
         metadata["trainable_parameters"] = sum(p.numel() for p in model.parameters() if p.requires_grad)
+    if getattr(args, "export_fp32", False):
+        metadata["export_fp32"] = True
     if args.parent:
         parent = torch.load(args.parent, map_location="cpu", weights_only=True)
         parent_shape = parent["metadata"]["architecture"]
@@ -296,31 +456,19 @@ def train(args):
                                   fused=device.type == "cuda")
     scaler = torch.amp.GradScaler(device.type, enabled=amp and not args.bf16, init_scale=1024.)
     scheduler = make_scheduler(args, optimizer)
+    if not args.resume:
+        metadata["run_id"] = uuid4().hex
     report = {"metadata": metadata, "curve": [], "samples": {}, "skipped_updates": 0}
     unique = {}
     first_step = 1
     if args.resume:
-        try:
-            saved = torch.load(resume_path, map_location="cpu", weights_only=True, mmap=args.benchmark_external)
-        except (RuntimeError, OSError, EOFError, UnpicklingError) as error:
-            previous = args.output/"training.previous.pt"
-            if not args.benchmark_external or not previous.is_file():
-                raise
-            print(f"Latest checkpoint unreadable ({error}). Loading {previous.name}", flush=True)
-            saved = torch.load(previous, map_location="cpu", weights_only=True, mmap=True)
-            resume_path = previous
-        if "parent" in saved["metadata"]:
-            metadata["parent"] = saved["metadata"]["parent"]
-        if saved["format"] != "shrf-100m-training-1" or saved["metadata"] != metadata:
-            raise ValueError("Resume with the same corpus, model, precision, and optimizer settings")
+        resume_path, saved, metadata, unique = recover_training_checkpoint(
+            resume_path, args, metadata, model, optimizer, scaler, scheduler,
+        )
         first_step = saved["step"]+1
-        if saved["step"] > args.steps:
-            raise ValueError("Requested steps precede the checkpoint's optimizer step")
         model.load_state_dict(saved["model"])
         if scheduler is not None:
-            saved_scheduler = saved.get("scheduler")
-            if saved_scheduler is None:
-                raise ValueError("The checkpoint has no learning-rate scheduler state")
+            saved_scheduler = saved["scheduler"]
             if args.lr_schedule == "cosine":
                 scheduler = make_scheduler(args, optimizer, total_steps=saved_scheduler.get("shrf_total_steps"))
             scheduler.load_state_dict(saved_scheduler)
@@ -331,9 +479,10 @@ def train(args):
             torch.set_rng_state(saved["torch_rng"])
             if saved["cuda_rng"] is not None:
                 torch.cuda.set_rng_state(saved["cuda_rng"], device)
-        unique = {source: set(indices) for source, indices in saved.get("unique", {}).items()}
         report = saved["report"]
         del saved
+        if args.benchmark_external:
+            publish_best_checkpoint(args.output, report)
         if resume_path.name == "training.previous.pt":
             copy_training_checkpoint(resume_path, args.output/"training.pt")
 
@@ -358,7 +507,10 @@ def train(args):
                         model, corpus["validation"]["chartqa"], tokenizer, device, amp, architecture["context"],
                         args.chart_generation_examples, autocast_dtype,
                     )
-            export_weights(args.output/"model.pt", model.state_dict(), metadata, corpus["words"], saved_step)
+            export_weights(
+                args.output/"model.pt", model.state_dict(), metadata, corpus["words"], saved_step,
+                fp16=not getattr(args, "export_fp32", False),
+            )
             save_json(args.output/"metrics.json", report)
             return
     if first_step == 1:
@@ -446,6 +598,7 @@ def train(args):
             report["curve"].append(row)
             print(json.dumps(row), flush=True)
         if step % args.save_every == 0 or step == args.steps:
+            improved = False
             report["samples"] = dict(samples)
             report["tokens"] = dict(tokens)
             report["unique_samples"] = {source: len(indices) for source, indices in unique.items()}
@@ -459,7 +612,11 @@ def train(args):
                 report.setdefault("checkpoints", []).append({"step": step, "validation_nll": nll})
                 if nll < report.get("best_validation", {}).get("nll", math.inf):
                     report["best_validation"] = {"step": step, "nll": nll, "sources": scores}
-                    export_weights(args.output/"best.pt", model.state_dict(), metadata, corpus["words"], step)
+                    export_weights(
+                        args.output/"best.pending.pt", model.state_dict(), metadata, corpus["words"], step,
+                        fp16=not getattr(args, "export_fp32", False),
+                    )
+                    improved = True
                 if step == args.steps:
                     report["after"] = scores
             elif step == args.steps:
@@ -476,6 +633,8 @@ def train(args):
                     )
             save_checkpoint(args, model, optimizer, scaler, scheduler, rng, metadata, report,
                             corpus["words"], step, unique)
+            if improved:
+                publish_best_checkpoint(args.output, report)
             save_json(args.output/"metrics.json", report)
 
 
@@ -520,6 +679,10 @@ def main():
     training.add_argument("--benchmark-external", action="store_true",
                           help="Select best validation weights and evaluate official tests separately")
     training.add_argument("--smoke", action="store_true", help="Exercise both modalities in each accumulated update")
+    training.add_argument("--memory-mode", choices=("shrf", "omega"), default="shrf",
+                          help="Decoder memory architecture: classic SHRF or dual-mode SHRF-Omega")
+    training.add_argument("--export-fp32", action="store_true",
+                          help="Export inference checkpoints in full FP32 precision instead of FP16")
     precision = training.add_mutually_exclusive_group()
     precision.add_argument("--fp32", action="store_true")
     precision.add_argument("--bf16", action="store_true", help="Use BF16 autocast without FP16 loss scaling")

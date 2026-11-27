@@ -38,12 +38,19 @@ class NativePrefillError(ValueError):
         )
 
 
+def _default_library_path():
+    pkg_dir = Path(__file__).resolve().parent
+    filename = _NATIVE.get(sys.platform, "libshrf_core.so")
+    packaged = pkg_dir / "_native" / filename
+    if packaged.is_file():
+        return packaged
+    return pkg_dir.parent / "rust" / "shrf-core" / "target" / "release" / filename
+
+
 class RustSHRF:
     def __init__(self, layer, library_path=None):
-        root = Path(__file__).resolve().parent.parent
         if library_path is None:
-            library_path = (root / "rust" / "shrf-core" / "target" / "release" /
-                            _NATIVE.get(sys.platform, "libshrf_core.so"))
+            library_path = _default_library_path()
         if not Path(library_path).is_file():
             raise FileNotFoundError("Build the decoder with cargo build --release --manifest-path rust/shrf-core/Cargo.toml")
         self.library_path = Path(library_path).resolve()
@@ -62,17 +69,20 @@ class RustSHRF:
             fn.argtypes = [ctypes.c_void_p]
             fn.restype = None
         c = layer.cfg
+        if c.sketch_width and 0 < c.sketch_slots < c.n_leaves:
+            raise ValueError("Rust expects a full sketch or sketch_budget=0")
+        sketch_width = c.sketch_width if c.sketch_slots else 0
         self._lock = Lock()
         self.d = c.d_model
         self._handle = lib.shrf_new(_Config(c.d_model, c.n_trees, c.depth, c.r_key, c.d_value,
-                                          c.sketch_width, c.beam, c.write_lag, int(c.use_shrinkage),
+                                          sketch_width, c.beam, c.write_lag, int(c.use_shrinkage),
                                           c.context_lags, c.ridge, c.sketch_ridge, c.tau,
                                           c.kappa_min, c.kappa_max, c.gate_power, c.decay))
         if not self._handle:
             raise ValueError("Invalid native decoder configuration")
         pieces = [layer.W_k, layer.W_v.weight, layer.W_o.weight, layer.write_gate.weight,
                   layer.write_gate.bias, layer.routing.dirs, layer.routing.theta]
-        if layer.sketch is not None:
+        if sketch_width:
             pieces += [layer.sketch.omega, layer.sketch.phase]
         if layer.context_mix is not None:
             pieces.append(layer.context_mix)
@@ -96,16 +106,23 @@ class RustSHRF:
     @staticmethod
     def _output_array(out, shape):
         if (out.shape != shape or out.device.type != "cpu" or out.dtype != torch.float64
-                or not out.is_contiguous()):
+                or out.requires_grad or not out.is_contiguous()):
             raise ValueError(
-                "Native output must be a contiguous float64 CPU tensor with the input shape"
+                "Native output must be a contiguous float64 CPU tensor without gradients and with the input shape"
             )
         return out.detach().numpy()
 
     def step(self, x, *, write_weight=1.0):
+        """Decode one token, keeping FP64 if the input dtype would overflow."""
         out = torch.empty(self.d, dtype=torch.float64)
         self.step_into(x, out, write_weight=write_weight)
-        return out.to(x.dtype)
+        return self._fit_output(out, x.dtype)
+
+    @staticmethod
+    def _fit_output(out, dtype):
+        if dtype == out.dtype or not bool((out.abs() > torch.finfo(dtype).max).any()):
+            return out.to(dtype)
+        return out
 
     def step_into(self, x, out, *, write_weight=1.0):
         """Decode into a caller-owned FP64 tensor without returning its storage.
@@ -124,6 +141,7 @@ class RustSHRF:
         with self._lock:
             if not self.lib.shrf_step(self._live_handle(), self._ptr(src), self._ptr(dst), write_weight):
                 raise ValueError("Native input or projection must be finite and within the accumulation range")
+            torch.autograd.graph.increment_version(out)
 
     def _live_handle(self):
         if self._handle is None:
@@ -136,10 +154,11 @@ class RustSHRF:
         :class:`NativePrefillError` exposes an accepted prefix and independent
         partial output if a later projection fails. Retry only its suffix, or
         reset before replaying the full input.
+        Output stays in FP64 if any value exceeds the range of the input dtype.
         """
         out = torch.empty(x.shape, dtype=torch.float64)
         self.prefill_into(x, out, write_weight=write_weight)
-        return out.to(x.dtype)
+        return self._fit_output(out, x.dtype)
 
     def prefill_into(self, x, out, *, write_weight=None):
         """Prefill into caller-owned FP64 storage without returning that storage.
@@ -153,7 +172,8 @@ class RustSHRF:
         dst = self._output_array(out, x.shape)
         weight = None
         if write_weight is not None:
-            if write_weight.shape != (x.shape[0],) or write_weight.device.type != "cpu":
+            if (write_weight.shape != (x.shape[0],) or write_weight.device.type != "cpu"
+                    or write_weight.is_complex()):
                 raise ValueError("Native prefill weights must be a CPU tensor of shape [time]")
             weight = write_weight.detach().to(torch.float64).contiguous().numpy()
             if not (np.isfinite(weight) & (weight >= 0) & (weight <= 1)).all():
@@ -166,8 +186,10 @@ class RustSHRF:
         with self._lock:
             accepted = self.lib.shrf_decode(self._live_handle(), self._ptr(src), self._ptr(dst), len(src),
                                             None if weight is None else self._ptr(weight))
+            if accepted:
+                torch.autograd.graph.increment_version(out)
             if accepted != len(src):
-                partial = out[:accepted].detach().clone().to(x.dtype)
+                partial = self._fit_output(out[:accepted].detach().clone(), x.dtype)
                 raise NativePrefillError(accepted, partial)
 
     def reset(self):

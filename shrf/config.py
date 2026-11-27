@@ -31,8 +31,17 @@ class SHRFConfig:
     gate_power: float = 1.0
     coalesce_writes: bool = True
     decay: float = 1.0
+    max_state_bytes: int | None = 512 * 1024**2
 
     def __post_init__(self):
+        for name in ("d_model", "n_trees", "depth", "r_key", "d_value", "sketch_rank", "beam",
+                     "chunk_size", "write_lag", "seed", "context_lags", "sketch_budget",
+                     "max_state_bytes"):
+            value = getattr(self, name)
+            if value is None and name in ("sketch_budget", "max_state_bytes"):
+                continue
+            if type(value) is not int:
+                raise ValueError(f"{name} must be an integer")
         if min(self.d_model, self.n_trees, self.r_key, self.d_value, self.beam, self.chunk_size) < 1:
             raise ValueError("Model dimensions, beam and chunk size must be positive")
         if not 0 <= self.depth <= 20 or self.write_lag not in (0, 1):
@@ -53,6 +62,8 @@ class SHRFConfig:
             raise ValueError("decay must be in (0, 1]")
         if self.sketch_budget is not None and not 0 <= self.sketch_budget <= self.n_leaves:
             raise ValueError("Sketch budget must be a per-tree leaf count")
+        if self.max_state_bytes is not None and self.max_state_bytes < 1:
+            raise ValueError("max_state_bytes must be positive")
 
     @property
     def n_nodes(self):
@@ -65,3 +76,7 @@ class SHRFConfig:
     @property
     def sketch_width(self):
         return self.sketch_rank if self.use_sketch else 0
+
+    @property
+    def sketch_slots(self):
+        return self.n_leaves if self.sketch_budget is None else self.sketch_budget

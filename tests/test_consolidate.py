@@ -171,16 +171,16 @@ class ConsolidationTest(unittest.TestCase):
             layer(torch.randn(1, 600, 1, dtype=torch.float64), state)
             expected = state.extra.clone()
             calls = []
-            recover = tape.recover
+            recover = tape.iter_recover
 
             def bounded_recover(*args, **kwargs):
-                calls.append(kwargs.get("limit"))
-                return recover(*args, **kwargs)
+                for page in recover(*args, **kwargs):
+                    calls.append(page.found)
+                    yield page
 
-            tape.recover = bounded_recover
+            tape.iter_recover = bounded_recover
             layer.consolidate(state, budget=0)
             layer.consolidate(state, budget=1)
-            self.assertGreaterEqual(len(calls), 3)
-            self.assertTrue(all(limit == 256 for limit in calls))
+            self.assertEqual(calls, [256, 256, 88])
             torch.testing.assert_close(state.extra[0, 0, 1], expected[0, 0, 1],
                                        atol=2e-12, rtol=2e-12)

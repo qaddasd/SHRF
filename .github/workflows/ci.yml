@@ -113,6 +113,24 @@ jobs:
           python -m pip install -e ".[dev]"
       - name: Build wheel and source distribution
         run: python -m build
+      - name: Check that the source distribution contains reproduction assets
+        shell: python
+        run: |
+          import tarfile
+          from pathlib import Path
+          with tarfile.open(next(Path("dist").glob("shrf-*.tar.gz"))) as distribution:
+              files = {name.split("/", 1)[1] for name in distribution.getnames() if "/" in name}
+          expected = {
+              "SHRF_CRITICAL_AUDIT_AND_ROADMAP.md",
+              "docs/STREAMING.md",
+              "docs/assets/architecture.svg",
+              "docs/assets/benchmarks.png",
+              "docs/assets/resident-memory.png",
+              "experiments/compare_memory.py",
+              "rust/shrf-core/Cargo.toml",
+          }
+          if missing := expected - files:
+              raise SystemExit(f"Missing files in source distribution: {sorted(missing)}")
       - name: Install wheel in a clean environment and import
         shell: bash
         run: |
@@ -120,7 +138,7 @@ jobs:
           "$RUNNER_TEMP/shrf-wheel-venv/bin/python" -m pip install --upgrade pip
           "$RUNNER_TEMP/shrf-wheel-venv/bin/python" -m pip install dist/shrf-*.whl
           cd "$RUNNER_TEMP"
-          "$RUNNER_TEMP/shrf-wheel-venv/bin/python" -c 'import importlib.metadata; import shrf; from shrf import SHRFConfig, SHRFLayer; print("shrf", importlib.metadata.version("shrf"), shrf.__file__)'
+          "$RUNNER_TEMP/shrf-wheel-venv/bin/python" -c 'import torch; from shrf import SHRFDecoder, IDTape, EpisodicTier; model = SHRFDecoder(vocab_size=16, width=8, layers=1, mlp_hidden=12); logits, cache = model.prefill(torch.tensor([[1, 2]])); assert logits.shape == (1, 1, 16); model.restore_stream(model.snapshot_stream(cache))'
       - name: Install sdist in a clean environment and import
         shell: bash
         run: |
@@ -128,4 +146,4 @@ jobs:
           "$RUNNER_TEMP/shrf-sdist-venv/bin/python" -m pip install --upgrade pip
           "$RUNNER_TEMP/shrf-sdist-venv/bin/python" -m pip install dist/shrf-*.tar.gz
           cd "$RUNNER_TEMP"
-          "$RUNNER_TEMP/shrf-sdist-venv/bin/python" -c 'import importlib.metadata; import shrf; from shrf import SHRFConfig, SHRFLayer; print("shrf", importlib.metadata.version("shrf"), shrf.__file__)'
+          "$RUNNER_TEMP/shrf-sdist-venv/bin/python" -c 'from shrf import SHRFConfig, SHRFLayer, SHRFDecoder, RecurrentCache, IDTape, EpisodicTier'

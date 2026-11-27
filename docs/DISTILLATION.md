@@ -211,10 +211,14 @@ on a CPU-only host with access to the teacher endpoint.
 Use the same command to resume, with the prepared corpus, run metadata,
 and images available at their original paths. The launcher keeps
 `training.pt` and `training.previous.pt` and can recover from the latter
-when the latest checkpoint is missing or unreadable. It uses a file copy
+when the latest checkpoint is missing, unreadable, or contains invalid model,
+optimizer, scheduler, or RNG state. The run directory admits one trainer at
+a time. The trainer uses a file copy
 on filesystems without hard links. It saves `model.pt` at the final optimizer step
-and `best.pt` from the checkpoint with the lowest token-weighted
-validation NLL. `metrics.json` records accepted optimizer updates,
+and `best.pt` from the checkpoint with the lowest token-weighted validation
+NLL. If the run stops while saving, the trainer reconciles pending and
+previous best weights with the best step in the committed training
+checkpoint. `metrics.json` records accepted optimizer updates,
 sampled and unique rows by source, target tokens, image-prefix tokens
 and CUDA memory. Console logs include rate and AMP overflows.
 

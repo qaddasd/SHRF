@@ -95,7 +95,9 @@ python -m experiments.train_100m generate --checkpoint checkpoints/shrf_100m_gsm
 
 For an interrupted run, use the same corpus and training settings with
 `--resume` in place of `--parent`. Set `--steps` to the desired total for
-that run. `training.pt` is needed to resume. `model.pt` is self-contained
+that run. The trainer validates `training.pt` and tries `training.previous.pt`
+if the newest file is missing or has invalid training state. Only one trainer
+can hold the output directory at a time. `model.pt` is self-contained
 for generation and can initialize a new run with a compatible vocabulary.
 Resuming an already completed `training.pt` repeats evaluation, generation,
 `model.pt` export and `metrics.json` generation. Optional training controls

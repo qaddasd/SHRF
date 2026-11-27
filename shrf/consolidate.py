@@ -1,4 +1,6 @@
 """Budgeted sketch maintenance with explicit cold-path admission."""
+from contextlib import closing
+
 import torch
 
 from .stats import ridge
@@ -9,26 +11,23 @@ def _restore_sketch(layer, state, batch, tree, leaf, end):
     # IDTape's ordered limit is sufficient to bound both decoded rows and the
     # much larger per-row sketch contributions without changing its API.
     total = state.heap.new_zeros(sketch.dim, dtype=torch.float64)
-    start, found = 0, False
-    while start < end:
-        rows = state.tape.recover(tree, leaf, start, end, batch=batch, limit=256)
-        if rows is None:
-            break
-        found = True
-        key = rows.key.to(state.heap)
-        value = rows.value.to(state.heap)
-        weight = rows.weight.to(state.heap)
-        phi = sketch.tree_features(tree, key)
-        if state.key_origin is not None:
-            key = key - state.key_origin[batch, tree]
-            value = value - state.value_origin[batch]
-            phi = phi - state.feature_origin[batch, tree]
-        if state.extra_time is not None:
-            age = end - 1 - rows.time.to(state.count.device)
-            weight = weight * layer._discount(age, weight)
-        contribution = sketch.contribution(key, phi, value) * weight[:, None]
-        total += contribution.sum(0, dtype=torch.float64)
-        start = int(rows.time[-1]) + 1
+    found = False
+    with closing(state.tape.iter_recover(tree, leaf, 0, end, batch=batch)) as pages:
+        for rows in pages:
+            found = True
+            key = rows.key.to(state.heap)
+            value = rows.value.to(state.heap)
+            weight = rows.weight.to(state.heap)
+            phi = sketch.tree_features(tree, key)
+            if state.key_origin is not None:
+                key = key - state.key_origin[batch, tree]
+                value = value - state.value_origin[batch]
+                phi = phi - state.feature_origin[batch, tree]
+            if state.extra_time is not None:
+                age = end - 1 - rows.time.to(state.count.device)
+                weight = weight * layer._discount(age, weight)
+            contribution = sketch.contribution(key, phi, value) * weight[:, None]
+            total += contribution.sum(0, dtype=torch.float64)
     if not found:
         raise ValueError("The tape is missing observations for a leaf selected for admission")
     return total.to(state.heap)
@@ -80,10 +79,7 @@ def _validate_state(layer, state):
 
 def consolidate(layer, state, budget):
     cfg = layer.cfg
-    if state.route_version != layer._route_version:
-        raise ValueError("Routing changed. Reinitialize the state before consolidation.")
-    if state.decay != layer.cfg.decay:
-        raise ValueError("State decay differs from the layer configuration")
+    layer._check_owner(state)
     _validate_state(layer, state)
     budget = cfg.sketch_budget if budget is None else budget
     if budget is None:
@@ -94,9 +90,16 @@ def consolidate(layer, state, budget):
         return state.leaf_slots
     slots = state.leaf_slots
     if state.tape is None:
-        if budget >= state.extra.shape[2] - 1:
+        if budget == state.extra.shape[2] - 1:
             return slots
         raise ValueError("Attach an IDTape at state initialization to preserve evicted observations")
+    if budget == 0:
+        layer._check_allocation(state.heap.shape[0], state.heap.dtype, slots=0)
+        state.extra = state.extra.new_zeros((*slots.shape[:2], 1, layer.sketch.dim))
+        if state.extra_time is not None:
+            state.extra_time = state.extra_time.new_zeros(state.extra.shape[:-1])
+        state.leaf_slots = torch.zeros_like(slots)
+        return state.leaf_slots
 
     base = state.heap[:, :, cfg.n_leaves:, :]
     query = base.new_zeros((*base.shape[:-1], cfg.r_key))
@@ -110,6 +113,7 @@ def consolidate(layer, state, budget):
     rank = rank[..., :budget]
     active = eligible.gather(2, rank)
     capacity = int(active.sum(-1).max().item())
+    layer._check_allocation(state.heap.shape[0], state.heap.dtype, slots=capacity)
     packed = state.extra.new_zeros((*slots.shape[:2], capacity + 1, layer.sketch.dim))
     new_slots = torch.zeros_like(slots)
     times = None if state.extra_time is None else state.extra_time.new_zeros(packed.shape[:-1])

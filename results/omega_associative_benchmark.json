@@ -1,0 +1,132 @@
+{
+  "status": "complete",
+  "config": {
+    "device": "cuda",
+    "models": [
+      "local_only",
+      "gqa",
+      "shrf_omega"
+    ],
+    "seeds": [
+      45,
+      79,
+      101
+    ],
+    "width": 48,
+    "layers": 2,
+    "steps": 220
+  },
+  "platform": "Windows-10-10.0.19045-SP0",
+  "python": "3.10.11",
+  "torch": "2.6.0+cu124",
+  "gpu": "NVIDIA GeForce GTX 1650",
+  "source": {},
+  "ffn_hidden": {
+    "local_only": 162,
+    "gqa": 136,
+    "shrf_omega": 96
+  },
+  "runs": {
+    "45": {
+      "local_only": {
+        "parameters": 56352,
+        "overwrite": 0.05859375,
+        "mqar": 0.064453125,
+        "niah_512": 0.078125,
+        "seconds": 9.888880900000004
+      },
+      "gqa": {
+        "parameters": 56352,
+        "overwrite": 1.0,
+        "mqar": 0.263671875,
+        "niah_512": 0.0859375,
+        "seconds": 9.131239400001505
+      },
+      "shrf_omega": {
+        "parameters": 56222,
+        "overwrite": 1.0,
+        "mqar": 1.0,
+        "niah_512": 1.0,
+        "seconds": 28.753836599998976
+      }
+    },
+    "79": {
+      "local_only": {
+        "parameters": 56352,
+        "overwrite": 0.06640625,
+        "mqar": 0.0859375,
+        "niah_512": 0.109375,
+        "seconds": 9.3001361000006
+      },
+      "gqa": {
+        "parameters": 56352,
+        "overwrite": 1.0,
+        "mqar": 0.26953125,
+        "niah_512": 0.046875,
+        "seconds": 9.267306200001258
+      },
+      "shrf_omega": {
+        "parameters": 56222,
+        "overwrite": 1.0,
+        "mqar": 1.0,
+        "niah_512": 0.9921875,
+        "seconds": 28.931744000001345
+      }
+    },
+    "101": {
+      "local_only": {
+        "parameters": 56352,
+        "overwrite": 0.05859375,
+        "mqar": 0.0703125,
+        "niah_512": 0.0546875,
+        "seconds": 9.951060699999289
+      },
+      "gqa": {
+        "parameters": 56352,
+        "overwrite": 1.0,
+        "mqar": 0.2265625,
+        "niah_512": 0.1796875,
+        "seconds": 9.038875200001712
+      },
+      "shrf_omega": {
+        "parameters": 56222,
+        "overwrite": 0.51953125,
+        "mqar": 1.0,
+        "niah_512": 1.0,
+        "seconds": 28.237124099998255
+      }
+    }
+  },
+  "summary": {
+    "local_only": {
+      "parameters": 56352,
+      "overwrite_mean": 0.061197916666666664,
+      "overwrite_stdev": 0.004510548978043951,
+      "mqar_mean": 0.07356770833333333,
+      "mqar_stdev": 0.011105938873197904,
+      "niah_512_mean": 0.08072916666666667,
+      "niah_512_stdev": 0.027436598314720676,
+      "seconds_mean": 9.713359233333298
+    },
+    "gqa": {
+      "parameters": 56352,
+      "overwrite_mean": 1.0,
+      "overwrite_stdev": 0.0,
+      "mqar_mean": 0.2532552083333333,
+      "mqar_stdev": 0.023301471573142295,
+      "niah_512_mean": 0.10416666666666667,
+      "niah_512_stdev": 0.06825699178167269,
+      "seconds_mean": 9.145806933334825
+    },
+    "shrf_omega": {
+      "parameters": 56222,
+      "overwrite_mean": 0.83984375,
+      "overwrite_stdev": 0.277398762149703,
+      "mqar_mean": 1.0,
+      "mqar_stdev": 0.0,
+      "niah_512_mean": 0.9973958333333334,
+      "niah_512_stdev": 0.004510548978043951,
+      "seconds_mean": 28.64090156666619
+    }
+  }
+}

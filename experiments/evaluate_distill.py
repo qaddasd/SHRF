@@ -54,13 +54,24 @@ def evaluate_code(predict):
             "pass_rate": sum(row["passes"] for row in rows)/len(rows), "rows": rows}
 
 
-def student_scores(path, gsm, charts, device, *, check_code):
+def _resolve_eval_dtype(device, requested):
+    if requested == "fp32" or device.type != "cuda":
+        return torch.float32
+    if requested == "fp16":
+        return torch.float16
+    if requested == "bf16":
+        return torch.bfloat16
+    return torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+
+
+def student_scores(path, gsm, charts, device, *, check_code, dtype="auto"):
     saved = torch.load(path, map_location="cpu", weights_only=True)
     architecture = saved["metadata"]["architecture"]
     tokenizer = ReasoningTokenizer(saved["words"])
     model = SHRFDecoder(**architecture)
     model.load_state_dict(saved.pop("model"), strict=True)
     model.to(device).eval()
+    eval_dtype = _resolve_eval_dtype(device, dtype)
 
     @torch.inference_mode()
     def predict(prompts, limit, images=None, batch_size=8):
@@ -69,7 +80,7 @@ def student_scores(path, gsm, charts, device, *, check_code):
             end = start+batch_size
             pixels = (torch.stack([image_tensor(Path(path)) for path in images[start:end]]).to(device)
                       if images else None)
-            with torch.autocast(device.type, dtype=torch.float16, enabled=device.type == "cuda"):
+            with torch.autocast(device.type, dtype=eval_dtype, enabled=eval_dtype != torch.float32):
                 responses = decode_batch(model, tokenizer, prompts[start:end], device,
                                          architecture["context"], limit, pixels=pixels)
             results.extend(responses)
@@ -116,6 +127,7 @@ def main():
     parser.add_argument("--distillation-key-env", default="SHRF_TEACHER_API_KEY")
     parser.add_argument("--reference-key-env", default="SHRF_REFERENCE_API_KEY")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--dtype", choices=("auto", "fp16", "bf16", "fp32"), default="auto")
     parser.add_argument("--gsm-examples", type=int, default=64)
     parser.add_argument("--chart-examples", type=int, default=64)
     args = parser.parse_args()
@@ -127,17 +139,20 @@ def main():
         parser.error("The requested benchmark files must include usable examples")
     torch.set_num_threads(2)
     device = torch.device(args.device)
+    eval_dtype = _resolve_eval_dtype(device, args.dtype)
+    dtype_label = ("fp32" if eval_dtype == torch.float32
+                   else ("autocast-bf16" if eval_dtype == torch.bfloat16 else "autocast-fp16"))
     report = {"protocol": {"gsm_tokens": GSM_LIMIT, "chart_tokens": CHART_LIMIT, "code_tokens": CODE_LIMIT,
                            "teacher_temperature": 0, "shrf_decoding": "greedy", "gsm_seed": 42,
                            "gsm_test_sha256": corpus_digest(args.gsm_test),
                            "chart_test_sha256": corpus_digest(args.chart_test) if args.chart_test else None,
-                           "shrf_dtype": "autocast-fp16" if device.type == "cuda" else "fp32"},
+                           "shrf_dtype": dtype_label},
               "models": {}}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     for name, path in (("parent", args.parent), ("student", args.student), ("best", args.best)):
         if path:
             print(f"Evaluating {name}", flush=True)
-            report["models"][name] = student_scores(path, gsm, charts, device, check_code=True)
+            report["models"][name] = student_scores(path, gsm, charts, device, check_code=True, dtype=args.dtype)
             save_json(args.output, report)
     for name, config, key_env, image_test in (
         ("distillation_teacher", args.distillation_teacher, args.distillation_key_env, args.visual_teacher),

@@ -253,6 +253,7 @@ def decode_batch(model, tokenizer, prompts, device, context, limit, *, show_work
     ids = torch.tensor([prompt[:shortest] for prompt in prompts], device=device)
     first_chunk = {} if pixels is None else {"pixels": pixels}
     logits, state = prefill_prompt(model, ids, context, **first_chunk)
+    supports_mask = hasattr(model, "prefill")
     outputs = [[] for _ in prompts]
     finished = [False] * len(prompts)
     for pos in range(shortest, longest+limit):
@@ -268,7 +269,9 @@ def decode_batch(model, tokenizer, prompts, device, context, limit, *, show_work
                 finished[i] = next_ids[i] == END or len(outputs[i]) == limit
         if all(finished):
             break
-        logits, state, _ = model(torch.tensor(next_ids, device=device)[:, None], state)
+        valid = ({"valid_mask": torch.tensor([not done for done in finished], device=device)[:, None]}
+                 if supports_mask and any(finished) else {})
+        logits, state, _ = model(torch.tensor(next_ids, device=device)[:, None], state, **valid)
     if show_work:
         return [tokenizer.decode(tokens).strip() for tokens in outputs]
     result = []
@@ -417,7 +420,7 @@ def train(args):
             samples[f"{domain}/{kind}"] += 1
         ids, targets, weights, valid = make_batch(collected, args.device)
         optimizer.zero_grad(set_to_none=True)
-        logits, states, aux = model(ids, write_weight=valid)
+        logits, states, aux = model(ids, write_weight=valid, valid_mask=valid.bool())
         del states
         nll = F.cross_entropy(logits.flatten(0, 1), targets.flatten(),
                               reduction="none", ignore_index=IGNORE)

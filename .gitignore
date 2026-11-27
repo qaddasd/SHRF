@@ -17,6 +17,8 @@ dist/
 *.sqlite3
 *.sqlite3-*
 checkpoints/
+models/
+.training.lock
 /data/
 *.pt
 *.pth
