@@ -1,0 +1,998 @@
+//! Multi-threaded, zero-allocation native engine for SHRF-Omega (SHRFDeltaLayer).
+use std::alloc::{alloc, dealloc, Layout as AllocLayout};
+use std::slice;
+
+use crate::search::dot_f32;
+
+#[no_mangle]
+pub extern "C" fn shrf_omega_abi_version() -> u32 {
+    1
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct OmegaConfig {
+    pub d_model: usize,
+    pub sem_heads: usize,
+    pub assoc_heads: usize,
+    pub assoc_slots: usize,
+    pub assoc_top_k: usize, // 0 => dense softmax across all assoc_slots
+    pub r_key: usize,
+    pub d_value: usize,
+    pub write_lag: usize,
+    pub use_rope: usize,
+    pub surprise_gate: usize,
+    pub route_tau: f64,
+    pub gate_power: f64,
+    pub rope_theta: f64,
+}
+
+#[derive(Clone, Copy)]
+pub struct OmegaLayout {
+    pub total_heads: usize,
+    pub sq_off: usize,
+    pub sk_off: usize,
+    pub sv_off: usize,
+    pub ak_off: usize,
+    pub aqd_off: usize,
+    pub av_off: usize,
+    pub sa_w_off: usize,
+    pub sa_b_off: usize,
+    pub sb_w_off: usize,
+    pub sb_b_off: usize,
+    pub route_off: usize,
+    pub rbias_off: usize,
+    pub ab_w_off: usize,
+    pub ab_b_off: usize,
+    pub surp_off: usize,
+    pub wo_off: usize,
+    pub weights_len: usize,
+    pub head_stride: usize,
+    pub mem_per_batch: usize,
+    pub prev_per_batch: usize,
+}
+
+impl OmegaConfig {
+    pub fn layout(self) -> Option<OmegaLayout> {
+        if self.d_model == 0
+            || self.sem_heads == 0
+            || self.assoc_heads == 0
+            || self.assoc_slots == 0
+            || self.r_key == 0
+            || self.d_value == 0
+            || self.write_lag > 1
+            || self.use_rope > 1
+            || self.surprise_gate > 1
+            || (self.use_rope == 1 && !self.r_key.is_multiple_of(2))
+            || self.assoc_top_k > self.assoc_slots
+            || !self.route_tau.is_finite()
+            || self.route_tau <= 0.0
+            || !self.gate_power.is_finite()
+            || !(1.0..=16.0).contains(&self.gate_power)
+            || !self.rope_theta.is_finite()
+            || self.rope_theta <= 0.0
+        {
+            return None;
+        }
+        let d = self.d_model;
+        let hs = self.sem_heads;
+        let ah = self.assoc_heads;
+        let j = self.assoc_slots;
+        let r = self.r_key;
+        let q = self.d_value;
+
+        let total_heads = hs.checked_add(ah.checked_mul(j)?)?;
+        let sq_len = hs.checked_mul(r)?.checked_mul(d)?;
+        let sk_len = sq_len;
+        let sv_len = hs.checked_mul(q)?.checked_mul(d)?;
+        let ak_len = ah.checked_mul(r)?.checked_mul(d)?;
+        let aqd_len = ak_len;
+        let av_len = ah.checked_mul(q)?.checked_mul(d)?;
+        let sa_w_len = sq_len;
+        let sa_b_len = hs.checked_mul(r)?;
+        let sb_w_len = hs.checked_mul(d)?;
+        let sb_b_len = hs;
+        let route_len = ah.checked_mul(j)?.checked_mul(r)?;
+        let rbias_len = ah.checked_mul(j)?;
+        let ab_w_len = ah.checked_mul(d)?;
+        let ab_b_len = ah;
+        let surp_len = if self.surprise_gate == 1 {
+            ah.checked_mul(hs)?.checked_mul(q)?
+        } else {
+            0
+        };
+        let wo_len = d.checked_mul(hs.checked_add(ah)?.checked_mul(q)?)?;
+
+        let mut off = 0usize;
+        let mut advance = |len: usize| -> Option<usize> {
+            let cur = off;
+            off = off.checked_add(len)?;
+            Some(cur)
+        };
+        let sq_off = advance(sq_len)?;
+        let sk_off = advance(sk_len)?;
+        let sv_off = advance(sv_len)?;
+        let ak_off = advance(ak_len)?;
+        let aqd_off = advance(aqd_len)?;
+        let av_off = advance(av_len)?;
+        let sa_w_off = advance(sa_w_len)?;
+        let sa_b_off = advance(sa_b_len)?;
+        let sb_w_off = advance(sb_w_len)?;
+        let sb_b_off = advance(sb_b_len)?;
+        let route_off = advance(route_len)?;
+        let rbias_off = advance(rbias_len)?;
+        let ab_w_off = advance(ab_w_len)?;
+        let ab_b_off = advance(ab_b_len)?;
+        let surp_off = advance(surp_len)?;
+        let wo_off = advance(wo_len)?;
+        let weights_len = off;
+
+        let head_stride = r.checked_mul(q)?;
+        let mem_per_batch = total_heads.checked_mul(head_stride)?;
+        let prev_per_batch = ah.checked_mul(r)?;
+
+        Some(OmegaLayout {
+            total_heads,
+            sq_off,
+            sk_off,
+            sv_off,
+            ak_off,
+            aqd_off,
+            av_off,
+            sa_w_off,
+            sa_b_off,
+            sb_w_off,
+            sb_b_off,
+            route_off,
+            rbias_off,
+            ab_w_off,
+            ab_b_off,
+            surp_off,
+            wo_off,
+            weights_len,
+            head_stride,
+            mem_per_batch,
+            prev_per_batch,
+        })
+    }
+}
+
+#[inline]
+pub(crate) fn sigmoid_f32(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+pub(crate) fn l2_normalize_inplace(v: &mut [f32]) {
+    let norm = dot_f32(v, v).sqrt().max(1e-6);
+    let inv = 1.0 / norm;
+    for x in v.iter_mut() {
+        *x *= inv;
+    }
+}
+
+#[inline]
+pub(crate) fn apply_rope_half_inplace(v: &mut [f32], pos: u64, inv_freqs: &[f32]) {
+    let half = v.len() / 2;
+    let p = pos as f32;
+    for (k, &inv_f) in inv_freqs.iter().enumerate() {
+        let angle = p * inv_f;
+        let (sin_a, cos_a) = angle.sin_cos();
+        let x1 = v[k];
+        let x2 = v[k + half];
+        v[k] = x1 * cos_a - x2 * sin_a;
+        v[k + half] = x2 * cos_a + x1 * sin_a;
+    }
+}
+
+fn matvec(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
+    for (dst, row) in out[..rows].iter_mut().zip(w.chunks_exact(cols)) {
+        *dst = dot_f32(row, x);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn route_probs_sparse(
+    key: &[f32],
+    routes: &[f32],
+    bias: &[f32],
+    slots: usize,
+    r: usize,
+    inv_tau: f32,
+    top_k: usize,
+    logits: &mut [f32],
+    chosen: &mut [(usize, f32)],
+) -> usize {
+    for (s, (row, &b)) in routes.chunks_exact(r).zip(bias.iter()).enumerate() {
+        logits[s] = (dot_f32(key, row) + b) * inv_tau;
+    }
+    let k = if top_k == 0 || top_k >= slots {
+        slots
+    } else {
+        top_k
+    };
+    if k == slots {
+        let max_v = logits[..slots]
+            .iter()
+            .copied()
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0f32;
+        for (s, &val) in logits[..slots].iter().enumerate() {
+            let e = (val - max_v).exp();
+            chosen[s] = (s, e);
+            sum += e;
+        }
+        let inv = 1.0 / sum.max(1e-12);
+        for item in chosen[..slots].iter_mut() {
+            item.1 *= inv;
+        }
+        return slots;
+    }
+    // Partial selection for top_k slots without allocating
+    let mut picked = 0usize;
+    for (s, &val) in logits.iter().enumerate().take(slots) {
+        if picked < k {
+            chosen[picked] = (s, val);
+            picked += 1;
+            if picked == k {
+                // Keep smallest at index 0
+                let mut min_i = 0;
+                for i in 1..k {
+                    if chosen[i].1 < chosen[min_i].1 {
+                        min_i = i;
+                    }
+                }
+                chosen.swap(0, min_i);
+            }
+        } else if val > chosen[0].1 {
+            chosen[0] = (s, val);
+            let mut min_i = 0;
+            for i in 1..k {
+                if chosen[i].1 < chosen[min_i].1 {
+                    min_i = i;
+                }
+            }
+            chosen.swap(0, min_i);
+        }
+    }
+    let max_v = chosen[..k]
+        .iter()
+        .map(|c| c.1)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut sum = 0.0f32;
+    for item in chosen[..k].iter_mut() {
+        let e = (item.1 - max_v).exp();
+        item.1 = e;
+        sum += e;
+    }
+    let inv = 1.0 / sum.max(1e-12);
+    for item in chosen[..k].iter_mut() {
+        item.1 *= inv;
+    }
+    k
+}
+
+pub(crate) struct OmegaScratch {
+    pub(crate) sq: Vec<f32>,
+    pub(crate) sk: Vec<f32>,
+    pub(crate) sv: Vec<f32>,
+    pub(crate) sa: Vec<f32>,
+    pub(crate) sb: Vec<f32>,
+    pub(crate) ak: Vec<f32>,
+    pub(crate) aq: Vec<f32>,
+    pub(crate) av: Vec<f32>,
+    pub(crate) ab_logits: Vec<f32>,
+    pub(crate) pred: Vec<f32>,
+    pub(crate) y_concat: Vec<f32>,
+    pub(crate) logits: Vec<f32>,
+    pub(crate) w_chosen: Vec<(usize, f32)>,
+    pub(crate) r_chosen: Vec<(usize, f32)>,
+}
+
+impl OmegaScratch {
+    pub(crate) fn new(c: OmegaConfig) -> Self {
+        let hs = c.sem_heads;
+        let ah = c.assoc_heads;
+        let r = c.r_key;
+        let q = c.d_value;
+        Self {
+            sq: vec![0.0; hs * r],
+            sk: vec![0.0; hs * r],
+            sv: vec![0.0; hs * q],
+            sa: vec![0.0; hs * r],
+            sb: vec![0.0; hs],
+            ak: vec![0.0; ah * r],
+            aq: vec![0.0; ah * r],
+            av: vec![0.0; ah * q],
+            ab_logits: vec![0.0; ah],
+            pred: vec![0.0; q],
+            y_concat: vec![0.0; (hs + ah) * q],
+            logits: vec![0.0; c.assoc_slots],
+            w_chosen: vec![(0, 0.0); c.assoc_slots],
+            r_chosen: vec![(0, 0.0); c.assoc_slots],
+        }
+    }
+}
+
+pub struct OmegaState {
+    pub(crate) cfg: OmegaConfig,
+    pub(crate) layout: OmegaLayout,
+    pub(crate) batch: usize,
+    pub(crate) weights: Vec<f32>,
+    pub(crate) memory: Vec<f32>,
+    pub(crate) previous_key: Vec<f32>,
+    pub(crate) count: Vec<u64>,
+    pub(crate) inv_freqs: Vec<f32>,
+    pub(crate) scratches: Vec<OmegaScratch>,
+}
+
+impl OmegaState {
+    pub(crate) fn new(cfg: OmegaConfig, batch: usize) -> Option<Self> {
+        let layout = cfg.layout()?;
+        if batch == 0 {
+            return None;
+        }
+        let mut inv_freqs = Vec::new();
+        if cfg.use_rope == 1 {
+            let half = cfg.r_key / 2;
+            let theta = cfg.rope_theta;
+            let rf = cfg.r_key as f64;
+            for k in 0..half {
+                let f = 1.0 / theta.powf((2 * k) as f64 / rf);
+                inv_freqs.push(f as f32);
+            }
+        }
+        let total_mem = batch.checked_mul(layout.mem_per_batch)?;
+        let total_prev = batch.checked_mul(layout.prev_per_batch)?;
+        let scratches = (0..batch).map(|_| OmegaScratch::new(cfg)).collect();
+        Some(Self {
+            cfg,
+            layout,
+            batch,
+            weights: vec![0.0; layout.weights_len],
+            memory: vec![0.0; total_mem],
+            previous_key: vec![0.0; total_prev],
+            count: vec![0; batch],
+            inv_freqs,
+            scratches,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_semantic_branch(
+        cfg: OmegaConfig,
+        head_stride: usize,
+        sa_b: &[f32],
+        sb_b: &[f32],
+        inv_freqs: &[f32],
+        write_weight: f32,
+        mem: &mut [f32],
+        count: u64,
+        sc: &mut OmegaScratch,
+    ) {
+        let hs = cfg.sem_heads;
+        let r = cfg.r_key;
+        let q = cfg.d_value;
+        for (dst, &b) in sc.sa.iter_mut().zip(sa_b) {
+            *dst = sigmoid_f32(*dst + b);
+        }
+        for (dst, &b) in sc.sb.iter_mut().zip(sb_b) {
+            *dst = sigmoid_f32(*dst + b) * write_weight;
+        }
+        for h in 0..hs {
+            let sq_h = &mut sc.sq[h * r..(h + 1) * r];
+            let sk_h = &mut sc.sk[h * r..(h + 1) * r];
+            l2_normalize_inplace(sq_h);
+            l2_normalize_inplace(sk_h);
+            if cfg.use_rope == 1 {
+                apply_rope_half_inplace(sq_h, count, inv_freqs);
+                apply_rope_half_inplace(sk_h, count, inv_freqs);
+            }
+            let sv_h = &sc.sv[h * q..(h + 1) * q];
+            let sa_h = &sc.sa[h * r..(h + 1) * r];
+            let beta = sc.sb[h];
+            let mem_h = &mut mem[h * head_stride..(h + 1) * head_stride];
+
+            sc.pred.fill(0.0);
+            for i in 0..r {
+                let decay = sa_h[i];
+                let k_val = sk_h[i];
+                let row = &mut mem_h[i * q..(i + 1) * q];
+                for (col, r_val) in row.iter_mut().enumerate().take(q) {
+                    let dec = *r_val * decay;
+                    *r_val = dec;
+                    sc.pred[col] += k_val * dec;
+                }
+            }
+            for (col, &sv_val) in sv_h.iter().enumerate().take(q) {
+                sc.pred[col] = beta * (sv_val - sc.pred[col]);
+            }
+            let y_h = &mut sc.y_concat[h * q..(h + 1) * q];
+            y_h.fill(0.0);
+            for i in 0..r {
+                let k_val = sk_h[i];
+                let q_val = sq_h[i];
+                let row = &mut mem_h[i * q..(i + 1) * q];
+                for (col, r_val) in row.iter_mut().enumerate().take(q) {
+                    let ns = *r_val + k_val * sc.pred[col];
+                    *r_val = ns;
+                    y_h[col] += q_val * ns;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_assoc_branch(
+        cfg: OmegaConfig,
+        head_stride: usize,
+        ab_b: &[f32],
+        route_w: &[f32],
+        rbias_w: &[f32],
+        surp_w: &[f32],
+        write_weight: f32,
+        mem: &mut [f32],
+        prev_key: &mut [f32],
+        count: &mut u64,
+        sc: &mut OmegaScratch,
+    ) {
+        let hs = cfg.sem_heads;
+        let ah = cfg.assoc_heads;
+        let j = cfg.assoc_slots;
+        let r = cfg.r_key;
+        let q = cfg.d_value;
+
+        for (dst, &b) in sc.ab_logits.iter_mut().zip(ab_b) {
+            *dst += b;
+        }
+        if cfg.surprise_gate == 1 {
+            let sem_len = hs * q;
+            for row_and_out in sc.ab_logits.iter_mut().zip(surp_w.chunks_exact(sem_len)) {
+                let (dst, row) = row_and_out;
+                let mut s = 0.0f32;
+                for (i, &r_val) in row.iter().enumerate().take(sem_len) {
+                    s += r_val * (sc.sv[i] - sc.y_concat[i]);
+                }
+                *dst += s;
+            }
+        }
+
+        let inv_tau = (1.0 / cfg.route_tau) as f32;
+        let gp = cfg.gate_power as f32;
+        for a in 0..ah {
+            let ak_raw = &sc.ak[a * r..(a + 1) * r];
+            for (i, &ak_val) in ak_raw.iter().enumerate().take(r) {
+                sc.aq[a * r + i] += ak_val;
+            }
+            l2_normalize_inplace(&mut sc.ak[a * r..(a + 1) * r]);
+            l2_normalize_inplace(&mut sc.aq[a * r..(a + 1) * r]);
+
+            let mut abeta = sigmoid_f32(sc.ab_logits[a]);
+            if (gp - 1.0).abs() > 1e-6 {
+                abeta = abeta.powf(gp);
+            }
+            abeta *= write_weight;
+            if cfg.write_lag == 1 && *count == 0 {
+                abeta = 0.0;
+            }
+
+            let ak_cur = &sc.ak[a * r..(a + 1) * r];
+            let aq_cur = &sc.aq[a * r..(a + 1) * r];
+            let av_cur = &sc.av[a * q..(a + 1) * q];
+            let ak_write = if cfg.write_lag == 1 {
+                &prev_key[a * r..(a + 1) * r]
+            } else {
+                ak_cur
+            };
+
+            let routes_a = &route_w[a * j * r..(a + 1) * j * r];
+            let rbias_a = &rbias_w[a * j..(a + 1) * j];
+
+            let nw = route_probs_sparse(
+                ak_write,
+                routes_a,
+                rbias_a,
+                j,
+                r,
+                inv_tau,
+                cfg.assoc_top_k,
+                &mut sc.logits,
+                &mut sc.w_chosen,
+            );
+            let nr = route_probs_sparse(
+                aq_cur,
+                routes_a,
+                rbias_a,
+                j,
+                r,
+                inv_tau,
+                cfg.assoc_top_k,
+                &mut sc.logits,
+                &mut sc.r_chosen,
+            );
+
+            let mem_a_off = (hs + a * j) * head_stride;
+            let mem_a = &mut mem[mem_a_off..mem_a_off + j * head_stride];
+
+            if abeta > 0.0 {
+                for &(slot, w_prob) in &sc.w_chosen[..nw] {
+                    let b_slot = abeta * w_prob;
+                    if b_slot == 0.0 {
+                        continue;
+                    }
+                    let slot_mem = &mut mem_a[slot * head_stride..(slot + 1) * head_stride];
+                    sc.pred.fill(0.0);
+                    for i in 0..r {
+                        let kw = ak_write[i];
+                        let row = &slot_mem[i * q..(i + 1) * q];
+                        for (col, &r_val) in row.iter().enumerate().take(q) {
+                            sc.pred[col] += kw * r_val;
+                        }
+                    }
+                    for (col, &av_val) in av_cur.iter().enumerate().take(q) {
+                        sc.pred[col] = b_slot * (av_val - sc.pred[col]);
+                    }
+                    for i in 0..r {
+                        let kw = ak_write[i];
+                        let row = &mut slot_mem[i * q..(i + 1) * q];
+                        for (col, r_val) in row.iter_mut().enumerate().take(q) {
+                            *r_val += kw * sc.pred[col];
+                        }
+                    }
+                }
+            }
+
+            let y_a = &mut sc.y_concat[(hs + a) * q..(hs + a + 1) * q];
+            y_a.fill(0.0);
+            for &(slot, r_prob) in &sc.r_chosen[..nr] {
+                if r_prob == 0.0 {
+                    continue;
+                }
+                let slot_mem = &mem_a[slot * head_stride..(slot + 1) * head_stride];
+                sc.pred.fill(0.0);
+                for i in 0..r {
+                    let qq = aq_cur[i];
+                    let row = &slot_mem[i * q..(i + 1) * q];
+                    for (col, &r_val) in row.iter().enumerate().take(q) {
+                        sc.pred[col] += qq * r_val;
+                    }
+                }
+                for (col, y_val) in y_a.iter_mut().enumerate().take(q) {
+                    *y_val += r_prob * sc.pred[col];
+                }
+            }
+
+            prev_key[a * r..(a + 1) * r].copy_from_slice(ak_cur);
+        }
+        *count += 1;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_row(
+        cfg: OmegaConfig,
+        layout: OmegaLayout,
+        weights: &[f32],
+        inv_freqs: &[f32],
+        x: &[f32],
+        out: &mut [f32],
+        write_weight: f32,
+        mem: &mut [f32],
+        prev_key: &mut [f32],
+        count: &mut u64,
+        sc: &mut OmegaScratch,
+    ) {
+        let d = cfg.d_model;
+        let hs = cfg.sem_heads;
+        let ah = cfg.assoc_heads;
+        let r = cfg.r_key;
+        let q = cfg.d_value;
+
+        let sq_w = &weights[layout.sq_off..layout.sk_off];
+        let sk_w = &weights[layout.sk_off..layout.sv_off];
+        let sv_w = &weights[layout.sv_off..layout.ak_off];
+        let ak_w = &weights[layout.ak_off..layout.aqd_off];
+        let aqd_w = &weights[layout.aqd_off..layout.av_off];
+        let av_w = &weights[layout.av_off..layout.sa_w_off];
+        let sa_w = &weights[layout.sa_w_off..layout.sa_b_off];
+        let sa_b = &weights[layout.sa_b_off..layout.sb_w_off];
+        let sb_w = &weights[layout.sb_w_off..layout.sb_b_off];
+        let sb_b = &weights[layout.sb_b_off..layout.route_off];
+        let route_w = &weights[layout.route_off..layout.rbias_off];
+        let rbias_w = &weights[layout.rbias_off..layout.ab_w_off];
+        let ab_w = &weights[layout.ab_w_off..layout.ab_b_off];
+        let ab_b = &weights[layout.ab_b_off..layout.surp_off];
+        let surp_w = &weights[layout.surp_off..layout.wo_off];
+        let wo_w = &weights[layout.wo_off..];
+
+        matvec(sq_w, hs * r, d, x, &mut sc.sq);
+        matvec(sk_w, hs * r, d, x, &mut sc.sk);
+        matvec(sv_w, hs * q, d, x, &mut sc.sv);
+        matvec(sa_w, hs * r, d, x, &mut sc.sa);
+        matvec(sb_w, hs, d, x, &mut sc.sb);
+        Self::step_semantic_branch(
+            cfg,
+            layout.head_stride,
+            sa_b,
+            sb_b,
+            inv_freqs,
+            write_weight,
+            mem,
+            *count,
+            sc,
+        );
+
+        matvec(ak_w, ah * r, d, x, &mut sc.ak);
+        matvec(aqd_w, ah * r, d, x, &mut sc.aq);
+        matvec(av_w, ah * q, d, x, &mut sc.av);
+        matvec(ab_w, ah, d, x, &mut sc.ab_logits);
+        Self::step_assoc_branch(
+            cfg,
+            layout.head_stride,
+            ab_b,
+            route_w,
+            rbias_w,
+            surp_w,
+            write_weight,
+            mem,
+            prev_key,
+            count,
+            sc,
+        );
+
+        matvec(wo_w, d, (hs + ah) * q, &sc.y_concat, out);
+    }
+
+    pub fn step_batch(
+        &mut self,
+        x: &[f32],
+        out: &mut [f32],
+        write_weight: Option<&[f32]>,
+        valid_mask: Option<&[u8]>,
+    ) -> bool {
+        let d = self.cfg.d_model;
+        let b = self.batch;
+        if x.len() != b * d || out.len() != b * d {
+            return false;
+        }
+        if write_weight.is_some_and(|w| {
+            w.len() != b
+                || w.iter()
+                    .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+        }) {
+            return false;
+        }
+        if !x.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let cfg = self.cfg;
+        let layout = self.layout;
+        let weights = &self.weights;
+        let inv_freqs = &self.inv_freqs;
+
+        if b >= 2 && (b * layout.total_heads >= 4 || d >= 64) {
+            std::thread::scope(|scope| {
+                let mut x_rem = x;
+                let mut out_rem = out;
+                let mut mem_rem = self.memory.as_mut_slice();
+                let mut prev_rem = self.previous_key.as_mut_slice();
+                let mut cnt_rem = self.count.as_mut_slice();
+                let mut sc_rem = self.scratches.as_mut_slice();
+
+                for idx in 0..b {
+                    let (xi, xn) = x_rem.split_at(d);
+                    let (oi, on) = out_rem.split_at_mut(d);
+                    let (mi, mn) = mem_rem.split_at_mut(layout.mem_per_batch);
+                    let (pi, pn) = prev_rem.split_at_mut(layout.prev_per_batch);
+                    let (ci, cn) = cnt_rem.split_at_mut(1);
+                    let (si, sn) = sc_rem.split_at_mut(1);
+                    x_rem = xn;
+                    out_rem = on;
+                    mem_rem = mn;
+                    prev_rem = pn;
+                    cnt_rem = cn;
+                    sc_rem = sn;
+
+                    let valid = valid_mask.is_none_or(|m| m[idx] != 0);
+                    let ww = write_weight.map_or(1.0, |w| w[idx]);
+                    scope.spawn(move || {
+                        if !valid {
+                            oi.fill(0.0);
+                        } else {
+                            Self::step_row(
+                                cfg, layout, weights, inv_freqs, xi, oi, ww, mi, pi, &mut ci[0],
+                                &mut si[0],
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for idx in 0..b {
+                let valid = valid_mask.is_none_or(|m| m[idx] != 0);
+                let oi = &mut out[idx * d..(idx + 1) * d];
+                if !valid {
+                    oi.fill(0.0);
+                    continue;
+                }
+                let ww = write_weight.map_or(1.0, |w| w[idx]);
+                Self::step_row(
+                    cfg,
+                    layout,
+                    weights,
+                    inv_freqs,
+                    &x[idx * d..(idx + 1) * d],
+                    oi,
+                    ww,
+                    &mut self.memory[idx * layout.mem_per_batch..(idx + 1) * layout.mem_per_batch],
+                    &mut self.previous_key
+                        [idx * layout.prev_per_batch..(idx + 1) * layout.prev_per_batch],
+                    &mut self.count[idx],
+                    &mut self.scratches[idx],
+                );
+            }
+        }
+        true
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn shrf_omega_new(cfg: OmegaConfig, batch: usize) -> *mut OmegaState {
+    let Some(state) = OmegaState::new(cfg, batch) else {
+        return std::ptr::null_mut();
+    };
+    let mem = unsafe { alloc(AllocLayout::new::<OmegaState>()).cast::<OmegaState>() };
+    if mem.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        mem.write(state);
+    }
+    mem
+}
+
+/// # Safety
+/// `state` must be null or a valid pointer returned once by `shrf_omega_new`.
+#[no_mangle]
+pub unsafe extern "C" fn shrf_omega_free(state: *mut OmegaState) {
+    if !state.is_null() {
+        state.drop_in_place();
+        dealloc(state.cast::<u8>(), AllocLayout::new::<OmegaState>());
+    }
+}
+
+/// # Safety
+/// `state` must be null or a valid handle from `shrf_omega_new`.
+#[no_mangle]
+pub unsafe extern "C" fn shrf_omega_reset(state: *mut OmegaState) {
+    if state.is_null() || !state.is_aligned() {
+        return;
+    }
+    let s = &mut *state;
+    s.memory.fill(0.0);
+    s.previous_key.fill(0.0);
+    s.count.fill(0);
+}
+
+/// # Safety
+/// `state` must be a valid handle and `weights` must point to `len` readable `f32` values.
+#[no_mangle]
+pub unsafe extern "C" fn shrf_omega_set_weights(
+    state: *mut OmegaState,
+    weights: *const f32,
+    len: usize,
+) -> bool {
+    if state.is_null() || !state.is_aligned() || weights.is_null() || !weights.is_aligned() {
+        return false;
+    }
+    let s = &mut *state;
+    if len != s.weights.len() {
+        return false;
+    }
+    let src = slice::from_raw_parts(weights, len);
+    if !src.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    s.weights.copy_from_slice(src);
+    true
+}
+
+/// # Safety
+/// `state` must be valid; `x` and `out` must be disjoint `[batch, d_model]` buffers.
+#[no_mangle]
+pub unsafe extern "C" fn shrf_omega_step(
+    state: *mut OmegaState,
+    x: *const f32,
+    out: *mut f32,
+    write_weight: *const f32,
+    valid_mask: *const u8,
+) -> bool {
+    if state.is_null()
+        || !state.is_aligned()
+        || x.is_null()
+        || out.is_null()
+        || !x.is_aligned()
+        || !out.is_aligned()
+    {
+        return false;
+    }
+    let s = &mut *state;
+    let total = s.batch * s.cfg.d_model;
+    let x_s = slice::from_raw_parts(x, total);
+    let out_s = slice::from_raw_parts_mut(out, total);
+    let ww = if write_weight.is_null() {
+        None
+    } else {
+        Some(slice::from_raw_parts(write_weight, s.batch))
+    };
+    let vm = if valid_mask.is_null() {
+        None
+    } else {
+        Some(slice::from_raw_parts(valid_mask, s.batch))
+    };
+    s.step_batch(x_s, out_s, ww, vm)
+}
+
+/// Stream `[batch, len, d_model]` contiguous tensor through the Omega layer.
+///
+/// # Safety
+/// `state` must be valid; `x` and `out` must be disjoint `[batch, len, d_model]` buffers.
+#[no_mangle]
+pub unsafe extern "C" fn shrf_omega_prefill(
+    state: *mut OmegaState,
+    x: *const f32,
+    out: *mut f32,
+    len: usize,
+    write_weight: *const f32,
+    valid_mask: *const u8,
+) -> usize {
+    if len == 0 || state.is_null() || !state.is_aligned() || x.is_null() || out.is_null() {
+        return 0;
+    }
+    let s = &mut *state;
+    let b = s.batch;
+    let d = s.cfg.d_model;
+    let Some(total) = b.checked_mul(len).and_then(|v| v.checked_mul(d)) else {
+        return 0;
+    };
+    let x_s = slice::from_raw_parts(x, total);
+    let out_s = slice::from_raw_parts_mut(out, total);
+    let ww_all = if write_weight.is_null() {
+        None
+    } else {
+        Some(slice::from_raw_parts(write_weight, b * len))
+    };
+    let vm_all = if valid_mask.is_null() {
+        None
+    } else {
+        Some(slice::from_raw_parts(valid_mask, b * len))
+    };
+    if !x_s.iter().all(|v| v.is_finite()) {
+        return 0;
+    }
+
+    // Parallelize across batch elements for the full sequence [T] per row!
+    let cfg = s.cfg;
+    let layout = s.layout;
+    let weights = &s.weights;
+    let inv_freqs = &s.inv_freqs;
+
+    if b >= 2 {
+        std::thread::scope(|scope| {
+            let stride_x = len * d;
+            let mut x_rem = x_s;
+            let mut out_rem = out_s;
+            let mut mem_rem = s.memory.as_mut_slice();
+            let mut prev_rem = s.previous_key.as_mut_slice();
+            let mut cnt_rem = s.count.as_mut_slice();
+            let mut sc_rem = s.scratches.as_mut_slice();
+            for bi in 0..b {
+                let (xb, xn) = x_rem.split_at(stride_x);
+                let (ob, on) = out_rem.split_at_mut(stride_x);
+                let (mb, mn) = mem_rem.split_at_mut(layout.mem_per_batch);
+                let (pb, pn) = prev_rem.split_at_mut(layout.prev_per_batch);
+                let (cb, cn) = cnt_rem.split_at_mut(1);
+                let (sb, sn) = sc_rem.split_at_mut(1);
+                x_rem = xn;
+                out_rem = on;
+                mem_rem = mn;
+                prev_rem = pn;
+                cnt_rem = cn;
+                sc_rem = sn;
+                let w_row = ww_all.map(|w| &w[bi * len..(bi + 1) * len]);
+                let m_row = vm_all.map(|m| &m[bi * len..(bi + 1) * len]);
+                scope.spawn(move || {
+                    for t in 0..len {
+                        let ok = m_row.is_none_or(|m| m[t] != 0);
+                        let dst = &mut ob[t * d..(t + 1) * d];
+                        if !ok {
+                            dst.fill(0.0);
+                            continue;
+                        }
+                        let ww = w_row.map_or(1.0, |w| w[t]);
+                        OmegaState::step_row(
+                            cfg,
+                            layout,
+                            weights,
+                            inv_freqs,
+                            &xb[t * d..(t + 1) * d],
+                            dst,
+                            ww,
+                            mb,
+                            pb,
+                            &mut cb[0],
+                            &mut sb[0],
+                        );
+                    }
+                });
+            }
+        });
+    } else {
+        for t in 0..len {
+            let ok = vm_all.is_none_or(|m| m[t] != 0);
+            let dst = &mut out_s[t * d..(t + 1) * d];
+            if !ok {
+                dst.fill(0.0);
+                continue;
+            }
+            let ww = ww_all.map_or(1.0, |w| w[t]);
+            OmegaState::step_row(
+                cfg,
+                layout,
+                weights,
+                inv_freqs,
+                &x_s[t * d..(t + 1) * d],
+                dst,
+                ww,
+                &mut s.memory,
+                &mut s.previous_key,
+                &mut s.count[0],
+                &mut s.scratches[0],
+            );
+        }
+    }
+    len
+}
+
+/// # Safety
+/// `state` must be valid and output pointers must hold the state tensor capacities.
+#[no_mangle]
+pub unsafe extern "C" fn shrf_omega_export_state(
+    state: *const OmegaState,
+    mem_out: *mut f32,
+    prev_out: *mut f32,
+    count_out: *mut u64,
+) -> bool {
+    if state.is_null() || mem_out.is_null() || prev_out.is_null() || count_out.is_null() {
+        return false;
+    }
+    let s = &*state;
+    slice::from_raw_parts_mut(mem_out, s.memory.len()).copy_from_slice(&s.memory);
+    slice::from_raw_parts_mut(prev_out, s.previous_key.len()).copy_from_slice(&s.previous_key);
+    slice::from_raw_parts_mut(count_out, s.count.len()).copy_from_slice(&s.count);
+    true
+}
+
+/// # Safety
+/// `state` must be valid and input pointers must hold the state tensor capacities.
+#[no_mangle]
+pub unsafe extern "C" fn shrf_omega_import_state(
+    state: *mut OmegaState,
+    mem_in: *const f32,
+    prev_in: *const f32,
+    count_in: *const u64,
+) -> bool {
+    if state.is_null() || mem_in.is_null() || prev_in.is_null() || count_in.is_null() {
+        return false;
+    }
+    let s = &mut *state;
+    let mem_len = s.memory.len();
+    let prev_len = s.previous_key.len();
+    let count_len = s.count.len();
+    s.memory
+        .copy_from_slice(slice::from_raw_parts(mem_in, mem_len));
+    s.previous_key
+        .copy_from_slice(slice::from_raw_parts(prev_in, prev_len));
+    s.count
+        .copy_from_slice(slice::from_raw_parts(count_in, count_len));
+    true
+}

@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 
 from ._stream import (
     compact_mask,
     gather_time,
+    is_fast_mode,
     mask_spans,
     normalize_mask,
     stream_transaction,
@@ -47,8 +50,52 @@ class SwiGLU(nn.Module):
         return self.w2(nn.functional.silu(self.w1(x)) * self.w3(x))
 
 
+class SwiGLUMoE(nn.Module):
+    """Sparse Mixture-of-Experts SwiGLU FFN with Switch-style load-balancing aux loss."""
+
+    def __init__(self, d: int, hidden: int, num_experts: int = 4, top_k: int = 2,
+                 aux_weight: float = 0.01):
+        super().__init__()
+        if num_experts < 2 or not 1 <= top_k <= num_experts:
+            raise ValueError("MoE requires num_experts >= 2 and 1 <= top_k <= num_experts")
+        self.num_experts = num_experts
+        self.top_k = top_k
+        self.aux_weight = aux_weight
+        self.router = nn.Linear(d, num_experts, bias=False)
+        self.experts = nn.ModuleList(SwiGLU(d, hidden) for _ in range(num_experts))
+        self.last_aux = 0.0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        flat = x.reshape(-1, orig_shape[-1])
+        logits = self.router(flat).float()
+        probs = logits.softmax(dim=-1)
+        top_w, top_idx = probs.topk(self.top_k, dim=-1)
+        top_w = (top_w / top_w.sum(dim=-1, keepdim=True).clamp_min(1e-8)).to(x.dtype)
+
+        # Load-balancing loss: N * sum_e(f_e * P_e)
+        if self.aux_weight != 0.0 and (torch.is_grad_enabled() or flat.requires_grad):
+            one_hot = F.one_hot(top_idx[:, 0], self.num_experts).to(probs.dtype)
+            f_e = one_hot.mean(dim=0)
+            p_e = probs.mean(dim=0)
+            self.last_aux = self.aux_weight * self.num_experts * (f_e * p_e).sum()
+        else:
+            self.last_aux = x.new_zeros(())
+
+        out = torch.zeros_like(flat)
+        flat_idx = top_idx.reshape(-1)
+        flat_w = top_w.reshape(-1, 1)
+        tok_idx = torch.arange(flat.shape[0], device=flat.device).repeat_interleave(self.top_k)
+        for e_id, expert in enumerate(self.experts):
+            sel = flat_idx == e_id
+            if sel.any():
+                chosen_tok = tok_idx[sel]
+                out.index_add_(0, chosen_tok, flat_w[sel] * expert(flat[chosen_tok]))
+        return out.reshape(orig_shape)
+
+
 class CausalLocalMixer(nn.Module):
-    """Learned low-rank FIR for the most recent inputs."""
+    """Learned low-rank FIR for the most recent inputs (vectorized depthwise conv1d)."""
     def __init__(self, width, lags=3, rank=32):
         super().__init__()
         if lags < 1 or rank < 1:
@@ -59,13 +106,14 @@ class CausalLocalMixer(nn.Module):
         self.taps = nn.Parameter(torch.zeros(lags, rank))
 
     def forward(self, x, state=None, *, valid_mask=None):
+        fast = is_fast_mode()
         raw = self.reduce(x)
         valid_mask, order = compact_mask(normalize_mask(valid_mask, x.shape[:2], x.device))
         if order is not None:
             raw = gather_time(raw, order)
         if state is None:
             state = raw.new_zeros((x.shape[0], self.lags, raw.shape[-1]))
-        elif (not isinstance(state, torch.Tensor)
+        elif not fast and (not isinstance(state, torch.Tensor)
               or state.shape != (x.shape[0], self.lags, raw.shape[-1])
               or state.device != x.device or not state.is_floating_point()):
             raise ValueError("Invalid local mixer history state")
@@ -73,26 +121,29 @@ class CausalLocalMixer(nn.Module):
             return self.expand(raw), state.clone()
         columns = []
         taps = self.taps.to(raw.dtype)
+        conv_w = taps.flip(0).T.unsqueeze(1)
+        rank = raw.shape[-1]
         for start, end, valid, any_valid in mask_spans(valid_mask, x.shape[1]):
             current = raw[:, start:end]
-            mixed = torch.zeros_like(current)
             if any_valid:
                 past = torch.cat((state.to(current.dtype), current), dim=1)
-                for lag, tap in enumerate(taps, start=1):
-                    mixed = mixed + past[:, self.lags-lag:self.lags-lag+end-start] * tap
+                mixed = F.conv1d(past[:, :-1].transpose(1, 2), conv_w, groups=rank).transpose(1, 2)
                 tail = past[:, -self.lags:]
                 if valid is None:
                     state = tail
                 else:
                     state = torch.where(valid[:, None, None], tail, state)
                     mixed = mixed.masked_fill(~valid[:, None, None], 0)
+            else:
+                mixed = torch.zeros_like(current)
             columns.append(mixed)
-        output = self.expand(torch.cat(columns, dim=1))
-        if not bool(torch.isfinite(output).all() & torch.isfinite(state).all()):
+        merged = torch.cat(columns, dim=1) if len(columns) > 1 else columns[0]
+        output = self.expand(merged)
+        if not fast and not bool(torch.isfinite(output).all() & torch.isfinite(state).all()):
             raise ValueError("Local mixer produced non-finite output or history")
         if order is not None:
             output = gather_time(output, order.argsort(dim=1))
-        return output, state.clone()
+        return output, (state if fast else state.clone())
 
 
 def memory_output_gate(width, bias):
@@ -107,7 +158,8 @@ class LlamaSHRFBlock(nn.Module):
     def __init__(self, d: int, cfg: SHRFConfig | SHRFDeltaConfig | AttentionConfig | LocalConfig,
                  mlp_hidden: int | None = None, *, local_lags: int = 0, local_rank: int = 32,
                  memory_gate_bias: float | None = None, norm_eps: float = 1e-6,
-                 sandwich_norm: bool = False):
+                 sandwich_norm: bool = False, num_experts: int = 1,
+                 num_experts_per_tok: int = 2, moe_aux_weight: float = 0.01):
         super().__init__()
         if cfg.d_model != d:
             raise ValueError("Decoder width must equal the SHRF projection input width")
@@ -125,17 +177,23 @@ class LlamaSHRFBlock(nn.Module):
                             if memory_gate_bias is not None else None)
         self.post_ln1 = RMSNorm(d, eps=norm_eps) if sandwich_norm else None
         self.ln2 = RMSNorm(d, eps=norm_eps)
-        self.mlp = SwiGLU(d, mlp_hidden or int(2.7 * d))
+        hidden = mlp_hidden or int(2.7 * d)
+        self.mlp = (
+            SwiGLUMoE(d, hidden, num_experts=num_experts, top_k=num_experts_per_tok, aux_weight=moe_aux_weight)
+            if num_experts > 1 else SwiGLU(d, hidden)
+        )
         self.post_ln2 = RMSNorm(d, eps=norm_eps) if sandwich_norm else None
+        self.last_aux = 0.0
 
     def forward(self, x, state=None, *, write_weight=None, valid_mask=None):
+        fast = is_fast_mode()
         valid_mask = normalize_mask(valid_mask, x.shape[:2], x.device)
         normalized = self.ln1(x)
         if self.local is None or state is None:
             mem_state, local_state = state, None
         else:
             mem_state, local_state = state
-        with stream_transaction():
+        with (nullcontext() if fast else stream_transaction()):
             h, state = self.mem(normalized, mem_state, write_weight=write_weight, valid_mask=valid_mask)
             if self.memory_gate is not None:
                 h = h * self.memory_gate(normalized).sigmoid()
@@ -150,8 +208,11 @@ class LlamaSHRFBlock(nn.Module):
             if self.post_ln2 is not None:
                 ffn_out = self.post_ln2(ffn_out)
             x = x + ffn_out
-            if not bool(torch.isfinite(x).all()):
+            if not fast and not bool(torch.isfinite(x).all()):
                 raise ValueError("SHRF block produced non-finite hidden states")
+            mlp_aux = getattr(self.mlp, "last_aux", 0.0)
+            mem_aux = getattr(self.mem, "last_aux", 0.0)
+            self.last_aux = mem_aux + mlp_aux
         return x, state
 
 

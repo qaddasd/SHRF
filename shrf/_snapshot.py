@@ -37,6 +37,25 @@ def _fingerprint(decoder):
     if getattr(decoder, "episodic_capacity", None) is not None:
         config["episodic_capacity"] = decoder.episodic_capacity
         config["episodic_revisions"] = decoder.episodic_revisions
+    if getattr(decoder, "episodic_bridge", None) is not None:
+        eb = decoder.episodic_bridge
+        config["episodic_bridge"] = {
+            "ep_dim": eb.ep_dim,
+            "top_k": eb.top_k,
+            "tau": eb.tau,
+            "write_threshold": eb.write_threshold,
+        }
+    if getattr(decoder, "ponder_steps", 1) > 1:
+        config["ponder_steps"] = decoder.ponder_steps
+        config["ponder_threshold"] = decoder.ponder_threshold
+        config["ponder_aux_weight"] = decoder.ponder_aux_weight
+    if getattr(decoder, "modality", None) is not None:
+        config["modality_cfg"] = asdict(decoder.modality.cfg)
+    if getattr(decoder.blocks[0], "post_ln1", None) is not None:
+        config["sandwich_norm"] = True
+    if getattr(decoder.blocks[0].mlp, "num_experts", 1) > 1:
+        config["num_experts"] = decoder.blocks[0].mlp.num_experts
+        config["num_experts_per_tok"] = decoder.blocks[0].mlp.top_k
     eps = [decoder.final.eps, *(epsilon for block in decoder.blocks for epsilon in (block.ln1.eps, block.ln2.eps))]
     if any(epsilon != 1e-6 for epsilon in eps):
         config["norm_eps"] = eps
@@ -81,7 +100,7 @@ def _check_block(block, mem, history):
         batch, device, dtype = mem.memory.shape[0], mem.memory.device, mem.memory.dtype
         check(mem.memory, (batch, cfg.total_heads, cfg.r_key, cfg.d_value),
               (torch.float32, torch.float64), "memory", device)
-        check(mem.previous_key, (batch, 1, cfg.r_key), (dtype,), "previous_key", device)
+        check(mem.previous_key, (batch, cfg.assoc_heads, cfg.r_key), (dtype,), "previous_key", device)
         check(mem.count, (batch,), (torch.long,), "count", device)
         check_common(mem, history, device, batch, _DELTA_TENSORS)
         return
@@ -222,6 +241,12 @@ def inspect_snapshot(checkpoint):
     if "episodic" in checkpoint and checkpoint["episodic"] is not None:
         EpisodicTier.restore(checkpoint["episodic"])
         _digest_episodic(digest, checkpoint["episodic"])
+    if "row_episodic" in checkpoint and checkpoint["row_episodic"] is not None:
+        if not isinstance(checkpoint["row_episodic"], list):
+            raise ValueError("Invalid row_episodic list in stream checkpoint")
+        for row_ep in checkpoint["row_episodic"]:
+            EpisodicTier.restore(row_ep)
+            _digest_episodic(digest, row_ep)
     expected = checkpoint.get("state_sha256")
     actual = digest.hexdigest()
     if "state_sha256" in checkpoint and expected != actual:
@@ -262,6 +287,9 @@ def snapshot(decoder, states):
     episodic = getattr(states, "episodic", None)
     if episodic is not None:
         result["episodic"] = episodic.snapshot()
+    row_episodic = getattr(states, "row_episodic", None)
+    if row_episodic is not None:
+        result["row_episodic"] = [t.snapshot() for t in row_episodic]
     result["state_sha256"] = inspect_snapshot(result)["state_sha256"]
     return result
 
@@ -312,5 +340,8 @@ def restore(decoder, checkpoint):
     episodic = None
     if "episodic" in checkpoint and checkpoint["episodic"] is not None:
         episodic = EpisodicTier.restore(checkpoint["episodic"])
+    row_episodic = None
+    if "row_episodic" in checkpoint and checkpoint["row_episodic"] is not None:
+        row_episodic = [EpisodicTier.restore(row_ep) for row_ep in checkpoint["row_episodic"]]
     decoder._bind_cache(states)
-    return RecurrentCache(states, episodic=episodic)
+    return RecurrentCache(states, episodic=episodic, row_episodic=row_episodic)

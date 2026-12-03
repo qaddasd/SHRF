@@ -388,6 +388,15 @@ class SHRFLayer(nn.Module):
             state = self.init_state(B, device=x.device)
         else:
             self._check_owner(state)
+            if getattr(state, "_cow_shared", False):
+                state.heap = state.heap.clone()
+                if state.extra.numel():
+                    state.extra = state.extra.clone()
+                if state.heap_time is not None:
+                    state.heap_time = state.heap_time.clone()
+                if state.extra_time is not None:
+                    state.extra_time = state.extra_time.clone()
+                state._cow_shared = False
         if state.heap.shape[0] != B or state.heap.device != x.device:
             raise ValueError("State batch or device does not match the input")
         if (state.heap.shape[1:] != (self.cfg.n_trees, self.cfg.n_nodes, self.lay.dim)

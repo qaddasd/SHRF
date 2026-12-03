@@ -140,7 +140,8 @@ class RecurrentCache:
     """
 
     def __init__(self, states: Iterable[BlockState] | BlockState | None = None, *,
-                 episodic: EpisodicTier | None = None):
+                 episodic: EpisodicTier | None = None,
+                 row_episodic: Iterable[EpisodicTier] | None = None):
         if states is None:
             self.states = []
         elif _is_block_state(states):
@@ -152,6 +153,13 @@ class RecurrentCache:
         if episodic is not None and not isinstance(episodic, EpisodicTier):
             raise TypeError("episodic must be an EpisodicTier or None")
         self.episodic = episodic
+        if row_episodic is None:
+            self.row_episodic: list[EpisodicTier] | None = None
+        else:
+            rows = list(row_episodic)
+            if not all(isinstance(tier, EpisodicTier) for tier in rows):
+                raise TypeError("row_episodic entries must be EpisodicTier instances")
+            self.row_episodic = rows
 
     @property
     def current(self) -> list[BlockState]:
@@ -177,9 +185,52 @@ class RecurrentCache:
     def clone(self) -> RecurrentCache:
         """Return an independent full copy of the current recurrent state."""
         episodic = None if self.episodic is None else EpisodicTier.restore(self.episodic.snapshot())
-        return RecurrentCache(_copy_states(self.states), episodic=episodic)
+        row_ep = (None if self.row_episodic is None
+                  else [EpisodicTier.restore(t.snapshot()) for t in self.row_episodic])
+        return RecurrentCache(_copy_states(self.states), episodic=episodic, row_episodic=row_ep)
 
     fork = clone
+
+    def cow_fork(self) -> RecurrentCache:
+        """Return a fast O(1) copy-on-write branch sharing immutable prefix tensors.
+
+        Read-only tensor states (`SHRFDeltaState`, `AttentionState`, `LocalState`)
+        rebind attributes on mutation, while `SHRFLayer` (`SHRFState`) clones its
+        heaps lazily on first in-place write when marked ``_cow_shared``.
+        """
+        cow_states: list[BlockState] = []
+        branches: dict[str, str] = {}
+        for state in self.states:
+            mem = _memory_state(state)
+            values = {f.name: getattr(mem, f.name) for f in fields(mem)}
+            if isinstance(mem, SHRFState) and mem.tape is not None:
+                # SQLite tapes cannot share live DB handles across divergent branches.
+                cloned_block = _clone_state(state)
+                cloned_mem = _memory_state(cloned_block)
+                binding = getattr(cloned_mem, "_decoder_binding", None)
+                if binding is not None:
+                    weights, branch = binding
+                    if branch not in branches:
+                        branches[branch] = uuid4().hex
+                    cloned_mem._decoder_binding = weights, branches[branch]
+                cow_states.append(cloned_block)
+                continue
+            mem._cow_shared = True
+            cloned_mem = type(mem)(**values)
+            cloned_mem._cow_shared = True
+            if hasattr(mem, "_owner"):
+                cloned_mem._owner, cloned_mem._stamp = mem._owner, mem._stamp
+            binding = getattr(mem, "_decoder_binding", None)
+            if binding is not None:
+                weights, branch = binding
+                if branch not in branches:
+                    branches[branch] = uuid4().hex
+                cloned_mem._decoder_binding = weights, branches[branch]
+            cow_states.append(cloned_mem if _is_memory_state(state) else (cloned_mem, state[1]))
+        episodic = None if self.episodic is None else EpisodicTier.restore(self.episodic.snapshot())
+        row_ep = (None if self.row_episodic is None
+                  else [EpisodicTier.restore(t.snapshot()) for t in self.row_episodic])
+        return RecurrentCache(cow_states, episodic=episodic, row_episodic=row_ep)
 
     def snapshot(self) -> RecurrentCache:
         """Return a reusable independent prefix checkpoint."""
@@ -194,6 +245,8 @@ class RecurrentCache:
         restored = _copy_states(prefix.states)
         self.states[:] = restored
         self.episodic = None if prefix.episodic is None else EpisodicTier.restore(prefix.episodic.snapshot())
+        self.row_episodic = (None if prefix.row_episodic is None
+                             else [EpisodicTier.restore(t.snapshot()) for t in prefix.row_episodic])
         return self
 
     rollback = restore
@@ -215,6 +268,11 @@ class RecurrentCache:
             raise IndexError(f"order index outside recurrent batch of size {batch}")
         reordered = _copy_states(self.states, indices)
         self.states[:] = reordered
+        if self.row_episodic is not None:
+            self.row_episodic = [
+                EpisodicTier.restore(self.row_episodic[idx].snapshot())
+                for idx in indices
+            ]
         return self
 
     def remove_finished(self, finished) -> RecurrentCache:

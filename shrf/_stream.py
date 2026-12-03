@@ -6,16 +6,41 @@ from contextvars import ContextVar
 import torch
 
 _active = ContextVar("shrf_stream_transaction", default=None)
+_fast_mode = ContextVar("shrf_fast_mode", default=False)
+
+
+def is_fast_mode() -> bool:
+    """Return True when per-layer host sync checks and transaction journaling are bypassed."""
+    return _fast_mode.get()
+
+
+@contextmanager
+def fast_mode(enabled: bool = True):
+    """Context manager to bypass per-layer CPU-GPU finite/stamp syncs in hot loops."""
+    token = _fast_mode.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _fast_mode.reset(token)
 
 
 class StreamTransaction:
     def __init__(self):
         self.states = {}
+        self.caches = {}
         self.rows = []
         self.touched = {}
         self.tapes = set()
         self.aux = {}
         self.archives = ExitStack()
+
+    def watch_cache(self, cache):
+        if id(cache) in self.caches:
+            return
+        ep_snap = None if cache.episodic is None else cache.episodic.snapshot()
+        row_snaps = (None if getattr(cache, "row_episodic", None) is None
+                     else [t.snapshot() for t in cache.row_episodic])
+        self.caches[id(cache)] = (cache, list(cache.states), ep_snap, row_snaps)
 
     def watch(self, state):
         if id(state) in self.states:
@@ -68,6 +93,20 @@ class StreamTransaction:
         for state, old in self.states.values():
             vars(state).clear()
             vars(state).update(old)
+        for cache, saved_states, ep_snap, row_snaps in self.caches.values():
+            cache.states[:] = saved_states
+            if ep_snap is not None:
+                from .episodic import EpisodicTier
+
+                cache.episodic = EpisodicTier.restore(ep_snap)
+            else:
+                cache.episodic = None
+            if row_snaps is not None:
+                from .episodic import EpisodicTier
+
+                cache.row_episodic = [EpisodicTier.restore(s) for s in row_snaps]
+            else:
+                cache.row_episodic = None
         for layer, aux in self.aux.items():
             layer.last_aux = aux
 

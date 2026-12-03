@@ -281,6 +281,20 @@ class EpisodicTier:
         query = _cpu_vector(key, "key")
         if query.is_complex() or not torch.isfinite(query).all():
             raise ValueError("nearest query must be finite and real")
+
+        # Fast SIMD Rust / vectorized float32 path for normal-scale float32 vectors.
+        q_amax = float(query.abs().amax()) if query.numel() > 0 else 0.0
+        if (
+            query.dtype == torch.float32
+            and query.numel() > 0
+            and len(self._order) >= 8
+            and q_amax < 1e12
+            and (q_amax == 0.0 or q_amax >= 1e-12)
+        ):
+            fast = self._nearest_fast_f32(query, top_k=top_k, tolerance=tolerance, cosine=cosine)
+            if fast is not None:
+                return fast
+
         query = query.to(torch.float64)
         unit_query = _unit_vector(query) if cosine else None
         ranked = []
@@ -300,6 +314,72 @@ class EpisodicTier:
                 ranked.append((distance, fact.insertion, fact.revisions[-1]))
         ranked.sort(key=lambda row: (row[0], row[1]))
         return tuple(Match(episode._clone(), distance) for distance, _, episode in ranked[:top_k])
+
+    def _nearest_fast_f32(
+        self,
+        query: torch.Tensor,
+        *,
+        top_k: int,
+        tolerance: float | None,
+        cosine: bool,
+    ) -> tuple[Match, ...] | None:
+        facts: list[_Fact] = []
+        vecs: list[torch.Tensor] = []
+        for key_id in self._order:
+            fact = self._facts[key_id]
+            if (
+                fact.key.shape != query.shape
+                or fact.key.dtype != torch.float32
+                or not torch.isfinite(fact.key).all()
+            ):
+                return None
+            amax = float(fact.key.abs().amax()) if fact.key.numel() else 0.0
+            if amax >= 1e12 or (0.0 < amax < 1e-12):
+                return None
+            facts.append(fact)
+            vecs.append(fact.key)
+        if not facts:
+            return ()
+        bank = torch.stack(vecs, dim=0)  # [N, D]
+        from .rust_backend import native_episodic_distances
+
+        native_dists = native_episodic_distances(bank, query, cosine=cosine)
+        if native_dists is not None:
+            dists = native_dists.tolist()
+        else:
+            if cosine:
+                qn = torch.linalg.vector_norm(query)
+                bn = torch.linalg.vector_norm(bank, dim=-1)
+                denom = (bn * qn).clamp_min(1e-12)
+                sim = (bank @ query) / denom
+                zero_mask = (qn == 0) | (bn == 0)
+                d_tensor = torch.where(zero_mask, torch.ones_like(sim), (1.0 - sim).clamp(0.0, 2.0))
+            else:
+                d_tensor = torch.linalg.vector_norm(bank - query.unsqueeze(0), dim=-1)
+            dists = d_tensor.tolist()
+        ranked = [
+            (dist, fact.insertion, fact.revisions[-1])
+            for dist, fact in zip(dists, facts, strict=True)
+            if tolerance is None or dist <= tolerance
+        ]
+        ranked.sort(key=lambda row: (row[0], row[1]))
+        return tuple(Match(ep._clone(), dist) for dist, _, ep in ranked[:top_k])
+
+    def export_bank(self, dim: int, val_dim: int, device=None, dtype=torch.float32) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return matching-shape [N, dim] keys and [N, val_dim] latest values for neural retrieval."""
+        ks, vs = [], []
+        for key_id in self._order:
+            fact = self._facts[key_id]
+            ep = fact.revisions[-1]
+            if fact.key.shape == (dim,) and ep.value.shape == (val_dim,):
+                ks.append(fact.key)
+                vs.append(ep.value)
+        if not ks:
+            return torch.empty((0, dim), device=device, dtype=dtype), torch.empty((0, val_dim), device=device, dtype=dtype)
+        return (
+            torch.stack(ks, dim=0).to(device=device, dtype=dtype),
+            torch.stack(vs, dim=0).to(device=device, dtype=dtype),
+        )
 
     def time_range(self, start: int | None = None, end: int | None = None, *,
                    key: torch.Tensor | None = None) -> tuple[Episode, ...]:

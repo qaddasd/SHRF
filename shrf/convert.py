@@ -10,6 +10,7 @@ from torch import Tensor
 
 from .attention import AttentionLayer, LocalLayer
 from .decoder import SHRFDecoder, resolve_layer_types
+from .delta import SHRFDeltaLayer
 from .hf import SHRFForCausalLM, SHRFUniversalConfig
 
 
@@ -71,6 +72,19 @@ def shrf_from_hf_config(
             else:
                 mapped.append("omega")
         resolved = resolve_layer_types(mapped, layers, memory_mode="omega")
+    elif layer_types == "o1_hybrid" and isinstance(cfg.get("layer_types"), list):
+        mapped = []
+        for entry in cfg["layer_types"]:
+            name = str(entry).lower()
+            if "full" in name or "global" in name:
+                mapped.append("omega")
+            elif "sliding" in name or "window" in name:
+                mapped.append("swa")
+            elif "conv" in name:
+                mapped.append("gated_local" if is_lfm3 else "omega")
+            else:
+                mapped.append("omega")
+        resolved = resolve_layer_types(mapped, layers, memory_mode="omega")
     elif layer_types == "omega_hybrid" and isinstance(cfg.get("layer_types"), list):
         mapped = []
         for entry in cfg["layer_types"]:
@@ -85,6 +99,27 @@ def shrf_from_hf_config(
     else:
         resolved = resolve_layer_types(layer_types, layers, memory_mode="omega")
 
+    layer_types_field: list[str] | str = (
+        layer_types
+        if isinstance(layer_types, str) and layer_types.lower() in ("omega_v2", "foundation", "universal")
+        else list(resolved)
+    )
+    is_v2 = isinstance(layer_types_field, str)
+    eff_delta = dict(delta_config or {})
+    if is_v2 and not eff_delta:
+        r_k = 64 if hidden_size >= 512 else (12 if hidden_size >= 32 else max(4, hidden_size - (hidden_size % 2)))
+        d_v = 64 if hidden_size >= 512 else (16 if hidden_size >= 32 else max(4, hidden_size))
+        eff_delta = {
+            "sem_heads": max(4, hidden_size // 256) if hidden_size >= 512 else 2,
+            "assoc_heads": 2,
+            "assoc_slots": 16,
+            "assoc_top_k": 2,
+            "r_key": r_k,
+            "d_value": d_v,
+            "use_rope": True,
+            "surprise_gate": True,
+        }
+
     bos = cfg.get("bos_token_id")
     eos = cfg.get("eos_token_id")
     if isinstance(eos, list):
@@ -97,7 +132,7 @@ def shrf_from_hf_config(
         num_hidden_layers=layers,
         intermediate_size=intermediate,
         max_position_embeddings=max_pos,
-        layer_types=list(resolved),
+        layer_types=layer_types_field,
         tie_word_embeddings=tied,
         rms_norm_eps=rms_eps,
         num_attention_heads=num_heads,
@@ -114,7 +149,8 @@ def shrf_from_hf_config(
         sandwich_norm=bool(cfg.get("use_sandwich_norm", False)),
         local_lags=conv_lags,
         conv_include_current=bool(is_lfm3 or "conv_L_cache" in cfg),
-        delta_config=dict(delta_config or {}),
+        episodic_retrieval=is_v2,
+        delta_config=eff_delta,
         bos_token_id=bos,
         eos_token_id=eos,
         pad_token_id=pad,
@@ -149,19 +185,187 @@ def _copy_if_compatible(
     copied.append(target_name)
 
 
+def _project_rows_top_k(mat: Tensor, k: int) -> Tensor:
+    """Return [k, D] rows preserving the top-k singular subspace of [m, D]."""
+    m, d = mat.shape
+    if m == k:
+        return mat
+    if m < k:
+        pad = mat.new_zeros((k - m, d))
+        return torch.cat((mat, pad), dim=0)
+    u, s, vh = torch.linalg.svd(mat.float(), full_matrices=False)
+    return (s[:k].unsqueeze(-1) * vh[:k]).to(mat.dtype)
+
+
+def _warmstart_delta_from_attention(
+    delta: SHRFDeltaLayer,
+    src: Mapping[str, Tensor],
+    attn_p: str,
+    *,
+    num_kv_heads: int | None = None,
+) -> bool:
+    """Subspace-aligned SVD initialization of SHRFDeltaLayer from HF GQA/MHA weights."""
+    q_w = src.get(f"{attn_p}.q_proj.weight")
+    k_w = src.get(f"{attn_p}.k_proj.weight")
+    v_w = src.get(f"{attn_p}.v_proj.weight")
+    o_w = src.get(f"{attn_p}.o_proj.weight")
+    if q_w is None or k_w is None or v_w is None or o_w is None:
+        return False
+
+    c = delta.cfg
+    d_model = c.d_model
+    if q_w.shape[1] != d_model or k_w.shape[1] != d_model or v_w.shape[1] != d_model or o_w.shape[0] != d_model:
+        return False
+
+    q_norm = src.get(f"{attn_p}.q_norm.weight", src.get(f"{attn_p}.q_norm"))
+    k_norm = src.get(f"{attn_p}.k_norm.weight", src.get(f"{attn_p}.k_norm"))
+    if q_norm is not None and q_norm.ndim == 1 and q_w.shape[0] % q_norm.shape[0] == 0:
+        q_w = q_w.float() * q_norm.float().repeat(q_w.shape[0] // q_norm.shape[0]).unsqueeze(-1)
+    if k_norm is not None and k_norm.ndim == 1 and k_w.shape[0] % k_norm.shape[0] == 0:
+        k_w = k_w.float() * k_norm.float().repeat(k_w.shape[0] // k_norm.shape[0]).unsqueeze(-1)
+
+    # Expand GQA K/V rows to match Q query dimension.
+    if q_w.shape[0] != k_w.shape[0] and q_w.shape[0] % k_w.shape[0] == 0:
+        groups = q_w.shape[0] // k_w.shape[0]
+        if num_kv_heads is not None and num_kv_heads > 0 and k_w.shape[0] % num_kv_heads == 0:
+            kv_heads = num_kv_heads
+            hd = k_w.shape[0] // kv_heads
+        elif q_norm is not None and q_norm.ndim == 1 and k_w.shape[0] % q_norm.shape[0] == 0:
+            hd = q_norm.shape[0]
+            kv_heads = k_w.shape[0] // hd
+        else:
+            hd = next((cand for cand in (128, 96, 80, 64, 32, 16, 8, 4) if k_w.shape[0] % cand == 0), k_w.shape[0])
+            kv_heads = k_w.shape[0] // hd
+        k_w = k_w.view(kv_heads, hd, d_model).repeat_interleave(groups, dim=0).reshape(-1, d_model)
+        v_w = v_w.view(kv_heads, hd, d_model).repeat_interleave(groups, dim=0).reshape(-1, d_model)
+
+    total_q = q_w.shape[0]
+    total_v = v_w.shape[0]
+    if o_w.shape[1] != total_q:
+        return False
+
+    h_s = c.sem_heads
+    r_k = c.r_key
+    d_v = c.d_value
+    q_groups = list(q_w.float().chunk(min(h_s, total_q), dim=0))
+    k_groups = list(k_w.float().chunk(min(h_s, k_w.shape[0]), dim=0))
+    v_groups = list(v_w.float().chunk(min(h_s, total_v), dim=0))
+    o_groups = list(o_w.float().chunk(min(h_s, total_q), dim=1))
+
+    sq_list, sk_list, sv_list, wo_list = [], [], [], []
+    for i in range(h_s):
+        qg = q_groups[i % len(q_groups)]
+        kg = k_groups[i % len(k_groups)]
+        vg = v_groups[i % len(v_groups)]
+        og = o_groups[i % len(o_groups)]
+
+        # Optimal rank-r key/query bilinear projection: K_g = U S V^T -> project onto U[:, :r_k]^T.
+        if kg.shape[0] >= r_k:
+            u_k, _, _ = torch.linalg.svd(kg, full_matrices=False)
+            basis_k = u_k[:, :r_k]  # [m, r_k]
+            sq_list.append(basis_k.T @ qg)
+            sk_list.append(basis_k.T @ kg)
+        else:
+            sq_list.append(_project_rows_top_k(qg, r_k))
+            sk_list.append(_project_rows_top_k(kg, r_k))
+
+        # Eckart-Young optimal rank-d_v factorization of O_g @ V_g.
+        if og.shape[1] >= d_v and vg.shape[0] == og.shape[1]:
+            u_o, s_o, vh_o = torch.linalg.svd(og, full_matrices=False)
+            wo_list.append(u_o[:, :d_v] * s_o[:d_v])
+            sv_list.append(vh_o[:d_v] @ vg)
+        else:
+            sv_list.append(_project_rows_top_k(vg, d_v))
+            wo_g = og if og.shape[1] == d_v else (
+                og[:, :d_v] if og.shape[1] > d_v else torch.cat((og, og.new_zeros((d_model, d_v - og.shape[1]))), dim=1)
+            )
+            wo_list.append(wo_g)
+
+    with torch.no_grad():
+        delta.sq.weight.copy_(torch.cat(sq_list, dim=0).to(dtype=delta.sq.weight.dtype, device=delta.sq.weight.device))
+        delta.sk.weight.copy_(torch.cat(sk_list, dim=0).to(dtype=delta.sk.weight.dtype, device=delta.sk.weight.device))
+        delta.sv.weight.copy_(torch.cat(sv_list, dim=0).to(dtype=delta.sv.weight.dtype, device=delta.sv.weight.device))
+        # Seed associative branch from dominant K/V subspaces with small residual W_o scale.
+        ak_seed = torch.cat([sk_list[i % h_s] for i in range(c.assoc_heads)], dim=0)
+        av_seed = torch.cat([sv_list[i % h_s] for i in range(c.assoc_heads)], dim=0)
+        delta.ak.weight.copy_(ak_seed.to(dtype=delta.ak.weight.dtype, device=delta.ak.weight.device))
+        delta.av.weight.copy_(av_seed.to(dtype=delta.av.weight.dtype, device=delta.av.weight.device))
+        wo_sem = torch.cat(wo_list, dim=1)
+        wo_ass = torch.cat([wo_list[i % h_s] for i in range(c.assoc_heads)], dim=1) * 0.01
+        delta.W_o.weight.copy_(torch.cat((wo_sem, wo_ass), dim=1).to(dtype=delta.W_o.weight.dtype, device=delta.W_o.weight.device))
+    return True
+
+
+def _warmstart_delta_from_conv(
+    delta: SHRFDeltaLayer,
+    src: Mapping[str, Tensor],
+    conv_p: str,
+) -> bool:
+    """Subspace-aligned initialization of SHRFDeltaLayer from LFM-style gated short conv."""
+    in_w = src.get(f"{conv_p}.in_proj.weight")
+    out_w = src.get(f"{conv_p}.out_proj.weight")
+    if in_w is None or out_w is None:
+        return False
+    c = delta.cfg
+    d_model = c.d_model
+    if in_w.shape != (3 * d_model, d_model) or out_w.shape != (d_model, d_model):
+        return False
+    b_gate, _, x_proj = in_w.float().chunk(3, dim=0)
+    o_mat = out_w.float()
+    h_s, r_k, d_v = c.sem_heads, c.r_key, c.d_value
+
+    k_chunks = b_gate.chunk(h_s, dim=0)
+    v_chunks = x_proj.chunk(h_s, dim=0)
+    o_chunks = o_mat.chunk(h_s, dim=1)
+    sq_list, sk_list, sv_list, wo_list = [], [], [], []
+    for i in range(h_s):
+        kg = k_chunks[i]
+        vg = v_chunks[i]
+        og = o_chunks[i]
+        k_sub = _project_rows_top_k(kg, r_k)
+        sq_list.append(k_sub)
+        sk_list.append(k_sub)
+        u_o, s_o, vh_o = torch.linalg.svd(og, full_matrices=False)
+        keep_v = min(d_v, vh_o.shape[0])
+        sv_g = vh_o[:keep_v] @ vg
+        wo_g = u_o[:, :keep_v] * s_o[:keep_v]
+        if keep_v < d_v:
+            sv_g = torch.cat((sv_g, sv_g.new_zeros((d_v - keep_v, d_model))), dim=0)
+            wo_g = torch.cat((wo_g, wo_g.new_zeros((d_model, d_v - keep_v))), dim=1)
+        sv_list.append(sv_g)
+        wo_list.append(wo_g)
+
+    with torch.no_grad():
+        delta.sq.weight.copy_(torch.cat(sq_list, dim=0).to(dtype=delta.sq.weight.dtype, device=delta.sq.weight.device))
+        delta.sk.weight.copy_(torch.cat(sk_list, dim=0).to(dtype=delta.sk.weight.dtype, device=delta.sk.weight.device))
+        delta.sv.weight.copy_(torch.cat(sv_list, dim=0).to(dtype=delta.sv.weight.dtype, device=delta.sv.weight.device))
+        ak_seed = torch.cat([sk_list[i % h_s] for i in range(c.assoc_heads)], dim=0)
+        av_seed = torch.cat([sv_list[i % h_s] for i in range(c.assoc_heads)], dim=0)
+        delta.ak.weight.copy_(ak_seed.to(dtype=delta.ak.weight.dtype, device=delta.ak.weight.device))
+        delta.av.weight.copy_(av_seed.to(dtype=delta.av.weight.dtype, device=delta.av.weight.device))
+        wo_sem = torch.cat(wo_list, dim=1)
+        wo_ass = torch.cat([wo_list[i % h_s] for i in range(c.assoc_heads)], dim=1) * 0.01
+        delta.W_o.weight.copy_(torch.cat((wo_sem, wo_ass), dim=1).to(dtype=delta.W_o.weight.dtype, device=delta.W_o.weight.device))
+    return True
+
+
 def transplant_hf_weights(
     target: SHRFDecoder | SHRFForCausalLM,
     hf_state_dict: Mapping[str, Tensor],
+    *,
+    warmstart_delta: bool = True,
 ) -> dict[str, Any]:
-    """Transplant compatible embeddings, RMSNorms, SwiGLU FFNs, and GQA/SWA attention weights.
+    """Transplant compatible embeddings, RMSNorms, SwiGLU FFNs, and GQA/SWA/Conv weights.
 
-    Memory layers replaced with ``SHRFDeltaLayer`` / ``SHRFLayer`` retain their initialized projections
-    ready for hidden-state / KL distillation or fine-tuning.
+    When ``warmstart_delta=True`` (default), any ``SHRFDeltaLayer`` replacing an attention or
+    convolution block is subspace-initialized via SVD from the source projections so residual
+    streams stay aligned before Stage 1/2/3 distillation.
     """
     decoder = target.model if isinstance(target, SHRFForCausalLM) else target
     src = _strip_prefix(hf_state_dict)
     copied: list[str] = []
     skipped: list[str] = []
+    warmstarted_delta: list[int] = []
 
     embed_src = src.get("model.embed_tokens.weight", src.get("embed_tokens.weight", src.get("embed.weight")))
     _copy_if_compatible(decoder.embed.weight, embed_src, "embed.weight", copied, skipped)
@@ -283,6 +487,15 @@ def transplant_hf_weights(
                     conv_w,
                     f"blocks.{idx}.mem.taps", copied, skipped,
                 )
+        elif isinstance(block.mem, SHRFDeltaLayer) and warmstart_delta:
+            kv_h = getattr(getattr(target, "config", None), "num_key_value_heads", None)
+            if (
+                _warmstart_delta_from_attention(block.mem, src, f"{prefix}.self_attn", num_kv_heads=kv_h)
+                or _warmstart_delta_from_attention(block.mem, src, f"{prefix}.mem", num_kv_heads=kv_h)
+                or _warmstart_delta_from_conv(block.mem, src, f"{prefix}.conv")
+                or _warmstart_delta_from_conv(block.mem, src, f"{prefix}.mem")
+            ):
+                warmstarted_delta.append(idx)
 
     total_params = sum(p.numel() for p in decoder.parameters())
     state_map = dict(decoder.named_parameters())
@@ -290,6 +503,7 @@ def transplant_hf_weights(
     return {
         "copied_tensors": copied,
         "skipped": skipped,
+        "warmstarted_delta_layers": warmstarted_delta,
         "copied_parameters": copied_params,
         "total_parameters": total_params,
         "coverage_ratio": copied_params / total_params if total_params else 0.0,

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-from shrf import SHRFForCausalLM, UniversalTokenizer
+from shrf import SHRFForCausalLM, UniversalTokenizer, fast_mode
 
 
 def _sample_next(logits: torch.Tensor, temperature: float, top_k: int | None) -> int:
@@ -33,31 +33,32 @@ def generate_reply(
     stream_to_stdout: bool = True,
 ) -> str:
     ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
-    logits, cache = model.model.prefill(ids)
-    eos_ids = {
-        idx for idx in (model.config.eos_token_id, getattr(tokenizer, "eos_token_id", None))
-        if idx is not None
-    }
-    for tok in ("<|im_end|>", "<|endoftext|>", "<eos>"):
-        if tok in getattr(tokenizer, "_added", {}):
-            eos_ids.add(tokenizer._added[tok])
+    with fast_mode(True):
+        logits, cache = model.model.prefill(ids)
+        eos_ids = {
+            idx for idx in (model.config.eos_token_id, getattr(tokenizer, "eos_token_id", None))
+            if idx is not None
+        }
+        for tok in ("<|im_end|>", "<|endoftext|>", "<eos>"):
+            if tok in getattr(tokenizer, "_added", {}):
+                eos_ids.add(tokenizer._added[tok])
 
-    generated: list[int] = []
-    printed_len = 0
-    for _ in range(max_new_tokens):
-        next_id = _sample_next(logits[0, -1], temperature, top_k)
-        if next_id in eos_ids:
-            break
-        generated.append(next_id)
-        if stream_to_stdout:
-            text = tokenizer.decode(generated, skip_special_tokens=True)
-            if len(text) > printed_len:
-                delta = text[printed_len:]
-                sys.stdout.write(delta)
-                sys.stdout.flush()
-                printed_len = len(text)
-        step = torch.tensor([[next_id]], dtype=torch.long, device=device)
-        logits, cache, _ = model.model(step, cache, return_last_logits=True)
+        generated: list[int] = []
+        printed_len = 0
+        for _ in range(max_new_tokens):
+            next_id = _sample_next(logits[0, -1], temperature, top_k)
+            if next_id in eos_ids:
+                break
+            generated.append(next_id)
+            if stream_to_stdout:
+                text = tokenizer.decode(generated, skip_special_tokens=True)
+                if len(text) > printed_len:
+                    delta = text[printed_len:]
+                    sys.stdout.write(delta)
+                    sys.stdout.flush()
+                    printed_len = len(text)
+            step = torch.tensor([[next_id]], dtype=torch.long, device=device)
+            logits, cache, _ = model.model(step, cache, return_last_logits=True)
 
     full_text = tokenizer.decode(generated, skip_special_tokens=True)
     if stream_to_stdout and len(full_text) > printed_len:
@@ -137,9 +138,9 @@ def run_chat(args: argparse.Namespace) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, default=Path("models/LFM3-1.7B-SHRF"))
+    parser.add_argument("--model", type=Path, default=Path("models/SHRF-Math"))
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
+    parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="float32")
     parser.add_argument("--max-new-tokens", type=int, default=128)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--top-k", type=int, default=40)

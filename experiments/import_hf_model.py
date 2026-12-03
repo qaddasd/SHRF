@@ -12,6 +12,7 @@ import torch
 from shrf.convert import shrf_from_hf_config, transplant_hf_weights
 from shrf.decoder import resolve_layer_types
 from shrf.hf import SHRFForCausalLM, SHRFUniversalConfig, load_safetensors_file
+from shrf.tokenizer import UniversalTokenizer
 
 _TOKENIZER_FILES = (
     "tokenizer.json",
@@ -57,6 +58,7 @@ def convert_hf_model(
     dtype_str: str = "bfloat16",
     delta_config: dict | None = None,
     verify_prompt: str | None = None,
+    use_safetensors: bool = True,
 ) -> dict:
     src_path = Path(repo_id_or_dir)
     if src_path.is_dir():
@@ -121,7 +123,7 @@ def convert_hf_model(
     tmp_dir = output_dir.parent / f".tmp_save_{output_dir.name}"
     if tmp_dir.exists():
         shutil.rmtree(tmp_dir)
-    model.save_pretrained(tmp_dir, use_safetensors=False)
+    model.save_pretrained(tmp_dir, use_safetensors=use_safetensors)
     for item in tmp_dir.iterdir():
         shutil.move(str(item), str(output_dir / item.name))
     shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -140,12 +142,24 @@ def convert_hf_model(
     }
     if verify_prompt is not None:
         model.eval()
-        prompt_bytes = list(verify_prompt.encode("utf-8"))[:64]
-        ids = torch.tensor([[min(b, universal_cfg.vocab_size - 1) for b in prompt_bytes]], dtype=torch.long)
+        try:
+            tok = UniversalTokenizer.from_pretrained(output_dir)
+            prompt_ids = tok.encode(verify_prompt, add_bos=tok.bos_token_id is not None)
+            tok_used = "tokenizer"
+        except FileNotFoundError:
+            prompt_ids = [min(b, universal_cfg.vocab_size - 1) for b in verify_prompt.encode("utf-8")[:64]]
+            tok_used = "utf8_bytes_fallback"
+        if not prompt_ids:
+            prompt_ids = [0]
+        ids = torch.tensor([prompt_ids[:64]], dtype=torch.long)
         with torch.inference_mode():
             out = model(ids, logits_to_keep=1)
+        metadata["smoke_tokenizer"] = tok_used
         metadata["smoke_logits_finite"] = bool(torch.isfinite(out.logits).all())
         metadata["smoke_top5_tokens"] = out.logits[0, -1].topk(5).indices.tolist()
+        metadata["untrained_memory_layers"] = sum(
+            1 for t in universal_cfg.layer_types if t in ("omega", "shrf")
+        )
 
     (output_dir / "conversion_report.json").write_text(
         json.dumps(metadata, indent=2) + "\n", encoding="utf-8",
@@ -161,6 +175,7 @@ def main():
     parser.add_argument("--layer-types", default="auto")
     parser.add_argument("--dtype", choices=("bfloat16", "float16", "float32"), default="bfloat16")
     parser.add_argument("--verify-prompt", default="Hello from SHRF!")
+    parser.add_argument("--legacy-bin", action="store_true", help="Save pytorch_model.bin instead of model.safetensors")
     args = parser.parse_args()
     convert_hf_model(
         args.repo,
@@ -168,6 +183,7 @@ def main():
         layer_types=args.layer_types,
         dtype_str=args.dtype,
         verify_prompt=args.verify_prompt,
+        use_safetensors=not args.legacy_bin,
     )
 
 

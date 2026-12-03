@@ -12,6 +12,7 @@ from typing import Any
 import torch
 from torch import Tensor, nn
 
+from ._stream import fast_mode
 from .attention import AttentionConfig, LocalConfig
 from .cache import RecurrentCache
 from .config import SHRFConfig
@@ -70,6 +71,18 @@ class SHRFUniversalConfig:
     conv_include_current: bool = False
     episodic_capacity: int | None = None
     episodic_revisions: int | None = None
+    episodic_retrieval: bool = False
+    episodic_top_k: int = 2
+    episodic_dim: int | None = None
+    episodic_write_threshold: float = 0.5
+    num_experts: int = 1
+    num_experts_per_tok: int = 2
+    moe_aux_weight: float = 0.01
+    ponder_steps: int = 1
+    ponder_threshold: float = 0.99
+    ponder_aux_weight: float = 0.0
+    modality_cfg: dict[str, Any] | None = None
+    chunk_size: int | None = None
     delta_config: dict[str, Any] = field(default_factory=dict)
     shrf_config: dict[str, Any] = field(default_factory=dict)
     bos_token_id: int | None = 256
@@ -83,6 +96,7 @@ class SHRFUniversalConfig:
 
     def build_decoder(self, *, dtype: torch.dtype | None = None) -> SHRFDecoder:
         layers_resolved = self.resolved_layer_types()
+        effective_chunk = self.chunk_size or min(self.max_position_embeddings, 512)
         attn_cfg = AttentionConfig(
             d_model=self.hidden_size,
             num_heads=self.num_attention_heads,
@@ -119,14 +133,19 @@ class SHRFUniversalConfig:
             rank=self.local_rank,
             include_current=self.conv_include_current,
         )
-        first_kind = layers_resolved[0]
-        base_cfg = None
-        if self.delta_config and "omega" in layers_resolved:
-            base_cfg = SHRFDeltaConfig(d_model=self.hidden_size, chunk_size=min(256, self.max_position_embeddings),
-                                       **{k: v for k, v in self.delta_config.items() if k != "d_model"})
-        elif self.shrf_config and first_kind == "shrf":
-            base_cfg = SHRFConfig(d_model=self.hidden_size,
-                                  **{k: v for k, v in self.shrf_config.items() if k != "d_model"})
+        delta_cfg = (
+            SHRFDeltaConfig(d_model=self.hidden_size, chunk_size=effective_chunk,
+                            **{k: v for k, v in self.delta_config.items() if k not in ("d_model", "chunk_size")})
+            if self.delta_config and "omega" in layers_resolved
+            else None
+        )
+        shrf_cfg = (
+            SHRFConfig(d_model=self.hidden_size,
+                       **{k: v for k, v in self.shrf_config.items() if k != "d_model"})
+            if self.shrf_config and "shrf" in layers_resolved
+            else None
+        )
+        base_cfg = delta_cfg if delta_cfg is not None else shrf_cfg
 
         class _DefaultDtype:
             def __init__(self, target_dtype: torch.dtype):
@@ -145,20 +164,38 @@ class SHRFUniversalConfig:
                 width=self.hidden_size,
                 layers=self.num_hidden_layers,
                 mlp_hidden=self.intermediate_size,
-                context=min(self.max_position_embeddings, 512),
+                context=effective_chunk,
                 cfg=base_cfg,
+                delta_cfg=delta_cfg,
+                shrf_cfg=shrf_cfg,
                 memory_mode="omega" if "omega" in layers_resolved else "shrf",
                 local_lags=self.local_lags,
                 local_rank=self.local_rank,
                 episodic_capacity=self.episodic_capacity,
                 episodic_revisions=self.episodic_revisions,
-                layer_types=layers_resolved,
+                layer_types=(
+                    self.layer_types
+                    if isinstance(self.layer_types, str)
+                    and self.layer_types.lower() in ("omega_v2", "foundation", "universal")
+                    else layers_resolved
+                ),
                 tie_word_embeddings=self.tie_word_embeddings,
                 attention_cfg=attn_cfg,
                 sliding_attention_cfg=swa_cfg,
                 local_cfg=local_cfg,
                 rms_norm_eps=self.rms_norm_eps,
                 sandwich_norm=self.sandwich_norm,
+                num_experts=self.num_experts,
+                num_experts_per_tok=self.num_experts_per_tok,
+                moe_aux_weight=self.moe_aux_weight,
+                episodic_retrieval=self.episodic_retrieval,
+                episodic_top_k=self.episodic_top_k,
+                episodic_dim=self.episodic_dim,
+                episodic_write_threshold=self.episodic_write_threshold,
+                ponder_steps=self.ponder_steps,
+                ponder_threshold=self.ponder_threshold,
+                ponder_aux_weight=self.ponder_aux_weight,
+                modality_cfg=self.modality_cfg,
             )
 
     def to_dict(self) -> dict[str, Any]:
@@ -249,8 +286,12 @@ class SHRFForCausalLM(nn.Module):
         )
         loss = None
         if labels is not None:
+            if logits.shape[1] < 2:
+                raise ValueError("Computing loss requires logits_to_keep >= 2 or logits_to_keep=None")
+            if valid_mask is not None and not bool(valid_mask.all()):
+                raise ValueError("Use logits_to_keep=None when computing loss with padded attention_mask")
             shift_logits = logits[:, :-1].reshape(-1, logits.shape[-1])
-            shift_labels = labels[:, 1:].reshape(-1)
+            shift_labels = labels[:, -(logits.shape[1] - 1) :].reshape(-1)
             loss = nn.functional.cross_entropy(shift_logits.float(), shift_labels)
         cache = past_key_values if isinstance(past_key_values, RecurrentCache) else (
             RecurrentCache(next_states) if (use_cache and next_states is not None) else None
@@ -267,6 +308,7 @@ class SHRFForCausalLM(nn.Module):
         temperature: float = 0.0,
         top_k: int | None = None,
         eos_token_id: int | Sequence[int] | None = None,
+        fast: bool = True,
     ) -> Tensor:
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
@@ -278,31 +320,32 @@ class SHRFForCausalLM(nn.Module):
             eos_set = {int(t) for t in eos_token_id}
 
         valid_mask = None if attention_mask is None else attention_mask.bool()
-        logits, cache = self.model.prefill(input_ids, valid_mask=valid_mask)
-        generated = [input_ids]
-        batch = input_ids.shape[0]
-        finished = torch.zeros(batch, dtype=torch.bool, device=input_ids.device)
-        pad_id = 0 if self.config.pad_token_id is None else int(self.config.pad_token_id)
+        with fast_mode(fast):
+            logits, cache = self.model.prefill(input_ids, valid_mask=valid_mask)
+            generated = [input_ids]
+            batch = input_ids.shape[0]
+            finished = torch.zeros(batch, dtype=torch.bool, device=input_ids.device)
+            pad_id = 0 if self.config.pad_token_id is None else int(self.config.pad_token_id)
 
-        for _ in range(max_new_tokens):
-            step_logits = logits[:, -1]
-            if temperature <= 0.0:
-                next_tok = step_logits.argmax(dim=-1, keepdim=True)
-            else:
-                scaled = step_logits.float() / temperature
-                if top_k is not None and 0 < top_k < scaled.shape[-1]:
-                    vals, _ = torch.topk(scaled, top_k, dim=-1)
-                    scaled = scaled.masked_fill(scaled < vals[:, -1:], -torch.inf)
-                next_tok = torch.multinomial(scaled.softmax(dim=-1), num_samples=1)
-            next_tok = torch.where(finished[:, None], torch.full_like(next_tok, pad_id), next_tok)
-            generated.append(next_tok)
-            if eos_set:
-                for eid in eos_set:
-                    finished = finished | (next_tok[:, 0] == eid)
-            if bool(finished.all()):
-                break
-            step_mask = (~finished)[:, None]
-            logits, cache, _ = self.model(next_tok, cache, valid_mask=step_mask, return_last_logits=True)
+            for _ in range(max_new_tokens):
+                step_logits = logits[:, -1]
+                if temperature <= 0.0:
+                    next_tok = step_logits.argmax(dim=-1, keepdim=True)
+                else:
+                    scaled = step_logits.float() / temperature
+                    if top_k is not None and 0 < top_k < scaled.shape[-1]:
+                        vals, _ = torch.topk(scaled, top_k, dim=-1)
+                        scaled = scaled.masked_fill(scaled < vals[:, -1:], -torch.inf)
+                    next_tok = torch.multinomial(scaled.softmax(dim=-1), num_samples=1)
+                next_tok = torch.where(finished[:, None], torch.full_like(next_tok, pad_id), next_tok)
+                generated.append(next_tok)
+                if eos_set:
+                    for eid in eos_set:
+                        finished = finished | (next_tok[:, 0] == eid)
+                if bool(finished.all()):
+                    break
+                step_mask = (~finished)[:, None]
+                logits, cache, _ = self.model(next_tok, cache, valid_mask=step_mask, return_last_logits=True)
         return torch.cat(generated, dim=1)
 
     def save_pretrained(self, save_directory: str | Path, *, use_safetensors: bool = True) -> Path:
@@ -312,13 +355,8 @@ class SHRFForCausalLM(nn.Module):
         if self.model.tie_word_embeddings:
             state = {k: v.contiguous() for k, v in state.items()}
         if use_safetensors:
-            try:
-                from safetensors.torch import save_file
-
-                save_file(state, str(out / "model.safetensors"))
-                return out
-            except ImportError:
-                pass
+            save_safetensors_file(state, out / "model.safetensors")
+            return out
         torch.save(state, out / "pytorch_model.bin")
         return out
 
@@ -335,7 +373,7 @@ class SHRFForCausalLM(nn.Module):
         instance = cls(config, dtype=dtype)
         state = _load_state_dict(directory, map_location=map_location)
         instance.model.load_state_dict(state, strict=True)
-        return instance
+        return instance.to(map_location)
 
 
 _SAFETENSORS_DTYPES = {
@@ -350,6 +388,53 @@ _SAFETENSORS_DTYPES = {
     "F32": torch.float32,
     "F64": torch.float64,
 }
+
+
+_TORCH_TO_SAFETENSORS = {v: k for k, v in _SAFETENSORS_DTYPES.items()}
+
+
+def save_safetensors_file(tensors: dict[str, Tensor], path: str | Path, metadata: dict[str, str] | None = None) -> Path:
+    """Write tensors to .safetensors using `safetensors` if available or pure-Python streaming."""
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        from safetensors.torch import save_file
+
+        clean = {k: v.detach().cpu().contiguous() for k, v in tensors.items()}
+        save_file(clean, str(out_path), metadata=metadata)
+        return out_path
+    except ImportError:
+        pass
+
+    header: dict[str, Any] = {}
+    if metadata:
+        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+    chunks: list[bytes] = []
+    offset = 0
+    for name, tensor in tensors.items():
+        if tensor.dtype not in _TORCH_TO_SAFETENSORS:
+            raise ValueError(f"Unsupported safetensors dtype {tensor.dtype} for {name!r}")
+        cpu_t = tensor.detach().cpu().contiguous()
+        raw_bytes = cpu_t.reshape(-1).view(torch.uint8).numpy().tobytes()
+        end = offset + len(raw_bytes)
+        header[name] = {
+            "dtype": _TORCH_TO_SAFETENSORS[tensor.dtype],
+            "shape": list(cpu_t.shape),
+            "data_offsets": [offset, end],
+        }
+        chunks.append(raw_bytes)
+        offset = end
+
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    pad = (8 - (len(hdr_bytes) % 8)) % 8
+    if pad:
+        hdr_bytes += b" " * pad
+    with open(out_path, "wb") as handle:
+        handle.write(struct.pack("<Q", len(hdr_bytes)))
+        handle.write(hdr_bytes)
+        for chunk in chunks:
+            handle.write(chunk)
+    return out_path
 
 
 def load_safetensors_file(path: str | Path, *, device: str | torch.device = "cpu") -> dict[str, Tensor]:

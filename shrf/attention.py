@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -12,6 +13,7 @@ from torch.nn import functional as F
 from ._stream import (
     compact_mask,
     gather_time,
+    is_fast_mode,
     mask_spans,
     normalize_mask,
     stream_transaction,
@@ -35,6 +37,7 @@ class AttentionConfig:
     head_gate: bool = False
     bias: bool = False
     norm_eps: float = 1e-6
+    strict_checks: bool = True
 
     def __post_init__(self):
         if type(self.d_model) is not int or self.d_model < 1:
@@ -75,6 +78,7 @@ class LocalConfig:
     gated: bool = False
     include_current: bool = False
     bias: bool = False
+    strict_checks: bool = True
 
     def __post_init__(self):
         for name in ("d_model", "lags", "rank"):
@@ -239,22 +243,26 @@ class AttentionLayer(nn.Module):
         total_len = k_all.shape[2]
 
         groups = c.num_heads // c.num_kv_heads
-        k_rep = k_all.repeat_interleave(groups, dim=1) if groups > 1 else k_all
-        v_rep = v_all.repeat_interleave(groups, dim=1) if groups > 1 else v_all
-
-        q_pos = torch.arange(past_len, past_len + T, device=x.device).unsqueeze(1)
-        k_pos = torch.arange(total_len, device=x.device).unsqueeze(0)
-        allowed = k_pos <= q_pos
-        if c.window_size is not None:
-            allowed = allowed & ((q_pos - k_pos) < c.window_size)
-        allowed = allowed.unsqueeze(0)  # [1, T, total_len]
-        if valid_batch is not None or past_len > 0:
-            kept_start = (past_len - state.count.clamp(max=past_len)).view(B, 1, 1)
-            allowed = allowed & (k_pos.view(1, 1, total_len) >= kept_start)
-            if valid_batch is not None:
-                diag = (k_pos == q_pos).view(1, T, total_len) & (~valid_batch.view(B, 1, 1))
-                allowed = allowed | diag
-        attn = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=allowed.unsqueeze(1))
+        if c.window_size is None and past_len == 0 and valid_batch is None:
+            attn = F.scaled_dot_product_attention(
+                q, k_all, v_all, attn_mask=None, is_causal=True, enable_gqa=(groups > 1),
+            )
+        else:
+            q_pos = torch.arange(past_len, past_len + T, device=x.device).unsqueeze(1)
+            k_pos = torch.arange(total_len, device=x.device).unsqueeze(0)
+            allowed = k_pos <= q_pos
+            if c.window_size is not None:
+                allowed = allowed & ((q_pos - k_pos) < c.window_size)
+            allowed = allowed.unsqueeze(0)  # [1, T, total_len]
+            if valid_batch is not None or past_len > 0:
+                kept_start = (past_len - state.count.clamp(max=past_len)).view(B, 1, 1)
+                allowed = allowed & (k_pos.view(1, 1, total_len) >= kept_start)
+                if valid_batch is not None:
+                    diag = (k_pos == q_pos).view(1, T, total_len) & (~valid_batch.view(B, 1, 1))
+                    allowed = allowed | diag
+            attn = F.scaled_dot_product_attention(
+                q, k_all, v_all, attn_mask=allowed.unsqueeze(1), enable_gqa=(groups > 1),
+            )
         if self.gate_proj is not None:
             attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
         out = self.o_proj(attn.transpose(1, 2).flatten(-2))
@@ -298,13 +306,14 @@ class AttentionLayer(nn.Module):
         if x.ndim != 3 or x.shape[-1] != self.cfg.d_model:
             raise ValueError("Expected x with shape [batch, time, d_model]")
         B, T, _ = x.shape
+        c = self.cfg
+        strict = c.strict_checks and not is_fast_mode()
         supplied = state is not None
         if state is None:
             state = self.init_state(B, device=x.device, dtype=x.dtype)
-        else:
+        elif strict:
             self._check_owner(state)
-        c = self.cfg
-        if (not isinstance(state, AttentionState)
+        if strict and (not isinstance(state, AttentionState)
                 or state.k_cache.ndim != 4 or state.v_cache.shape != state.k_cache.shape
                 or state.k_cache.shape[0] != B or state.k_cache.shape[1] != c.num_kv_heads
                 or state.k_cache.shape[3] != c.head_dim
@@ -313,12 +322,13 @@ class AttentionLayer(nn.Module):
             raise ValueError("Invalid recurrent KV storage for attention layer")
         valid_mask = normalize_mask(valid_mask, (B, T), x.device)
         if not T or not B:
-            with stream_transaction() as transaction:
-                transaction.watch_aux(self)
+            with (stream_transaction() if strict else nullcontext()) as transaction:
+                if transaction is not None:
+                    transaction.watch_aux(self)
                 aux = self.last_aux = x.new_zeros(())
             return (x, state, aux) if return_aux else (x, state)
 
-        if not bool(torch.isfinite(x).all()):
+        if strict and not bool(torch.isfinite(x).all()):
             raise ValueError("Attention inputs must be finite")
 
         valid_mask, order = compact_mask(valid_mask)
@@ -328,8 +338,8 @@ class AttentionLayer(nn.Module):
         # Fallback: when valid_mask has heterogeneous active lengths across the batch with full KV cache,
         # step-level masking prevents inactive positions from polluting active keys in the same batch row.
         outputs = []
-        with stream_transaction() as transaction:
-            if supplied:
+        with (stream_transaction() if strict else nullcontext()) as transaction:
+            if supplied and transaction is not None:
                 transaction.watch(state)
                 if getattr(state, "_owner", None) is None:
                     self._bind_state(state)
@@ -344,12 +354,13 @@ class AttentionLayer(nn.Module):
                         outputs.append(x.new_zeros((B, right - left, c.d_model)))
                         continue
                     outputs.append(self._span(x[:, left:right], state, valid_batch))
-            y = torch.cat(outputs, dim=1)
+            y = torch.cat(outputs, dim=1) if len(outputs) > 1 else outputs[0]
             if order is not None:
                 y = gather_time(y, order.argsort(dim=1))
-            if not bool(torch.isfinite(y).all()):
+            if strict and not bool(torch.isfinite(y).all()):
                 raise ValueError("Attention layer produced non-finite output")
-            transaction.watch_aux(self)
+            if transaction is not None:
+                transaction.watch_aux(self)
             aux = self.last_aux = y.new_zeros(())
         return (y, state, aux) if return_aux else (y, state)
 
@@ -376,8 +387,6 @@ class AttentionLayer(nn.Module):
         k_all = torch.cat((state.k_cache.to(k.dtype), k), dim=2)
         v_all = torch.cat((state.v_cache.to(v.dtype), v), dim=2)
         groups = c.num_heads // c.num_kv_heads
-        k_rep = k_all.repeat_interleave(groups, dim=1) if groups > 1 else k_all
-        v_rep = v_all.repeat_interleave(groups, dim=1) if groups > 1 else v_all
 
         total_len = k_all.shape[2]
         q_pos = torch.arange(past_len, past_len + T, device=x.device).unsqueeze(1)
@@ -388,7 +397,7 @@ class AttentionLayer(nn.Module):
         diag_fallback = (k_pos == q_pos).unsqueeze(0) & (~valid_mask.unsqueeze(-1))
         mask = ((causal & key_valid) | diag_fallback).unsqueeze(1)  # [B, 1, T, total_len]
 
-        attn = F.scaled_dot_product_attention(q, k_rep, v_rep, attn_mask=mask)
+        attn = F.scaled_dot_product_attention(q, k_all, v_all, attn_mask=mask, enable_gqa=(groups > 1))
         if self.gate_proj is not None:
             attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
         out = self.o_proj(attn.transpose(1, 2).flatten(-2))
@@ -401,23 +410,20 @@ class AttentionLayer(nn.Module):
             state.k_cache = state.k_cache[:, :, :0]
             state.v_cache = state.v_cache[:, :, :0]
         else:
-            packed_k = k.new_zeros((B, c.num_kv_heads, max_len, c.head_dim))
-            packed_v = v.new_zeros((B, c.num_kv_heads, max_len, c.head_dim))
+            packed_k = k.new_zeros((B, c.num_kv_heads, max_len + 1, c.head_dim))
+            packed_v = v.new_zeros((B, c.num_kv_heads, max_len + 1, c.head_dim))
             if past_len > 0:
                 keep_old = min(past_len, max_len)
                 packed_k[:, :, :keep_old] = state.k_cache[:, :, :keep_old].to(packed_k.dtype)
                 packed_v[:, :, :keep_old] = state.v_cache[:, :, :keep_old].to(packed_v.dtype)
-            # valid_mask was already compacted left by compact_mask, so valid positions for row b sit at [0 : row_valid].
-            # Scatter compacted valid steps directly at [state.count[b] + rel] using a fast batched scatter!
-            row_valid_len = valid_mask.sum(dim=1)
-            for b in range(B):
-                n_new = int(row_valid_len[b].item())
-                if n_new > 0:
-                    start = int(state.count[b].item())
-                    packed_k[b, :, start : start + n_new] = k[b, :, :n_new]
-                    packed_v[b, :, start : start + n_new] = v[b, :, :n_new]
-            state.k_cache = packed_k.to(state.k_cache.dtype)
-            state.v_cache = packed_v.to(state.v_cache.dtype)
+            # valid_mask was already compacted left by compact_mask; route invalid rows to dummy slot max_len.
+            pos_t = torch.arange(T, device=x.device).unsqueeze(0)
+            dst = torch.where(valid_mask, state.count.unsqueeze(1) + pos_t, max_len)
+            dst_exp = dst[:, None, :, None].expand(B, c.num_kv_heads, T, c.head_dim)
+            packed_k.scatter_(2, dst_exp, k)
+            packed_v.scatter_(2, dst_exp, v)
+            state.k_cache = packed_k[:, :, :max_len].to(state.k_cache.dtype)
+            state.v_cache = packed_v[:, :, :max_len].to(state.v_cache.dtype)
         state.count = new_counts
         return out
 
@@ -490,24 +496,26 @@ class LocalLayer(nn.Module):
         if x.ndim != 3 or x.shape[-1] != self.cfg.d_model:
             raise ValueError("Expected x with shape [batch, time, d_model]")
         B, T, _ = x.shape
+        strict = self.cfg.strict_checks and not is_fast_mode()
         supplied = state is not None
         if state is None:
             state = self.init_state(B, device=x.device, dtype=x.dtype)
-        else:
+        elif strict:
             self._check_owner(state)
         hlen = self.history_len
-        if (not isinstance(state, LocalState)
+        if strict and (not isinstance(state, LocalState)
                 or state.history.shape != (B, hlen, self.width)
                 or state.count.shape != (B,) or state.count.dtype != torch.long
                 or state.history.device != x.device):
             raise ValueError("Invalid recurrent history for local layer")
         valid_mask = normalize_mask(valid_mask, (B, T), x.device)
         if not T or not B:
-            with stream_transaction() as transaction:
-                transaction.watch_aux(self)
+            with (stream_transaction() if strict else nullcontext()) as transaction:
+                if transaction is not None:
+                    transaction.watch_aux(self)
                 aux = self.last_aux = x.new_zeros(())
             return (x, state, aux) if return_aux else (x, state)
-        if not bool(torch.isfinite(x).all()):
+        if strict and not bool(torch.isfinite(x).all()):
             raise ValueError("Local layer inputs must be finite")
 
         valid_mask, order = compact_mask(valid_mask)
@@ -523,26 +531,25 @@ class LocalLayer(nn.Module):
 
         columns = []
         taps = self.taps.to(seq.dtype)
+        conv_w = (taps if self.cfg.include_current else taps.flip(0)).T.unsqueeze(1)
         hist = state.history
         count = state.count
-        with stream_transaction() as transaction:
-            if supplied:
+        with (stream_transaction() if strict else nullcontext()) as transaction:
+            if supplied and transaction is not None:
                 transaction.watch(state)
                 if getattr(state, "_owner", None) is None:
                     self._bind_state(state)
             for left, right, valid, any_valid in mask_spans(valid_mask, T):
                 current = seq[:, left:right]
                 span_len = right - left
-                mixed = torch.zeros_like(current)
                 if any_valid:
                     past = torch.cat((hist.to(current.dtype), current), dim=1)
                     if self.cfg.include_current:
                         conv_in = past.transpose(1, 2)
-                        conv_w = taps.T.unsqueeze(1)
                         mixed = F.conv1d(conv_in, conv_w, groups=self.width).transpose(1, 2)
                     else:
-                        for lag, tap in enumerate(taps, start=1):
-                            mixed = mixed + past[:, self.cfg.lags - lag : self.cfg.lags - lag + span_len] * tap
+                        conv_in = past[:, :-1].transpose(1, 2)
+                        mixed = F.conv1d(conv_in, conv_w, groups=self.width).transpose(1, 2)
                     tail = past[:, -hlen:].to(hist.dtype) if hlen > 0 else hist[:, :0]
                     if valid is None:
                         hist = tail
@@ -551,8 +558,10 @@ class LocalLayer(nn.Module):
                         hist = torch.where(valid[:, None, None], tail, hist)
                         count = count + span_len * valid.to(count.dtype)
                         mixed = mixed.masked_fill(~valid[:, None, None], 0)
+                else:
+                    mixed = torch.zeros_like(current)
                 columns.append(mixed)
-            out = torch.cat(columns, dim=1)
+            out = torch.cat(columns, dim=1) if len(columns) > 1 else columns[0]
             if c_gate is not None:
                 out = self.out_proj(out * c_gate)
                 if valid_mask is not None:
@@ -563,8 +572,9 @@ class LocalLayer(nn.Module):
             state.count = count
             if order is not None:
                 out = gather_time(out, order.argsort(dim=1))
-            if not bool(torch.isfinite(out).all() & torch.isfinite(state.history).all()):
+            if strict and not bool(torch.isfinite(out).all() & torch.isfinite(state.history).all()):
                 raise ValueError("Local layer produced non-finite output or history")
-            transaction.watch_aux(self)
+            if transaction is not None:
+                transaction.watch_aux(self)
             aux = self.last_aux = out.new_zeros(())
         return (out, state, aux) if return_aux else (out, state)

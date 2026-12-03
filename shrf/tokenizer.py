@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -54,10 +55,115 @@ class _ByteLevelBPEBackend:
             if self.added
             else None
         )
+        self._normalizer_cfg = data.get("normalizer")
+        self._pretok_cfg = data.get("pre_tokenizer")
 
         self.bos_token_id = self._resolve_special(tok_config, "bos_token", ("<|startoftext|>", "<bos>", "<s>"))
         self.eos_token_id = self._resolve_special(tok_config, "eos_token", ("<|im_end|>", "<|endoftext|>", "<eos>", "</s>"))
         self.pad_token_id = self._resolve_special(tok_config, "pad_token", ("<|pad|>", "<pad>"))
+
+    @staticmethod
+    def _compile_hf_regex(pattern: str) -> re.Pattern:
+        try:
+            return re.compile(pattern)
+        except re.error:
+            try:
+                import regex as third_party_regex
+
+                return third_party_regex.compile(pattern)
+            except (ImportError, Exception):
+                # Translate common Unicode property classes for stdlib `re` fallback.
+                adapted = (
+                    pattern.replace(r"\p{L}", r"[^\W\d_]")
+                    .replace(r"\p{N}", r"\d")
+                    .replace(r"\P{L}", r"[\W\d_]")
+                )
+                try:
+                    return re.compile(adapted)
+                except re.error:
+                    return _ByteLevelBPEBackend._SPLIT_RE
+
+    def _apply_normalizer(self, text: str, cfg: dict | None) -> str:
+        if not cfg:
+            return text
+        ntype = cfg.get("type")
+        if ntype in ("NFC", "NFKC", "NFD", "NFKD"):
+            return unicodedata.normalize(ntype, text)
+        if ntype == "Lowercase":
+            return text.lower()
+        if ntype == "Prepend":
+            prepend = cfg.get("prepend", "")
+            return prepend + text if text else text
+        if ntype == "Sequence":
+            for child in cfg.get("normalizers", ()):
+                text = self._apply_normalizer(text, child)
+            return text
+        return text
+
+    def _apply_pretokenizer(self, text: str, cfg: dict | None) -> list[str]:
+        if not text:
+            return []
+        if not cfg:
+            return self._SPLIT_RE.findall(text)
+        ptype = cfg.get("type")
+        if ptype == "Sequence":
+            pieces = [text]
+            for child in cfg.get("pretokenizers", ()):
+                next_pieces: list[str] = []
+                for p in pieces:
+                    next_pieces.extend(self._apply_pretokenizer(p, child))
+                pieces = next_pieces
+            return pieces
+        if ptype == "ByteLevel":
+            if cfg.get("add_prefix_space") and not text.startswith(" "):
+                text = " " + text
+            if cfg.get("use_regex", True):
+                return self._SPLIT_RE.findall(text)
+            return [text]
+        if ptype == "Split":
+            pat_cfg = cfg.get("pattern") or {}
+            if "Regex" in pat_cfg:
+                rx = self._compile_hf_regex(pat_cfg["Regex"])
+            elif "String" in pat_cfg:
+                rx = re.compile(re.escape(pat_cfg["String"]))
+            else:
+                return [text]
+            behavior = cfg.get("behavior", "Isolated")
+            out: list[str] = []
+            pos = 0
+            for m in rx.finditer(text):
+                if m.start() > pos:
+                    out.append(text[pos:m.start()])
+                if behavior != "Removed":
+                    tok = m.group(0)
+                    if tok:
+                        if behavior == "MergedWithPrevious" and out:
+                            out[-1] += tok
+                        elif behavior == "MergedWithNext":
+                            out.append(tok)
+                        else:
+                            out.append(tok)
+                pos = m.end()
+            if pos < len(text):
+                tail = text[pos:]
+                if behavior == "MergedWithNext" and out and rx.fullmatch(out[-1]):
+                    out[-1] += tail
+                else:
+                    out.append(tail)
+            return [p for p in out if p]
+        if ptype == "Digits":
+            rx = re.compile(r"\d" if cfg.get("individual_digits", False) else r"\d+")
+            out_d: list[str] = []
+            pos = 0
+            for m in rx.finditer(text):
+                if m.start() > pos:
+                    out_d.append(text[pos:m.start()])
+                out_d.append(m.group(0))
+                pos = m.end()
+            if pos < len(text):
+                out_d.append(text[pos:])
+            return [p for p in out_d if p]
+        return self._SPLIT_RE.findall(text)
 
     def _resolve_special(self, tok_config: Path | None, field: str, candidates: tuple[str, ...]) -> int | None:
         if tok_config is not None and tok_config.is_file():
@@ -130,7 +236,8 @@ class _ByteLevelBPEBackend:
 
     def _encode_plain(self, chunk: str) -> list[int]:
         out: list[int] = []
-        for piece in self._SPLIT_RE.findall(chunk):
+        chunk = self._apply_normalizer(chunk, self._normalizer_cfg)
+        for piece in self._apply_pretokenizer(chunk, self._pretok_cfg):
             encoded = "".join(self.b2u[b] for b in piece.encode("utf-8"))
             for bpe_tok in self._bpe(encoded):
                 tid = self.vocab.get(bpe_tok)

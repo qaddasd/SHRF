@@ -1,0 +1,406 @@
+{
+  "parameters": 22226980,
+  "config": {
+    "width": 512,
+    "layers": 8,
+    "mlp_hidden": 1408,
+    "context": 224,
+    "layer_types": [
+      "omega",
+      "gqa",
+      "omega",
+      "gqa",
+      "omega",
+      "gqa",
+      "omega",
+      "gqa"
+    ],
+    "vocab_size": 331,
+    "steps": 2800,
+    "batch_size": 32,
+    "train_examples": 45000
+  },
+  "curve": [
+    {
+      "step": 1,
+      "loss": 6.489598274230957,
+      "lr": 7.142857142857143e-06,
+      "seconds": 6.97
+    },
+    {
+      "step": 100,
+      "loss": 1.0626273155212402,
+      "lr": 0.0007142857142857143,
+      "seconds": 165.07
+    },
+    {
+      "step": 200,
+      "loss": 0.6211843490600586,
+      "lr": 0.0009988455235855577,
+      "seconds": 327.94
+    },
+    {
+      "step": 300,
+      "loss": 0.15727855265140533,
+      "lr": 0.0009918113644857927,
+      "seconds": 492.27
+    },
+    {
+      "step": 400,
+      "loss": 0.445142537355423,
+      "lr": 0.0009784823067598939,
+      "seconds": 650.64
+    },
+    {
+      "step": 500,
+      "loss": 0.22293999791145325,
+      "lr": 0.0009590440585899959,
+      "seconds": 809.09
+    },
+    {
+      "step": 600,
+      "loss": 0.1405843198299408,
+      "lr": 0.000933767444951558,
+      "seconds": 971.26
+    },
+    {
+      "step": 700,
+      "loss": 0.09967140108346939,
+      "lr": 0.0009030046343223412,
+      "seconds": 1144.59
+    },
+    {
+      "step": 800,
+      "loss": 0.13183584809303284,
+      "lr": 0.0008671842320664138,
+      "seconds": 1306.35
+    },
+    {
+      "step": 900,
+      "loss": 0.17232508957386017,
+      "lr": 0.0008268053088550175,
+      "seconds": 1468.55
+    },
+    {
+      "step": 1000,
+      "loss": 0.09518531709909439,
+      "lr": 0.0007824304473238003,
+      "seconds": 1629.31
+    },
+    {
+      "step": 1100,
+      "loss": 0.09145202487707138,
+      "lr": 0.0007346779038444356,
+      "seconds": 1788.81
+    },
+    {
+      "step": 1200,
+      "loss": 0.0910787507891655,
+      "lr": 0.0006842129946173794,
+      "seconds": 1952.21
+    },
+    {
+      "step": 1300,
+      "loss": 0.05165271833539009,
+      "lr": 0.0006317388260997325,
+      "seconds": 2118.14
+    },
+    {
+      "step": 1400,
+      "loss": 0.031093712896108627,
+      "lr": 0.0005779864989172729,
+      "seconds": 2278.47
+    },
+    {
+      "step": 1500,
+      "loss": 0.053593579679727554,
+      "lr": 0.0005237049217454553,
+      "seconds": 2431.34
+    },
+    {
+      "step": 1600,
+      "loss": 0.06516809016466141,
+      "lr": 0.0004696503770783069,
+      "seconds": 2590.09
+    },
+    {
+      "step": 1700,
+      "loss": 0.027891837060451508,
+      "lr": 0.00041657598426099717,
+      "seconds": 2750.09
+    },
+    {
+      "step": 1800,
+      "loss": 0.023449940606951714,
+      "lr": 0.0003652212065932345,
+      "seconds": 2912.66
+    },
+    {
+      "step": 1900,
+      "loss": 0.039647139608860016,
+      "lr": 0.00031630154869663056,
+      "seconds": 3071.0
+    },
+    {
+      "step": 2000,
+      "loss": 0.03513915464282036,
+      "lr": 0.0002704985876882967,
+      "seconds": 3233.41
+    },
+    {
+      "step": 2100,
+      "loss": 0.04242740571498871,
+      "lr": 0.00022845047705215922,
+      "seconds": 3401.21
+    },
+    {
+      "step": 2200,
+      "loss": 0.051714733242988586,
+      "lr": 0.00019074305551358128,
+      "seconds": 3558.56
+    },
+    {
+      "step": 2300,
+      "loss": 0.009731339290738106,
+      "lr": 0.0001579016847936175,
+      "seconds": 3724.03
+    },
+    {
+      "step": 2400,
+      "loss": 0.0026105004362761974,
+      "lr": 0.0001303839299640555,
+      "seconds": 3886.48
+    },
+    {
+      "step": 2500,
+      "loss": 0.004215054214000702,
+      "lr": 0.0001085731843847948,
+      "seconds": 4060.06
+    },
+    {
+      "step": 2600,
+      "loss": 0.012338504195213318,
+      "lr": 9.277332804463994e-05,
+      "seconds": 4223.06
+    },
+    {
+      "step": 2700,
+      "loss": 0.027341587468981743,
+      "lr": 8.320449372861294e-05,
+      "seconds": 4391.4
+    },
+    {
+      "step": 2800,
+      "loss": 0.0027479527052491903,
+      "lr": 8e-05,
+      "seconds": 4561.54
+    }
+  ],
+  "evaluation": {
+    "overall_accuracy": 0.74,
+    "correct": 111,
+    "total": 150,
+    "per_category": {
+      "multiplication": {
+        "correct": 19,
+        "total": 25,
+        "accuracy": 0.76
+      },
+      "fractions": {
+        "correct": 22,
+        "total": 25,
+        "accuracy": 0.88
+      },
+      "equations": {
+        "correct": 18,
+        "total": 25,
+        "accuracy": 0.72
+      },
+      "inequalities": {
+        "correct": 15,
+        "total": 25,
+        "accuracy": 0.6
+      },
+      "functions": {
+        "correct": 24,
+        "total": 25,
+        "accuracy": 0.96
+      },
+      "integrals": {
+        "correct": 13,
+        "total": 25,
+        "accuracy": 0.52
+      }
+    },
+    "samples": [
+      {
+        "category": "multiplication",
+        "prompt": "Compute: 25 / 5",
+        "expected": "5",
+        "predicted": "5",
+        "correct": true
+      },
+      {
+        "category": "multiplication",
+        "prompt": "Multiply: 30 * 19",
+        "expected": "570",
+        "predicted": "570",
+        "correct": true
+      },
+      {
+        "category": "multiplication",
+        "prompt": "Multiply: 88 * 96",
+        "expected": "8448",
+        "predicted": "8448",
+        "correct": true
+      },
+      {
+        "category": "multiplication",
+        "prompt": "Умножь: 77 * 56",
+        "expected": "4312",
+        "predicted": "4312",
+        "correct": true
+      },
+      {
+        "category": "fractions",
+        "prompt": "Simplify fraction: (5/2) - (2/7)",
+        "expected": "31/14",
+        "predicted": "31/14",
+        "correct": true
+      },
+      {
+        "category": "fractions",
+        "prompt": "Вычисли дробь: (7/5) / (11/12)",
+        "expected": "84/55",
+        "predicted": "84/55",
+        "correct": true
+      },
+      {
+        "category": "fractions",
+        "prompt": "Simplify fraction: (-3/2) * (9/4)",
+        "expected": "-27/8",
+        "predicted": "-27/8",
+        "correct": true
+      },
+      {
+        "category": "fractions",
+        "prompt": "Вычисли дробь: (4/11) / (3/8)",
+        "expected": "32/33",
+        "predicted": "32/33",
+        "correct": true
+      },
+      {
+        "category": "equations",
+        "prompt": "Реши уравнение: 15 - 2*x = 21 - x",
+        "expected": "x = -6",
+        "predicted": "x = -8",
+        "correct": false
+      },
+      {
+        "category": "equations",
+        "prompt": "Реши систему: x - y = 3; x + y = 7",
+        "expected": "x = 5, y = 2",
+        "predicted": "x = 5, y = 2",
+        "correct": true
+      },
+      {
+        "category": "equations",
+        "prompt": "Реши систему: -2*x + 2*y = 2; x + y = 3",
+        "expected": "x = 1, y = 2",
+        "predicted": "x = 1, y = 2",
+        "correct": true
+      },
+      {
+        "category": "equations",
+        "prompt": "Реши уравнение: 6*x + 6 = -3*x - 84",
+        "expected": "x = -10",
+        "predicted": "x = -10",
+        "correct": true
+      },
+      {
+        "category": "inequalities",
+        "prompt": "Реши неравенство: x**2 + 3*x + 2 < 0",
+        "expected": "-2 < x < -1",
+        "predicted": "x < -4 or x > -2",
+        "correct": false
+      },
+      {
+        "category": "inequalities",
+        "prompt": "Solve inequality: 6 - 3*x >= 0",
+        "expected": "x <= 2",
+        "predicted": "x <= 2",
+        "correct": true
+      },
+      {
+        "category": "inequalities",
+        "prompt": "Solve inequality: 2 - 2*x <= 0",
+        "expected": "x >= 1",
+        "predicted": "x >= 1",
+        "correct": true
+      },
+      {
+        "category": "inequalities",
+        "prompt": "Solve inequality: -5*x - 10 < 0",
+        "expected": "x > -2",
+        "predicted": "x > -2",
+        "correct": true
+      },
+      {
+        "category": "functions",
+        "prompt": "Найди значение функции: f(x) = -3*x - 1 при x = 0",
+        "expected": "-1",
+        "predicted": "-1",
+        "correct": true
+      },
+      {
+        "category": "functions",
+        "prompt": "Найди производную: x**3 - 4*x**2 - 5*x - 5",
+        "expected": "3*x**2 - 8*x - 5",
+        "predicted": "3*x**2 - 8*x - 5",
+        "correct": true
+      },
+      {
+        "category": "functions",
+        "prompt": "Найди производную: 2*x**3 - 3*x**2 + 4*x - 3",
+        "expected": "6*x**2 - 6*x + 4",
+        "predicted": "6*x**2 - 6*x + 4",
+        "correct": true
+      },
+      {
+        "category": "functions",
+        "prompt": "Differentiate: x + 5",
+        "expected": "1",
+        "predicted": "1",
+        "correct": true
+      },
+      {
+        "category": "integrals",
+        "prompt": "Integrate: sin(x) dx",
+        "expected": "-cos(x) + C",
+        "predicted": "-2*cos(x) + C",
+        "correct": false
+      },
+      {
+        "category": "integrals",
+        "prompt": "Definite integral: [-1, 2] (3*x**2 - 4*x + 1) dx",
+        "expected": "6",
+        "predicted": "6",
+        "correct": true
+      },
+      {
+        "category": "integrals",
+        "prompt": "Definite integral: [1, 4] (6*x**2 + 6*x + 2) dx",
+        "expected": "177",
+        "predicted": "107",
+        "correct": false
+      },
+      {
+        "category": "integrals",
+        "prompt": "Integrate: -2*sin(x) dx",
+        "expected": "2*cos(x) + C",
+        "predicted": "-2*cos(x) + C",
+        "correct": false
+      }
+    ]
+  }
+}

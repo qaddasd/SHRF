@@ -17,7 +17,10 @@ class _Config(ctypes.Structure):
 
 
 _PTR = ctypes.POINTER(ctypes.c_double)
+_F32_PTR = ctypes.POINTER(ctypes.c_float)
 _NATIVE = {"win32": "shrf_core.dll", "darwin": "libshrf_core.dylib"}
+_EPISODIC_LIB = None
+_EPISODIC_LIB_LOCK = Lock()
 
 
 class NativePrefillError(ValueError):
@@ -211,3 +214,72 @@ class RustSHRF:
     def __del__(self):
         if getattr(self, "_handle", None):
             self.close()
+
+
+def _load_episodic_fn():
+    global _EPISODIC_LIB
+    with _EPISODIC_LIB_LOCK:
+        if _EPISODIC_LIB is False:
+            return None
+        if _EPISODIC_LIB is not None:
+            return _EPISODIC_LIB
+        path = _default_library_path()
+        if not path.is_file():
+            _EPISODIC_LIB = False
+            return None
+        try:
+            lib = ctypes.CDLL(str(path.resolve()))
+            fn = lib.shrf_episodic_distances_f32
+        except (OSError, AttributeError):
+            _EPISODIC_LIB = False
+            return None
+        fn.argtypes = [
+            _F32_PTR,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            _F32_PTR,
+            _F32_PTR,
+            ctypes.c_bool,
+        ]
+        fn.restype = ctypes.c_bool
+        _EPISODIC_LIB = (lib, fn)
+        return _EPISODIC_LIB
+
+
+def native_episodic_distances(
+    bank: torch.Tensor,
+    query: torch.Tensor,
+    *,
+    cosine: bool = False,
+) -> torch.Tensor | None:
+    """Compute exact L2 or cosine distances via native Rust SIMD kernel when available."""
+    loaded = _load_episodic_fn()
+    if loaded is None:
+        return None
+    if (
+        bank.ndim != 2
+        or query.ndim != 1
+        or bank.shape[1] != query.shape[0]
+        or bank.device.type != "cpu"
+        or query.device.type != "cpu"
+        or bank.dtype != torch.float32
+        or query.dtype != torch.float32
+    ):
+        return None
+    n, dim = bank.shape
+    if n == 0 or dim == 0:
+        return torch.empty(n, dtype=torch.float32)
+    bank_np = bank.detach().contiguous().numpy()
+    query_np = query.detach().contiguous().numpy()
+    out = torch.empty(n, dtype=torch.float32)
+    out_np = out.numpy()
+    _, fn = loaded
+    ok = fn(
+        bank_np.ctypes.data_as(_F32_PTR),
+        n,
+        dim,
+        query_np.ctypes.data_as(_F32_PTR),
+        out_np.ctypes.data_as(_F32_PTR),
+        bool(cosine),
+    )
+    return out if ok else None

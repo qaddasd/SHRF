@@ -1,4 +1,4 @@
-"""A causal language model with modular SHRF, SHRF-Omega, Attention, and Local blocks."""
+"""A causal language model with modular SHRF, SHRF-Omega, Attention, Local, Episodic, MoE, and Ponder blocks."""
 
 import math
 from collections.abc import Sequence
@@ -12,7 +12,13 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from . import _snapshot
-from ._stream import normalize_mask, stream_transaction, tensor_stamp
+from ._stream import (
+    fast_mode,
+    is_fast_mode,
+    normalize_mask,
+    stream_transaction,
+    tensor_stamp,
+)
 from .attention import AttentionConfig, LocalConfig
 from .cache import RecurrentCache, _memory_state
 from .config import SHRFConfig
@@ -20,6 +26,7 @@ from .delta import SHRFDeltaConfig
 from .episodic import EpisodicTier
 from .integration import LlamaSHRFBlock, RMSNorm
 from .layer import SHRFLayer
+from .multimodal import UniversalInputAdapter, UniversalModalityConfig
 
 _UNSET = object()
 
@@ -46,6 +53,8 @@ def resolve_layer_types(layer_types: Sequence[str] | str | None, layers: int,
         key = layer_types.lower()
         if key in _LAYER_ALIASES:
             return (_LAYER_ALIASES[key],) * layers
+        if key == "omega_v2":
+            return ("omega",) * layers
         if key in ("hybrid", "hybrid_4_1"):
             if layers == 1:
                 return ("omega",)
@@ -56,7 +65,7 @@ def resolve_layer_types(layer_types: Sequence[str] | str | None, layers: int,
                 return ("omega",)
             return tuple("gqa" if (i + 1) % 8 == 0 or (layers < 8 and i == layers - 1) else "omega"
                          for i in range(layers))
-        if key == "hybrid_swa":
+        if key in ("hybrid_swa", "foundation", "universal"):
             if layers == 1:
                 return ("omega",)
             result = []
@@ -105,9 +114,266 @@ def chunked_cross_entropy(hidden: Tensor, weight: Tensor, targets: Tensor, *,
     return total_loss / active_t.numel()
 
 
+def chunked_kl_divergence(
+    student_hidden: Tensor,
+    student_weight: Tensor,
+    teacher_hidden: Tensor,
+    teacher_weight: Tensor,
+    *,
+    mask: Tensor | None = None,
+    temperature: float = 1.0,
+    chunk_tokens: int = 256,
+) -> Tensor:
+    """Memory-bounded exact forward KL(teacher || student) over 128k+ vocabularies."""
+    if chunk_tokens < 1:
+        raise ValueError("chunk_tokens must be a positive integer")
+    if temperature <= 0:
+        raise ValueError("temperature must be positive")
+    flat_s = student_hidden.reshape(-1, student_hidden.shape[-1])
+    flat_t = teacher_hidden.reshape(-1, teacher_hidden.shape[-1])
+    if flat_s.shape[0] != flat_t.shape[0]:
+        raise ValueError("Student and teacher hidden states must have matching token counts")
+    if mask is not None:
+        flat_m = mask.reshape(-1).bool()
+        if not bool(flat_m.any()):
+            return (flat_s * 0.0).sum() + (student_weight * 0.0).sum()
+        flat_s = flat_s[flat_m]
+        flat_t = flat_t[flat_m]
+    if flat_s.shape[0] == 0:
+        return (flat_s * 0.0).sum() + (student_weight * 0.0).sum()
+    total_kl = student_hidden.new_zeros((), dtype=torch.float32)
+    inv_temp = 1.0 / temperature
+    for start in range(0, flat_s.shape[0], chunk_tokens):
+        s_chunk = flat_s[start:start + chunk_tokens]
+        t_chunk = flat_t[start:start + chunk_tokens]
+        s_logp = F.log_softmax(F.linear(s_chunk, student_weight).float() * inv_temp, dim=-1)
+        with torch.no_grad():
+            t_logp = F.log_softmax(F.linear(t_chunk, teacher_weight).float() * inv_temp, dim=-1)
+        total_kl = total_kl + F.kl_div(s_logp, t_logp, reduction="sum", log_target=True)
+    return (total_kl / flat_s.shape[0]) * (temperature * temperature)
+
+
+class EpisodicBridge(nn.Module):
+    """Differentiable bounded-memory causal bridge coupling hidden states to EpisodicTier."""
+
+    def __init__(self, width: int, ep_dim: int = 64, top_k: int = 2,
+                 tau: float = 0.1, write_threshold: float = 0.5,
+                 block_size: int = 128, carry_top_k: int = 16, max_carry: int = 128):
+        super().__init__()
+        self.ep_dim = ep_dim
+        self.top_k = top_k
+        self.tau = tau
+        self.write_threshold = write_threshold
+        self.block_size = block_size
+        self.carry_top_k = carry_top_k
+        self.max_carry = max_carry
+        self.ep_q = nn.Linear(width, ep_dim, bias=False)
+        self.ep_k = nn.Linear(width, ep_dim, bias=False)
+        self.ep_v = nn.Linear(width, ep_dim, bias=False)
+        self.ep_wgate = nn.Linear(width, 1)
+        self.ep_rgate = nn.Linear(width, 1)
+        nn.init.constant_(self.ep_rgate.bias, -2.0)
+        self.ep_out = nn.Linear(ep_dim, width, bias=False)
+        nn.init.zeros_(self.ep_out.weight)
+
+    def _export_batched_banks(
+        self,
+        batch: int,
+        episodic: EpisodicTier | None,
+        row_episodic: Sequence[EpisodicTier] | None,
+        device: torch.device,
+    ) -> tuple[Tensor | None, Tensor | None, Tensor | None]:
+        global_k = global_v = None
+        if episodic is not None and len(episodic) > 0:
+            gk, gv = episodic.export_bank(self.ep_dim, self.ep_dim, device=device, dtype=torch.float32)
+            if gk.shape[0] > 0:
+                global_k = F.normalize(gk, dim=-1, eps=1e-6)
+                global_v = gv
+
+        row_k = row_v = row_valid = None
+        if row_episodic is not None and len(row_episodic) == batch:
+            exported = [
+                tier.export_bank(self.ep_dim, self.ep_dim, device=device, dtype=torch.float32)
+                for tier in row_episodic
+            ]
+            max_n = max((rk.shape[0] for rk, _ in exported), default=0)
+            if max_n > 0:
+                row_k = torch.zeros((batch, max_n, self.ep_dim), device=device, dtype=torch.float32)
+                row_v = torch.zeros((batch, max_n, self.ep_dim), device=device, dtype=torch.float32)
+                row_valid = torch.zeros((batch, max_n), device=device, dtype=torch.bool)
+                for b, (rk, rv) in enumerate(exported):
+                    n_b = rk.shape[0]
+                    if n_b > 0:
+                        row_k[b, :n_b] = F.normalize(rk, dim=-1, eps=1e-6)
+                        row_v[b, :n_b] = rv
+                        row_valid[b, :n_b] = True
+
+        if global_k is None and row_k is None:
+            return None, None, None
+        if global_k is not None and row_k is None:
+            n_g = global_k.shape[0]
+            return (
+                global_k.unsqueeze(0).expand(batch, -1, -1),
+                global_v.unsqueeze(0).expand(batch, -1, -1),
+                torch.ones((batch, n_g), device=device, dtype=torch.bool),
+            )
+        if global_k is None:
+            return row_k, row_v, row_valid
+        n_g = global_k.shape[0]
+        return (
+            torch.cat((global_k.unsqueeze(0).expand(batch, -1, -1), row_k), dim=1),
+            torch.cat((global_v.unsqueeze(0).expand(batch, -1, -1), row_v), dim=1),
+            torch.cat((torch.ones((batch, n_g), device=device, dtype=torch.bool), row_valid), dim=1),
+        )
+
+    def _attend_chunk(
+        self,
+        q_c: Tensor,
+        k_c: Tensor,
+        v_c: Tensor,
+        w_c: Tensor,
+        mask_c: Tensor | None,
+        bank_k: Tensor | None,
+        bank_v: Tensor | None,
+        bank_valid: Tensor | None,
+        carry_k: Tensor | None,
+        carry_v: Tensor | None,
+        carry_valid: Tensor | None,
+    ) -> Tensor:
+        B, C, _ = q_c.shape
+        causal_mask = torch.tril(torch.ones((C, C), device=q_c.device, dtype=torch.bool), diagonal=-1)
+        if mask_c is not None:
+            key_ok = causal_mask.unsqueeze(0) & mask_c.unsqueeze(1)
+        else:
+            key_ok = causal_mask.unsqueeze(0).expand(B, -1, -1)
+
+        scores_parts = []
+        vals_parts = []
+        if bank_k is not None:
+            sb = torch.bmm(q_c, bank_k.transpose(1, 2)) / self.tau
+            if bank_valid is not None:
+                sb = sb.masked_fill(~bank_valid.unsqueeze(1), -1e9)
+            scores_parts.append(sb)
+            vals_parts.append(bank_v)
+        if carry_k is not None:
+            sc = torch.bmm(q_c, carry_k.transpose(1, 2)) / self.tau
+            if carry_valid is not None:
+                sc = sc.masked_fill(~carry_valid.unsqueeze(1), -1e9)
+            scores_parts.append(sc)
+            vals_parts.append(carry_v)
+
+        scores_seq = (torch.matmul(q_c, k_c.transpose(-1, -2)) / self.tau).masked_fill(~key_ok, -1e9)
+        vals_seq = v_c * w_c
+        scores_parts.append(scores_seq)
+        vals_parts.append(vals_seq)
+
+        all_scores = torch.cat(scores_parts, dim=-1) if len(scores_parts) > 1 else scores_parts[0]
+        all_vals = torch.cat(vals_parts, dim=1) if len(vals_parts) > 1 else vals_parts[0]
+
+        k_sel = min(self.top_k, all_scores.shape[-1])
+        top_scores, top_idx = all_scores.topk(k_sel, dim=-1)
+        has_any = (top_scores > -1e8).any(dim=-1, keepdim=True)
+        weights = top_scores.softmax(dim=-1).masked_fill(~has_any, 0.0)
+        gathered = torch.gather(
+            all_vals.unsqueeze(1).expand(-1, C, -1, -1),
+            2,
+            top_idx.unsqueeze(-1).expand(-1, -1, -1, self.ep_dim),
+        )
+        return (weights.unsqueeze(-1) * gathered).sum(dim=2)
+
+    def forward(
+        self,
+        hidden: Tensor,
+        episodic: EpisodicTier | None = None,
+        *,
+        valid_mask: Tensor | None = None,
+        write_back: bool = False,
+        cache: RecurrentCache | None = None,
+        episodic_capacity: int = 1024,
+        episodic_revisions: int | None = None,
+    ) -> Tensor:
+        B, T, _ = hidden.shape
+        if T == 0 or B == 0:
+            return hidden
+        q = F.normalize(self.ep_q(hidden).float(), dim=-1, eps=1e-6)
+        k = F.normalize(self.ep_k(hidden).float(), dim=-1, eps=1e-6)
+        v = self.ep_v(hidden).float()
+        w_gate = self.ep_wgate(hidden).sigmoid().float()  # [B, T, 1]
+        r_gate = self.ep_rgate(hidden).sigmoid()           # [B, T, 1]
+        if valid_mask is not None:
+            w_gate = w_gate * valid_mask.unsqueeze(-1).to(w_gate.dtype)
+
+        row_tiers = cache.row_episodic if cache is not None else None
+        bank_k, bank_v, bank_valid = self._export_batched_banks(B, episodic, row_tiers, hidden.device)
+
+        if T <= self.block_size:
+            recalled = self._attend_chunk(
+                q, k, v, w_gate, valid_mask, bank_k, bank_v, bank_valid, None, None, None,
+            ).to(hidden.dtype)
+        else:
+            recalled_chunks: list[Tensor] = []
+            carry_k = carry_v = carry_valid = None
+            for start in range(0, T, self.block_size):
+                end = min(start + self.block_size, T)
+                mask_c = None if valid_mask is None else valid_mask[:, start:end]
+                rec_c = self._attend_chunk(
+                    q[:, start:end], k[:, start:end], v[:, start:end], w_gate[:, start:end],
+                    mask_c, bank_k, bank_v, bank_valid, carry_k, carry_v, carry_valid,
+                )
+                recalled_chunks.append(rec_c.to(hidden.dtype))
+                if end < T:
+                    c_len = end - start
+                    k_keep = min(self.carry_top_k, c_len)
+                    gate_scores = w_gate[:, start:end, 0]
+                    if mask_c is not None:
+                        gate_scores = gate_scores.masked_fill(~mask_c, -1.0)
+                    top_vals, top_pos = gate_scores.topk(k_keep, dim=-1)
+                    pos_exp = top_pos.unsqueeze(-1).expand(-1, -1, self.ep_dim)
+                    new_k = k[:, start:end].gather(1, pos_exp)
+                    new_v = (v[:, start:end] * w_gate[:, start:end]).gather(1, pos_exp)
+                    new_ok = top_vals >= 0.0
+                    if carry_k is None:
+                        carry_k, carry_v, carry_valid = new_k, new_v, new_ok
+                    else:
+                        carry_k = torch.cat((carry_k, new_k), dim=1)[:, -self.max_carry:]
+                        carry_v = torch.cat((carry_v, new_v), dim=1)[:, -self.max_carry:]
+                        carry_valid = torch.cat((carry_valid, new_ok), dim=1)[:, -self.max_carry:]
+            recalled = torch.cat(recalled_chunks, dim=1)
+
+        out = hidden + r_gate * self.ep_out(recalled)
+
+        if write_back and not torch.is_grad_enabled():
+            with torch.no_grad():
+                if cache is not None:
+                    if cache.row_episodic is None or len(cache.row_episodic) != B:
+                        cap = episodic.capacity if episodic is not None else episodic_capacity
+                        revs = episodic.revisions_per_key if episodic is not None else episodic_revisions
+                        cache.row_episodic = [
+                            EpisodicTier(cap, revisions_per_key=revs) for _ in range(B)
+                        ]
+                    for b in range(B):
+                        mask_w = w_gate[b, :, 0] >= self.write_threshold
+                        if valid_mask is not None:
+                            mask_w = mask_w & valid_mask[b]
+                        if bool(mask_w.any()):
+                            cache.row_episodic[b].write(
+                                k[b, mask_w].detach(),
+                                (v[b, mask_w] * w_gate[b, mask_w]).detach(),
+                            )
+                elif episodic is not None and B == 1:
+                    mask_w = w_gate[0, :, 0] >= self.write_threshold
+                    if valid_mask is not None:
+                        mask_w = mask_w & valid_mask[0]
+                    if bool(mask_w.any()):
+                        episodic.write(k[0, mask_w].detach(), (v[0, mask_w] * w_gate[0, mask_w]).detach())
+        return out
+
+
 class SHRFDecoder(nn.Module):
     def __init__(self, vocab_size=4096, width=1024, layers=14, mlp_hidden=2176, context=256,
                  vision=False, *, cfg: SHRFConfig | SHRFDeltaConfig | None = None,
+                 delta_cfg: SHRFDeltaConfig | dict | None = None,
+                 shrf_cfg: SHRFConfig | dict | None = None,
                  memory_mode: str = "shrf", local_lags: int = 3,
                  local_rank: int = 32, memory_gate_bias: float | None = _UNSET,
                  episodic_capacity: int | None = None, episodic_revisions: int | None = None,
@@ -117,12 +383,25 @@ class SHRFDecoder(nn.Module):
                  sliding_attention_cfg: AttentionConfig | dict | None = None,
                  local_cfg: LocalConfig | dict | None = None,
                  rms_norm_eps: float = 1e-6,
-                 sandwich_norm: bool = False):
+                 sandwich_norm: bool = False,
+                 num_experts: int = 1,
+                 num_experts_per_tok: int = 2,
+                 moe_aux_weight: float = 0.01,
+                 episodic_retrieval: bool = False,
+                 episodic_top_k: int = 2,
+                 episodic_dim: int | None = None,
+                 episodic_write_threshold: float = 0.5,
+                 ponder_steps: int = 1,
+                 ponder_threshold: float = 0.99,
+                 ponder_aux_weight: float = 0.0,
+                 strict_checks: bool = True,
+                 modality_cfg: UniversalModalityConfig | dict | None = None):
         super().__init__()
-        if min(vocab_size, width, layers, mlp_hidden, context) < 1:
-            raise ValueError("Decoder dimensions must be positive")
+        if min(vocab_size, width, layers, mlp_hidden, context, ponder_steps) < 1:
+            raise ValueError("Decoder dimensions and ponder_steps must be positive")
         if memory_mode not in ("shrf", "omega"):
             raise ValueError("memory_mode must be 'shrf' or 'omega'")
+        is_v2_preset = isinstance(layer_types, str) and layer_types.lower() in ("omega_v2", "foundation", "universal")
         inferred_mode = "omega" if isinstance(cfg, SHRFDeltaConfig) else memory_mode
         self.layer_types = resolve_layer_types(layer_types, layers, memory_mode=inferred_mode)
         if memory_gate_bias is _UNSET:
@@ -133,6 +412,10 @@ class SHRFDecoder(nn.Module):
         self.tie_word_embeddings = bool(tie_word_embeddings)
         self.episodic_capacity = episodic_capacity
         self.episodic_revisions = episodic_revisions
+        self.strict_checks = bool(strict_checks)
+        self.ponder_steps = ponder_steps
+        self.ponder_threshold = ponder_threshold
+        self.ponder_aux_weight = float(ponder_aux_weight)
         self._cache_owner = uuid4().hex
         self.embed = nn.Embedding(vocab_size, width)
         nn.init.normal_(self.embed.weight, std=width**-0.5)
@@ -141,42 +424,65 @@ class SHRFDecoder(nn.Module):
             nn.init.normal_(self.lm_head.weight, std=width**-0.5)
 
         if isinstance(attention_cfg, dict):
-            base_attn = AttentionConfig(d_model=width, norm_eps=rms_norm_eps, **attention_cfg)
+            base_attn = AttentionConfig(d_model=width, norm_eps=rms_norm_eps, strict_checks=strict_checks, **attention_cfg)
         elif isinstance(attention_cfg, AttentionConfig):
-            base_attn = replace(attention_cfg, d_model=width)
+            base_attn = replace(attention_cfg, d_model=width, strict_checks=strict_checks)
         else:
             n_heads = max(1, width // 64) if width >= 64 else max(1, min(4, width // max(1, width // 4)))
             while n_heads > 1 and width % n_heads != 0:
                 n_heads -= 1
-            base_attn = AttentionConfig(d_model=width, num_heads=n_heads, norm_eps=rms_norm_eps)
+            base_attn = AttentionConfig(d_model=width, num_heads=n_heads, norm_eps=rms_norm_eps, strict_checks=strict_checks)
 
         if isinstance(sliding_attention_cfg, dict):
-            swa_attn = AttentionConfig(d_model=width, norm_eps=rms_norm_eps, **sliding_attention_cfg)
+            swa_attn = AttentionConfig(d_model=width, norm_eps=rms_norm_eps, strict_checks=strict_checks, **sliding_attention_cfg)
         elif isinstance(sliding_attention_cfg, AttentionConfig):
-            swa_attn = replace(sliding_attention_cfg, d_model=width)
+            swa_attn = replace(sliding_attention_cfg, d_model=width, strict_checks=strict_checks)
         else:
             swa_attn = base_attn
 
         if isinstance(local_cfg, dict):
-            base_local = LocalConfig(d_model=width, **local_cfg)
+            base_local = LocalConfig(d_model=width, strict_checks=strict_checks, **local_cfg)
         elif isinstance(local_cfg, LocalConfig):
-            base_local = replace(local_cfg, d_model=width)
+            base_local = replace(local_cfg, d_model=width, strict_checks=strict_checks)
         else:
-            base_local = LocalConfig(d_model=width, lags=max(1, local_lags), rank=local_rank, gated=False)
+            base_local = LocalConfig(d_model=width, lags=max(1, local_lags), rank=local_rank, gated=False, strict_checks=strict_checks)
 
         self.blocks = nn.ModuleList()
+        resolved_delta_cfg = (
+            SHRFDeltaConfig(d_model=width, chunk_size=context,
+                            **{k: v for k, v in delta_cfg.items() if k not in ("d_model", "chunk_size")})
+            if isinstance(delta_cfg, dict)
+            else delta_cfg
+        )
+        resolved_shrf_cfg = (
+            SHRFConfig(d_model=width, **{k: v for k, v in shrf_cfg.items() if k != "d_model"})
+            if isinstance(shrf_cfg, dict)
+            else shrf_cfg
+        )
         for index, block_kind in enumerate(self.layer_types):
             block_local_lags = local_lags
             block_gate = memory_gate_bias
             if block_kind == "omega":
-                if isinstance(cfg, SHRFDeltaConfig):
-                    memory = replace(cfg)
+                if resolved_delta_cfg is not None:
+                    memory = replace(resolved_delta_cfg, strict_checks=strict_checks)
+                elif isinstance(cfg, SHRFDeltaConfig):
+                    memory = replace(cfg, strict_checks=strict_checks)
+                elif is_v2_preset:
+                    r_k = 12 if width >= 32 else max(4, width - (width % 2))
+                    d_v = 16 if width >= 32 else max(4, width)
+                    memory = SHRFDeltaConfig(
+                        d_model=width, r_key=r_k, d_value=d_v, chunk_size=context, seed=index,
+                        assoc_heads=2, assoc_slots=16, assoc_top_k=2,
+                        use_rope=True, surprise_gate=True, strict_checks=strict_checks,
+                    )
                 else:
                     r_k = 12 if width >= 32 else max(4, width)
                     d_v = 16 if width >= 32 else max(4, width)
-                    memory = SHRFDeltaConfig(d_model=width, r_key=r_k, d_value=d_v, chunk_size=context, seed=index)
+                    memory = SHRFDeltaConfig(d_model=width, r_key=r_k, d_value=d_v, chunk_size=context, seed=index, strict_checks=strict_checks)
             elif block_kind == "shrf":
-                if isinstance(cfg, SHRFConfig):
+                if resolved_shrf_cfg is not None:
+                    memory = replace(resolved_shrf_cfg)
+                elif isinstance(cfg, SHRFConfig):
                     memory = replace(cfg)
                 else:
                     memory = SHRFConfig(d_model=width, n_trees=2, depth=3, r_key=8, d_value=48,
@@ -198,11 +504,45 @@ class SHRFDecoder(nn.Module):
                 block_gate = None
             else:
                 raise ValueError(f"Unsupported block kind {block_kind!r}")
-            block = LlamaSHRFBlock(width, memory, mlp_hidden, local_lags=block_local_lags,
-                                   local_rank=local_rank, memory_gate_bias=block_gate,
-                                   norm_eps=rms_norm_eps, sandwich_norm=sandwich_norm)
-            nn.init.normal_(block.mlp.w2.weight, std=0.02 / math.sqrt(2 * layers))
+            block = LlamaSHRFBlock(
+                width, memory, mlp_hidden, local_lags=block_local_lags,
+                local_rank=local_rank, memory_gate_bias=block_gate,
+                norm_eps=rms_norm_eps, sandwich_norm=sandwich_norm,
+                num_experts=num_experts, num_experts_per_tok=num_experts_per_tok,
+                moe_aux_weight=moe_aux_weight,
+            )
+            if num_experts == 1:
+                nn.init.normal_(block.mlp.w2.weight, std=0.02 / math.sqrt(2 * layers))
+            else:
+                for expert in block.mlp.experts:
+                    nn.init.normal_(expert.w2.weight, std=0.02 / math.sqrt(2 * layers))
             self.blocks.append(block)
+
+        self.episodic_bridge = (
+            EpisodicBridge(
+                width,
+                ep_dim=episodic_dim or min(64, width),
+                top_k=episodic_top_k,
+                write_threshold=episodic_write_threshold,
+            )
+            if episodic_retrieval else None
+        )
+        if ponder_steps > 1:
+            self.ponder_norm = RMSNorm(width, eps=rms_norm_eps)
+            self.ponder_proj = nn.Linear(width, width, bias=False)
+            self.ponder_halt = nn.Linear(width, 1)
+            nn.init.zeros_(self.ponder_halt.weight)
+            nn.init.constant_(self.ponder_halt.bias, 1.0)
+        else:
+            self.ponder_norm = self.ponder_proj = self.ponder_halt = None
+
+        if isinstance(modality_cfg, dict):
+            self.modality = UniversalInputAdapter(UniversalModalityConfig(d_model=width, **modality_cfg))
+        elif isinstance(modality_cfg, UniversalModalityConfig):
+            self.modality = UniversalInputAdapter(replace(modality_cfg, d_model=width))
+        else:
+            self.modality = None
+
         self.final = RMSNorm(width, eps=rms_norm_eps)
         self.vision = None
         if vision:
@@ -212,10 +552,18 @@ class SHRFDecoder(nn.Module):
             self.image_positions = nn.Parameter(torch.empty(64, width))
             nn.init.normal_(self.image_positions, std=width**-0.5)
 
+    def set_fast_mode(self, enabled: bool = True) -> None:
+        """Toggle strict per-token host sync checks across the decoder and all layers."""
+        self.strict_checks = not enabled
+        for block in self.blocks:
+            if hasattr(block.mem, "cfg") and hasattr(block.mem.cfg, "strict_checks"):
+                block.mem.cfg.strict_checks = not enabled
+
     @staticmethod
-    def _train_block(block, hidden, write_weight, valid_mask):
-        hidden, _ = block(hidden, write_weight=write_weight, valid_mask=valid_mask)
-        return hidden, block.mem.last_aux
+    def _train_block(block, hidden, write_weight, valid_mask, fast):
+        with fast_mode(fast):
+            hidden, _ = block(hidden, write_weight=write_weight, valid_mask=valid_mask)
+            return hidden, getattr(block, "last_aux", block.mem.last_aux)
 
     @staticmethod
     def _expanded_mlp_keys(layers):
@@ -276,9 +624,13 @@ class SHRFDecoder(nn.Module):
                 local = block.local
                 history = self.embed.weight.new_zeros((batch_size, local.lags, local.reduce.out_features))
                 states.append((mem, history))
-        self._bind_cache(states)
-        episodic = (EpisodicTier(self.episodic_capacity, revisions_per_key=self.episodic_revisions)
-                    if self.episodic_capacity is not None else None)
+        if self.strict_checks:
+            self._bind_cache(states)
+        ep_cap = self.episodic_capacity
+        if ep_cap is None and self.episodic_bridge is not None:
+            ep_cap = 1024
+        episodic = (EpisodicTier(ep_cap, revisions_per_key=self.episodic_revisions)
+                    if ep_cap is not None else None)
         return RecurrentCache(states, episodic=episodic)
 
     def _ensure_episodic(self, cache: RecurrentCache) -> EpisodicTier:
@@ -314,29 +666,54 @@ class SHRFDecoder(nn.Module):
         return _snapshot.restore(self, checkpoint)
 
     @torch.inference_mode()
-    def prefill(self, ids, states=None, *, valid_mask=None, write_weight=None, pixels=None, chunk_size=None):
+    def prefill(self, ids=None, states=None, *, valid_mask=None, write_weight=None,
+                pixels=None, audio=None, actions=None, rewards=None, dones=None,
+                obs_embeds=None, chunk_size=None, inputs_embeds=None):
         """Stream a prompt in bounded chunks and return each row's last valid logits."""
-        if ids.ndim != 2 or ids.shape[1] == 0:
+        if (ids is None) == (inputs_embeds is None):
+            raise ValueError("Provide exactly one of ids or inputs_embeds")
+        seq = inputs_embeds if ids is None else ids
+        if ids is not None and (ids.ndim != 2 or ids.shape[1] == 0):
             raise ValueError("Expected a nonempty prompt with shape [batch, time]")
+        if inputs_embeds is not None and (inputs_embeds.ndim != 3 or inputs_embeds.shape[1] == 0):
+            raise ValueError("Expected nonempty inputs_embeds with shape [batch, time, width]")
         if chunk_size is None:
             chunk_size = self.context
         if type(chunk_size) is not int or chunk_size < 1:
             raise ValueError("chunk_size must be a positive integer")
-        mask = normalize_mask(valid_mask, ids.shape, ids.device)
-        if write_weight is not None and write_weight.shape != ids.shape:
-            raise ValueError("Expected write_weight with the same shape as ids")
+        mask = normalize_mask(valid_mask, seq.shape[:2], seq.device)
+        if write_weight is not None and write_weight.shape != seq.shape[:2]:
+            raise ValueError("Expected write_weight with the same [batch, time] shape")
         caller_cache = states if isinstance(states, RecurrentCache) else None
         if caller_cache is not None:
             states = list(states)
-        with stream_transaction() if states is not None else nullcontext():
+        elif self.episodic_bridge is not None or self.episodic_capacity is not None:
+            caller_cache = self.new_cache(seq.shape[0])
+            states = list(caller_cache)
+        strict = self.strict_checks and not is_fast_mode()
+        with (stream_transaction() if (states is not None and strict) else nullcontext()) as transaction:
+            if caller_cache is not None and transaction is not None:
+                transaction.watch_cache(caller_cache)
             logits = None
-            for start in range(0, ids.shape[1], chunk_size):
+            for start in range(0, seq.shape[1], chunk_size):
                 end = start + chunk_size
                 valid = None if mask is None else mask[:, start:end]
                 weight = None if write_weight is None else write_weight[:, start:end]
-                current, states, _ = self(ids[:, start:end], states, valid_mask=valid,
-                                          write_weight=weight, pixels=pixels if start == 0 else None,
-                                          return_last_logits=True)
+                chunk_ids = None if ids is None else ids[:, start:end]
+                chunk_emb = None if inputs_embeds is None else inputs_embeds[:, start:end]
+                current, states, _ = self(
+                    chunk_ids, caller_cache if caller_cache is not None else states,
+                    valid_mask=valid, write_weight=weight,
+                    pixels=pixels if start == 0 else None,
+                    audio=audio if start == 0 else None,
+                    actions=actions if start == 0 else None,
+                    rewards=rewards if start == 0 else None,
+                    dones=dones if start == 0 else None,
+                    obs_embeds=obs_embeds if start == 0 else None,
+                    return_last_logits=True, inputs_embeds=chunk_emb,
+                )
+                if caller_cache is not None:
+                    states = list(caller_cache)
                 if logits is None or valid is None:
                     logits = current
                 else:
@@ -344,8 +721,11 @@ class SHRFDecoder(nn.Module):
         if caller_cache is not None:
             caller_cache.states[:] = states
             return logits, caller_cache
-        episodic = (EpisodicTier(self.episodic_capacity, revisions_per_key=self.episodic_revisions)
-                    if self.episodic_capacity is not None else None)
+        ep_cap = self.episodic_capacity if self.episodic_capacity is not None else (
+            1024 if self.episodic_bridge is not None else None
+        )
+        episodic = (EpisodicTier(ep_cap, revisions_per_key=self.episodic_revisions)
+                    if ep_cap is not None else None)
         return logits, RecurrentCache(states, episodic=episodic)
 
     def load_wider_ffn(self, weights):
@@ -414,16 +794,55 @@ class SHRFDecoder(nn.Module):
                 new_head.weight[:keep].copy_(self.lm_head.weight[:keep])
             self.lm_head = new_head
 
-    def forward(self, ids, states=None, *, write_weight=None, valid_mask=None,
-                checkpoint_blocks=False, pixels=None, logits_to_keep=None,
-                return_last_logits=False, return_hidden=False):
-        if ids.ndim != 2:
-            raise ValueError("Expected ids with shape [batch, time]")
+    def _apply_ponder(self, hidden: Tensor) -> tuple[Tensor, Tensor]:
+        """Adaptive test-time latent reasoning loop before LM readout with ponder cost."""
+        acc = torch.zeros_like(hidden)
+        remaining = torch.ones((*hidden.shape[:2], 1), device=hidden.device, dtype=hidden.dtype)
+        ponder_cost = hidden.new_zeros((), dtype=torch.float32)
+        cur = hidden
+        for step in range(self.ponder_steps):
+            halt_p = self.ponder_halt(cur).sigmoid()
+            ponder_cost = ponder_cost + remaining.float().mean()
+            if step == self.ponder_steps - 1:
+                weight = remaining
+            else:
+                weight = remaining * halt_p
+            cur = cur + F.silu(self.ponder_proj(self.ponder_norm(cur)))
+            acc = acc + weight * cur
+            remaining = remaining * (1.0 - halt_p)
+            if not torch.is_grad_enabled() and bool((remaining < (1.0 - self.ponder_threshold)).all()):
+                if step < self.ponder_steps - 1:
+                    acc = acc + remaining * cur
+                break
+        return acc, ponder_cost
+
+    def forward(self, ids=None, states=None, *, write_weight=None, valid_mask=None,
+                checkpoint_blocks=False, pixels=None, audio=None, actions=None,
+                rewards=None, dones=None, obs_embeds=None, logits_to_keep=None,
+                return_last_logits=False, return_hidden=False, inputs_embeds=None):
+        if (ids is None) == (inputs_embeds is None):
+            raise ValueError("Provide exactly one of ids or inputs_embeds")
+        if ids is not None:
+            if ids.ndim != 2:
+                raise ValueError("Expected ids with shape [batch, time]")
+            batch_size, seq_len = ids.shape
+            seq_device = ids.device
+            hidden = self.embed(ids)
+            if self.modality is not None:
+                hidden = self.modality._tag_modality(hidden, 0)
+        else:
+            if inputs_embeds.ndim != 3 or inputs_embeds.shape[-1] != self.embed.weight.shape[1]:
+                raise ValueError("Expected inputs_embeds with shape [batch, time, width]")
+            batch_size, seq_len, _ = inputs_embeds.shape
+            seq_device = inputs_embeds.device
+            hidden = inputs_embeds
+
+        strict = self.strict_checks and not is_fast_mode()
         if checkpoint_blocks and states is not None:
             raise ValueError("Checkpointed training requires fresh state for each sequence")
         if states is not None and len(states) != len(self.blocks):
             raise ValueError("Expected one recurrent state per decoder block")
-        if states is not None:
+        if states is not None and strict:
             self._check_cache_binding(states)
         if return_last_logits:
             if logits_to_keep is not None:
@@ -431,16 +850,37 @@ class SHRFDecoder(nn.Module):
             logits_to_keep = 1
         if logits_to_keep is not None and (not isinstance(logits_to_keep, int) or logits_to_keep < 0):
             raise ValueError("logits_to_keep must be a non-negative integer")
-        if write_weight is not None and write_weight.shape != ids.shape:
+        if write_weight is not None and write_weight.shape != (batch_size, seq_len):
             raise ValueError("Expected write_weight with the same [batch, time] shape as ids")
-        text_mask = valid_mask = normalize_mask(valid_mask, ids.shape, ids.device)
-        hidden = self.embed(ids)
-        prefix_length = 0
+        text_mask = valid_mask = normalize_mask(valid_mask, (batch_size, seq_len), seq_device)
+
+        prefix_parts: list[Tensor] = []
         if pixels is not None:
-            if self.vision is None or states is not None or pixels.shape != (ids.shape[0], 3, 128, 128):
-                raise ValueError("Expected a fresh vision prefill with pixels [batch, 3, 128, 128]")
-            prefix = self.vision(pixels).flatten(2).transpose(1, 2)
-            prefix = prefix + self.image_positions.to(prefix.dtype)
+            if states is not None:
+                raise ValueError("Expected a fresh vision prefill without existing recurrent state")
+            if self.vision is not None:
+                if pixels.shape != (batch_size, 3, 128, 128):
+                    raise ValueError("Expected a fresh vision prefill with pixels [batch, 3, 128, 128]")
+                prefix = self.vision(pixels).flatten(2).transpose(1, 2)
+                prefix_parts.append(prefix + self.image_positions.to(prefix.dtype))
+            elif self.modality is not None:
+                if pixels.shape[0] != batch_size:
+                    raise ValueError("Expected pixels batch size to match inputs")
+                prefix_parts.append(self.modality.encode_vision(pixels))
+            else:
+                raise ValueError("Vision inputs require vision=True or modality_cfg")
+        if audio is not None:
+            if self.modality is None or states is not None or audio.shape[0] != batch_size:
+                raise ValueError("Audio inputs require modality_cfg and a fresh stream")
+            prefix_parts.append(self.modality.encode_audio(audio))
+        if actions is not None:
+            if self.modality is None or states is not None or obs_embeds is None:
+                raise ValueError("Action transitions require modality_cfg, obs_embeds, and a fresh stream")
+            prefix_parts.append(self.modality.encode_transition(obs_embeds, actions, rewards=rewards, dones=dones))
+
+        prefix_length = 0
+        if prefix_parts:
+            prefix = torch.cat(prefix_parts, dim=1) if len(prefix_parts) > 1 else prefix_parts[0]
             prefix_length = prefix.shape[1]
             hidden = torch.cat((prefix.to(hidden.dtype), hidden), dim=1)
             if write_weight is not None:
@@ -449,17 +889,33 @@ class SHRFDecoder(nn.Module):
                 valid_mask = F.pad(valid_mask, (prefix_length, 0), value=True)
         aux = hidden.new_zeros(())
         next_states = None if checkpoint_blocks else []
-        with stream_transaction():
+        cache_obj = states if isinstance(states, RecurrentCache) else None
+        ep_tier = cache_obj.episodic if cache_obj is not None else None
+        with (stream_transaction() if strict else nullcontext()) as transaction:
+            if cache_obj is not None and transaction is not None:
+                transaction.watch_cache(cache_obj)
             for index, block in enumerate(self.blocks):
                 if checkpoint_blocks:
                     hidden, balance = checkpoint(self._train_block, block, hidden, write_weight,
-                                                 valid_mask, use_reentrant=False)
+                                                 valid_mask, is_fast_mode(), use_reentrant=False)
                 else:
                     hidden, state = block(hidden, None if states is None else states[index],
                                           write_weight=write_weight, valid_mask=valid_mask)
-                    balance = block.mem.last_aux
+                    balance = getattr(block, "last_aux", block.mem.last_aux)
                     next_states.append(state)
                 aux = aux + balance
+            if self.episodic_bridge is not None:
+                hidden = self.episodic_bridge(
+                    hidden, ep_tier, valid_mask=valid_mask,
+                    write_back=(cache_obj is not None and not torch.is_grad_enabled()),
+                    cache=cache_obj,
+                    episodic_capacity=self.episodic_capacity or 1024,
+                    episodic_revisions=self.episodic_revisions,
+                )
+            if self.ponder_halt is not None:
+                hidden, ponder_cost = self._apply_ponder(hidden)
+                if self.ponder_aux_weight > 0.0:
+                    aux = aux + self.ponder_aux_weight * ponder_cost * len(self.blocks)
             text_hidden = hidden[:, prefix_length:]
             if logits_to_keep is not None:
                 keep = min(logits_to_keep, text_hidden.shape[1])
@@ -474,15 +930,15 @@ class SHRFDecoder(nn.Module):
                     gather = indices.clamp_min(0)[..., None].expand(-1, -1, text_hidden.shape[-1])
                     text_hidden = text_hidden.gather(1, gather).masked_fill(indices[..., None] < 0, 0)
             if return_hidden:
-                if not bool(torch.isfinite(text_hidden).all()):
+                if strict and not bool(torch.isfinite(text_hidden).all()):
                     raise ValueError("SHRF decoder produced non-finite hidden states")
                 logits = text_hidden
             else:
                 logits = F.linear(self.final(text_hidden), self._output_weight())
-                if not bool(torch.isfinite(logits).all()):
+                if strict and not bool(torch.isfinite(logits).all()):
                     raise ValueError("SHRF decoder produced non-finite logits")
         if isinstance(states, RecurrentCache):
             states.states[:] = next_states
-        if next_states is not None:
+        if next_states is not None and strict:
             self._bind_cache(next_states)
         return logits, next_states, aux / len(self.blocks)

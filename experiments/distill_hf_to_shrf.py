@@ -1,0 +1,118 @@
+"""Convert and 3-stage MOHAWK/RADLADS distill an exact HF teacher into an O(1)-memory SHRF hybrid."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+
+import torch
+
+from shrf import (
+    SHRFForCausalLM,
+    SHRFUniversalConfig,
+    UniversalTokenizer,
+    distill_cross_architecture,
+    transplant_hf_weights,
+)
+from shrf.distill import DistillationConfig
+from shrf.hf import _load_state_dict
+
+
+def _build_calibration_batches(
+    tokenizer: UniversalTokenizer,
+    texts: list[str],
+    seq_len: int,
+    batch_size: int,
+    device: str,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    pad_id = 0 if tokenizer.pad_token_id is None else int(tokenizer.pad_token_id)
+    token_rows: list[list[int]] = []
+    for text in texts:
+        ids = tokenizer.encode(text, add_bos=tokenizer.bos_token_id is not None)
+        if not ids:
+            continue
+        for start in range(0, len(ids), seq_len):
+            chunk = ids[start : start + seq_len]
+            if len(chunk) >= 4:
+                token_rows.append(chunk)
+    if not token_rows:
+        raise ValueError("No valid calibration sequences produced")
+
+    batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for start in range(0, len(token_rows), batch_size):
+        group = token_rows[start : start + batch_size]
+        max_len = max(len(r) for r in group)
+        x = torch.full((len(group), max_len), pad_id, dtype=torch.long, device=device)
+        m = torch.zeros((len(group), max_len), dtype=torch.bool, device=device)
+        for i, r in enumerate(group):
+            x[i, : len(r)] = torch.tensor(r, dtype=torch.long, device=device)
+            m[i, : len(r)] = True
+        batches.append((x, m))
+    return batches
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--teacher", type=Path, required=True, help="Exact SHRF/HF teacher directory (from import_hf_model --layer-types auto)")
+    parser.add_argument("--output", type=Path, required=True, help="Output distilled SHRF model directory")
+    parser.add_argument("--target-layers", default="omega_hybrid", help="omega_hybrid (replace GQA only) or omega (replace all)")
+    parser.add_argument("--corpus-file", type=Path, default=None, help="Optional UTF-8 text/jsonl file for calibration")
+    parser.add_argument("--seq-len", type=int, default=128)
+    parser.add_argument("--batch-size", type=int, default=2)
+    parser.add_argument("--stage1-steps", type=int, default=40)
+    parser.add_argument("--stage2-steps", type=int, default=40)
+    parser.add_argument("--stage3-steps", type=int, default=40)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--dtype", choices=("float32", "bfloat16"), default="float32")
+    args = parser.parse_args()
+
+    dtype = getattr(torch, args.dtype)
+    teacher = SHRFForCausalLM.from_pretrained(args.teacher, map_location=args.device, dtype=dtype).eval()
+    tokenizer = UniversalTokenizer.from_pretrained(args.teacher)
+
+    t_cfg_dict = teacher.config.to_dict()
+    if args.target_layers == "omega_hybrid":
+        new_types = ["omega" if t == "gqa" else t for t in teacher.model.layer_types]
+    elif args.target_layers == "omega":
+        new_types = ["omega"] * len(teacher.model.layer_types)
+    else:
+        raise ValueError("Unsupported --target-layers (use 'omega_hybrid' or 'omega')")
+
+    s_cfg = SHRFUniversalConfig.from_dict({**t_cfg_dict, "layer_types": new_types})
+    if s_cfg.hidden_size >= 512 and not s_cfg.delta_config:
+        s_cfg.delta_config = {
+            "sem_heads": max(4, s_cfg.hidden_size // 256),
+            "assoc_heads": 2,
+            "assoc_slots": 4,
+            "r_key": 64,
+            "d_value": 64,
+            "use_output_gate": True,
+        }
+    student = SHRFForCausalLM(s_cfg, dtype=dtype).to(args.device)
+    teacher_sd = _load_state_dict(args.teacher, map_location="cpu")
+    report = transplant_hf_weights(student, teacher_sd, warmstart_delta=True)
+
+    if args.corpus_file is not None and args.corpus_file.is_file():
+        texts = [ln for ln in args.corpus_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    else:
+        texts = [
+            "Explain step by step how linear attention with delta updates preserves associative memory in O(1) state.",
+            "Write a clean Python function to compute the greatest common divisor using Euclid's algorithm.",
+        ]
+    batches = _build_calibration_batches(tokenizer, texts, args.seq_len, args.batch_size, args.device)
+    cfg = DistillationConfig(
+        stage1_steps=args.stage1_steps,
+        stage2_steps=args.stage2_steps,
+        stage3_steps=args.stage3_steps,
+    )
+    metrics = distill_cross_architecture(teacher, student, batches, cfg)
+    student.save_pretrained(args.output)
+    (args.output / "distill_report.json").write_text(
+        json.dumps({"transplant": report, "distillation": metrics}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(json.dumps({"transplant": report["warmstarted_delta_layers"], "distillation": metrics}, indent=2))
+
+
+if __name__ == "__main__":
+    main()
