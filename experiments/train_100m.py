@@ -18,7 +18,8 @@ from uuid import uuid4
 import torch
 from torch.nn import functional as F
 
-from shrf.decoder import SHRFDecoder
+from shrf.decoder import SHRFDecoder, chunked_cross_entropy
+from shrf.integration import optimizer_param_groups
 
 from .chartqa import chart_equal
 from .corpus_100m import SOURCE_WEIGHTS
@@ -31,10 +32,171 @@ from .run_lock import training_lock
 
 def corpus_digest(path):
     digest = hashlib.sha256()
+    if path.is_dir():
+        for shard in sorted(p for p in path.rglob("*") if p.is_file()):
+            rel = shard.relative_to(path).as_posix().encode("utf-8")
+            stat = shard.stat()
+            digest.update(rel + f":{stat.st_size}:{stat.st_mtime_ns}\n".encode("utf-8"))
+        return digest.hexdigest()
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+class StreamingCorpus:
+    """Bounded-memory resumable & DDP-shard-partitioned reader over JSONL / .jsonl.gz shards."""
+
+    def __init__(self, path: Path, *, rank: int = 0, world_size: int = 1,
+                 buffer_size: int = 1024, seed: int = 42):
+        self.path = path
+        self.rank = rank
+        self.world_size = max(1, world_size)
+        self.buffer_size = max(1, buffer_size)
+        self.seed = seed
+        self.rng = random.Random(seed + rank)
+        if path.is_dir():
+            meta_file = path / "metadata.json"
+            if not meta_file.is_file():
+                raise FileNotFoundError(f"Streaming corpus directory {path} requires metadata.json")
+            meta_doc = json.loads(meta_file.read_text(encoding="utf-8"))
+            self.metadata = meta_doc["metadata"]
+            self.words = meta_doc["words"]
+            self.validation = meta_doc.get("validation", {})
+            self.shards = sorted(
+                p for p in path.rglob("*")
+                if p.is_file() and (p.name.endswith(".jsonl") or p.name.endswith(".jsonl.gz"))
+            )
+            if not self.shards:
+                raise ValueError(f"No .jsonl or .jsonl.gz shards found in {path}")
+        else:
+            self.shards = [path]
+            meta_sidecar = path.with_suffix(".meta.json")
+            if meta_sidecar.is_file():
+                meta_doc = json.loads(meta_sidecar.read_text(encoding="utf-8"))
+                self.metadata = meta_doc["metadata"]
+                self.words = meta_doc["words"]
+                self.validation = meta_doc.get("validation", {})
+            else:
+                raise FileNotFoundError(f"Streaming file {path} requires sidecar {meta_sidecar}")
+        self._epoch = 0
+        self._shard_idx = 0
+        self._line_in_shard = 0
+        self._global_line = 0
+        self._reservoir: list = []
+        self._draining = False
+        self._epoch_shards: list[Path] = []
+        self._shard_partitioned = len(self.shards) >= self.world_size
+        self._fh = None
+        self._prepare_epoch(0)
+
+    def _open_shard(self, shard: Path):
+        if shard.name.endswith(".gz"):
+            return gzip.open(shard, "rt", encoding="utf-8")
+        return shard.open("rt", encoding="utf-8")
+
+    def close(self):
+        if self._fh is not None:
+            self._fh.close()
+            self._fh = None
+
+    def _prepare_epoch(self, epoch: int):
+        self.close()
+        shard_order = list(self.shards)
+        random.Random(self.seed + epoch).shuffle(shard_order)
+        self._epoch = epoch
+        self._shard_partitioned = len(shard_order) >= self.world_size
+        self._epoch_shards = (
+            shard_order[self.rank :: self.world_size] if self._shard_partitioned else shard_order
+        )
+        self._shard_idx = 0
+        self._line_in_shard = 0
+        self._global_line = 0
+        self._draining = False
+
+    def _open_current_shard(self):
+        while self._fh is None:
+            if self._shard_idx >= len(self._epoch_shards):
+                return False
+            self._fh = self._open_shard(self._epoch_shards[self._shard_idx])
+            if self._line_in_shard > 0:
+                skipped = 0
+                for raw_line in self._fh:
+                    if raw_line.strip():
+                        skipped += 1
+                        if skipped >= self._line_in_shard:
+                            break
+                if skipped < self._line_in_shard:
+                    self.close()
+                    self._shard_idx += 1
+                    self._line_in_shard = 0
+                    continue
+        return True
+
+    def _pop_random(self):
+        pick = self.rng.randrange(len(self._reservoir))
+        self._reservoir[pick], self._reservoir[-1] = self._reservoir[-1], self._reservoir[pick]
+        return self._reservoir.pop()
+
+    def _next_item(self):
+        while True:
+            if self._draining:
+                if self._reservoir:
+                    return self._pop_random()
+                self._prepare_epoch(self._epoch + 1)
+                continue
+            if not self._open_current_shard():
+                self._draining = True
+                continue
+            raw_line = self._fh.readline()
+            if not raw_line:
+                self.close()
+                self._shard_idx += 1
+                self._line_in_shard = 0
+                continue
+            line = raw_line.strip()
+            if not line:
+                continue
+            self._line_in_shard += 1
+            take = self._shard_partitioned or (self._global_line % self.world_size == self.rank)
+            self._global_line += 1
+            if not take:
+                continue
+            rec = json.loads(line)
+            row = rec["row"] if isinstance(rec, dict) and "row" in rec else rec
+            src = rec.get("source", "stream") if isinstance(rec, dict) else "stream"
+            self._reservoir.append((src, row))
+            if len(self._reservoir) >= self.buffer_size:
+                return self._pop_random()
+
+    def state_dict(self) -> dict:
+        return {
+            "epoch": self._epoch,
+            "shard_idx": self._shard_idx,
+            "line_in_shard": self._line_in_shard,
+            "global_line": self._global_line,
+            "draining": self._draining,
+            "reservoir": [list(item) for item in self._reservoir],
+            "rng": self.rng.getstate(),
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        self._prepare_epoch(int(state["epoch"]))
+        self._shard_idx = int(state["shard_idx"])
+        self._line_in_shard = int(state["line_in_shard"])
+        self._global_line = int(state.get("global_line", 0))
+        self._draining = bool(state.get("draining", False))
+        self._reservoir = [(item[0], item[1]) for item in state.get("reservoir", ())]
+        if "rng" in state:
+            self.rng.setstate(state["rng"])
+
+    def next_rows(self, count: int) -> tuple[list[str], list]:
+        sources, rows = [], []
+        for _ in range(count):
+            src, row = self._next_item()
+            sources.append(src)
+            rows.append(row)
+        return sources, rows
 
 
 def batch_loss(model, rows, device, amp, *, training, dtype=torch.float16):
@@ -42,28 +204,60 @@ def batch_loss(model, rows, device, amp, *, training, dtype=torch.float16):
     if len(rows[0]) == 4:
         pixels = torch.stack([image_tensor(Path(row[3])) for row in rows]).to(device)
     ids, labels, weights, valid = make_batch([row[:3] for row in rows], device)
+    base_model = getattr(model, "module", model)
+    use_chunked = hasattr(type(base_model), "compute_loss") and hasattr(base_model, "final") and hasattr(base_model, "_output_weight")
     with torch.autocast(device.type, dtype=dtype, enabled=amp):
-        logits, _, aux = model(ids, valid_mask=valid.to(torch.bool), checkpoint_blocks=training, pixels=pixels)
+        if use_chunked:
+            hidden, _, aux = model(
+                ids, valid_mask=valid.to(torch.bool), checkpoint_blocks=training,
+                pixels=pixels, return_hidden=True,
+            )
+            normed = base_model.final(hidden)
+        else:
+            logits, _, aux = model(
+                ids, valid_mask=valid.to(torch.bool), checkpoint_blocks=training, pixels=pixels,
+            )
+    if use_chunked:
+        out_w = base_model._output_weight()
+        if training:
+            # Return the unnormalized weighted sum so accumulation can share one denominator.
+            return chunked_cross_entropy(
+                normed, out_w, labels, ignore_index=IGNORE, token_weights=weights, reduction="sum",
+            ), aux
+        total_nll = chunked_cross_entropy(normed, out_w, labels, ignore_index=IGNORE, reduction="sum")
+        return float(total_nll.item()), int(labels.ne(IGNORE).sum().item())
     nll = F.cross_entropy(logits.float().flatten(0, 1), labels.flatten(),
                           ignore_index=IGNORE, reduction="none")
     if training:
-        # Return the unnormalized weighted sum so accumulation can share one denominator.
         return (nll * weights.flatten()).sum(), aux
     return nll.sum().item(), int(labels.ne(IGNORE).sum().item())
 
 
-def backward_microbatches(model, batches, device, amp, scaler, weight_sum, dtype):
+def backward_microbatches(model, batches, device, amp, scaler, weight_sum, dtype,
+                          *, distributed=False):
     """Accumulate token loss globally while retaining the legacy mean auxiliary loss."""
+    from contextlib import nullcontext
+
     numerators, auxiliary = [], []
-    for rows in batches:
-        numerator, aux = batch_loss(model, rows, device, amp, training=True, dtype=dtype)
-        loss = numerator / weight_sum + aux / len(batches)
-        if not torch.isfinite(loss):
-            raise FloatingPointError("Training loss is non-finite")
-        scaler.scale(loss).backward()
+    n_micro = len(batches)
+    denom = float(weight_sum)
+    if distributed and torch.distributed.is_initialized():
+        w_t = torch.tensor([denom], device=device, dtype=torch.float64)
+        torch.distributed.all_reduce(w_t, op=torch.distributed.ReduceOp.SUM)
+        world = torch.distributed.get_world_size()
+        # DDP averages per-rank gradients by 1/world, so divide by (global_weight / world).
+        denom = float(w_t.item()) / world
+    for idx, rows in enumerate(batches):
+        sync_ctx = model.no_sync() if (distributed and idx + 1 < n_micro and hasattr(model, "no_sync")) else nullcontext()
+        with sync_ctx:
+            numerator, aux = batch_loss(model, rows, device, amp, training=True, dtype=dtype)
+            loss = numerator / max(denom, 1e-8) + aux / n_micro
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Training loss is non-finite")
+            scaler.scale(loss).backward()
         numerators.append(numerator.detach())
         auxiliary.append(aux.detach())
-    return torch.stack(numerators).sum().item() / weight_sum + torch.stack(auxiliary).mean().item()
+    return torch.stack(numerators).sum().item() / max(denom, 1e-8) + torch.stack(auxiliary).mean().item()
 
 
 def precision_settings(args, device):
@@ -193,21 +387,25 @@ def publish_best_checkpoint(output, report):
     raise RuntimeError(f"Best inference weights for committed step {best['step']} are unavailable")
 
 
-def save_checkpoint(args, model, optimizer, scaler, scheduler, rng, metadata, report, words, step, unique):
+def save_checkpoint(args, model, optimizer, scaler, scheduler, rng, metadata, report, words, step, unique,
+                    *, stream_state=None):
     weights = model.state_dict()
     latest = args.output/"training.pt"
     if latest.exists():
         copy_training_checkpoint(latest, args.output/"training.previous.pt")
+    payload = {
+        "format": "shrf-100m-training-1", "step": step, "model": weights,
+        "optimizer": optimizer.state_dict(), "scaler": scaler.state_dict(),
+        "scheduler": scheduler.state_dict() if scheduler is not None else None,
+        "rng": rng.getstate(), "metadata": metadata, "report": report,
+        "torch_rng": torch.get_rng_state(),
+        "cuda_rng": torch.cuda.get_rng_state() if args.device == "cuda" else None,
+        "unique": {source: sorted(indices) for source, indices in unique.items()},
+    }
+    if stream_state is not None:
+        payload["stream_state"] = stream_state
     with atomic_write(latest) as path:
-        torch.save({
-            "format": "shrf-100m-training-1", "step": step, "model": weights,
-            "optimizer": optimizer.state_dict(), "scaler": scaler.state_dict(),
-            "scheduler": scheduler.state_dict() if scheduler is not None else None,
-            "rng": rng.getstate(), "metadata": metadata, "report": report,
-            "torch_rng": torch.get_rng_state(),
-            "cuda_rng": torch.cuda.get_rng_state() if args.device == "cuda" else None,
-            "unique": {source: sorted(indices) for source, indices in unique.items()},
-        }, path)
+        torch.save(payload, path)
     if step == args.steps:
         export_weights(
             args.output/"model.pt", weights, metadata, words, step,
@@ -352,23 +550,69 @@ def recover_training_checkpoint(path, args, metadata, model, optimizer, scaler, 
 
 
 def train(args):
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    distributed = world_size > 1 and torch.distributed.is_available()
     args.output.mkdir(parents=True, exist_ok=True)
-    with training_lock(args.output):
-        _train(args)
+    if distributed and not torch.distributed.is_initialized():
+        if os.name == "nt":
+            os.environ.setdefault("USE_LIBUV", "0")
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        backend = "nccl" if (args.device == "cuda" and torch.cuda.is_available() and os.name != "nt") else "gloo"
+        if args.device == "cuda" and torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+        torch.distributed.init_process_group(backend=backend)
+    try:
+        if rank == 0:
+            with training_lock(args.output):
+                _train(args)
+        else:
+            _train(args)
+    finally:
+        if distributed and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
 
 
 def _train(args):
-    device = torch.device(args.device)
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    distributed = world_size > 1 and torch.distributed.is_initialized()
+    is_main = rank == 0
+    device = torch.device(f"cuda:{local_rank}" if (distributed and args.device == "cuda") else args.device)
     if device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA was requested but is unavailable")
     amp, autocast_dtype = precision_settings(args, device)
     resume_path = args.output/"training.pt"
-    if not args.resume and (has_training_checkpoint(args.output) or (args.output/"model.pt").exists()):
+    if is_main and not args.resume and (has_training_checkpoint(args.output) or (args.output/"model.pt").exists()):
         raise ValueError("Output already contains a checkpoint. Use --resume or another directory")
-    torch.manual_seed(args.seed)
-    rng = random.Random(args.seed)
-    with gzip.open(args.corpus, "rt", encoding="utf-8") as stream:
-        corpus = json.load(stream)
+    if distributed:
+        torch.distributed.barrier()
+    torch.manual_seed(args.seed + rank)
+    rng = random.Random(args.seed + rank)
+    use_streaming = (
+        getattr(args, "streaming", False)
+        or args.corpus.is_dir()
+        or str(args.corpus).endswith((".jsonl", ".jsonl.gz"))
+    )
+    stream_ds = None
+    if use_streaming:
+        stream_ds = StreamingCorpus(
+            args.corpus,
+            rank=rank,
+            world_size=world_size,
+            buffer_size=max(1, int(getattr(args, "stream_buffer", 1024))),
+            seed=args.seed,
+        )
+        corpus = {
+            "metadata": stream_ds.metadata,
+            "words": stream_ds.words,
+            "validation": stream_ds.validation,
+            "train": {},
+        }
+    else:
+        with gzip.open(args.corpus, "rt", encoding="utf-8") as stream:
+            corpus = json.load(stream)
     validation = {source: rows for source, rows in validation_for_selection(
         corpus, args.benchmark_external).items() if rows}
     if args.benchmark_external and not validation:
@@ -450,10 +694,16 @@ def _train(args):
         del parent
     if device.type == "cuda":
         metadata["gpu"] = torch.cuda.get_device_name(device)
-    model.to(device)
+    raw_model = model
+    raw_model.to(device)
+    if distributed:
+        model = torch.nn.parallel.DistributedDataParallel(
+            raw_model, device_ids=[local_rank] if device.type == "cuda" else None,
+        )
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
-    optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=.1,
-                                  fused=device.type == "cuda")
+    optimizer = torch.optim.AdamW(
+        optimizer_param_groups(raw_model, 0.1), lr=args.lr, fused=device.type == "cuda",
+    )
     scaler = torch.amp.GradScaler(device.type, enabled=amp and not args.bf16, init_scale=1024.)
     scheduler = make_scheduler(args, optimizer)
     if not args.resume:
@@ -463,10 +713,10 @@ def _train(args):
     first_step = 1
     if args.resume:
         resume_path, saved, metadata, unique = recover_training_checkpoint(
-            resume_path, args, metadata, model, optimizer, scaler, scheduler,
+            resume_path, args, metadata, raw_model, optimizer, scaler, scheduler,
         )
         first_step = saved["step"]+1
-        model.load_state_dict(saved["model"])
+        raw_model.load_state_dict(saved["model"])
         if scheduler is not None:
             saved_scheduler = saved["scheduler"]
             if args.lr_schedule == "cosine":
@@ -480,13 +730,18 @@ def _train(args):
             if saved["cuda_rng"] is not None:
                 torch.cuda.set_rng_state(saved["cuda_rng"], device)
         report = saved["report"]
+        if stream_ds is not None and "stream_state" in saved:
+            stream_ds.load_state_dict(saved["stream_state"])
         del saved
-        if args.benchmark_external:
+        if is_main and args.benchmark_external:
             publish_best_checkpoint(args.output, report)
-        if resume_path.name == "training.previous.pt":
+        if is_main and resume_path.name == "training.previous.pt":
             copy_training_checkpoint(resume_path, args.output/"training.pt")
+        if distributed:
+            torch.distributed.barrier()
 
-    print(json.dumps(metadata), flush=True)
+    if is_main:
+        print(json.dumps(metadata), flush=True)
     tokenizer = (ReasoningTokenizer(corpus["words"])
                  if args.gsm_generation_examples or args.vision else None)
     max_new_tokens = 12 if args.direct_eval else 48
@@ -494,39 +749,44 @@ def _train(args):
         # An empty step range is a valid request to repeat final export and evaluation.
         saved_step = first_step-1
         if saved_step == args.steps:
-            if not args.benchmark_external or "after" not in report:
-                report["after"] = evaluate(model, validation, device, amp, args.eval_examples, autocast_dtype)
-            if not args.benchmark_external:
-                if args.gsm_generation_examples:
-                    report["gsm_generation_after"] = gsm_generation(
-                        model, exam_rows, tokenizer, device, amp, architecture["context"],
-                        args.gsm_generation_examples, max_new_tokens, autocast_dtype,
-                    )
-                if args.vision:
-                    report["chart_generation_after"] = chart_generation(
-                        model, corpus["validation"]["chartqa"], tokenizer, device, amp, architecture["context"],
-                        args.chart_generation_examples, autocast_dtype,
-                    )
-            export_weights(
-                args.output/"model.pt", model.state_dict(), metadata, corpus["words"], saved_step,
-                fp16=not getattr(args, "export_fp32", False),
-            )
-            save_json(args.output/"metrics.json", report)
+            if is_main:
+                if not args.benchmark_external or "after" not in report:
+                    report["after"] = evaluate(raw_model, validation, device, amp, args.eval_examples, autocast_dtype)
+                if not args.benchmark_external:
+                    if args.gsm_generation_examples:
+                        report["gsm_generation_after"] = gsm_generation(
+                            raw_model, exam_rows, tokenizer, device, amp, architecture["context"],
+                            args.gsm_generation_examples, max_new_tokens, autocast_dtype,
+                        )
+                    if args.vision:
+                        report["chart_generation_after"] = chart_generation(
+                            raw_model, corpus["validation"]["chartqa"], tokenizer, device, amp, architecture["context"],
+                            args.chart_generation_examples, autocast_dtype,
+                        )
+                export_weights(
+                    args.output/"model.pt", raw_model.state_dict(), metadata, corpus["words"], saved_step,
+                    fp16=not getattr(args, "export_fp32", False),
+                )
+                save_json(args.output/"metrics.json", report)
+            if distributed:
+                torch.distributed.barrier()
             return
-    if first_step == 1:
-        report["before"] = evaluate(model, validation, device, amp, args.eval_examples, autocast_dtype)
+    if first_step == 1 and is_main:
+        report["before"] = evaluate(raw_model, validation, device, amp, args.eval_examples, autocast_dtype)
         if args.gsm_generation_examples:
             report["gsm_generation_before"] = gsm_generation(
-                model, exam_rows, tokenizer, device, amp, architecture["context"],
+                raw_model, exam_rows, tokenizer, device, amp, architecture["context"],
                 args.gsm_generation_examples, max_new_tokens, autocast_dtype,
             )
         if args.vision and not args.benchmark_external:
             report["chart_generation_before"] = chart_generation(
-                model, corpus["validation"]["chartqa"], tokenizer, device, amp, architecture["context"],
+                raw_model, corpus["validation"]["chartqa"], tokenizer, device, amp, architecture["context"],
                 args.chart_generation_examples, autocast_dtype,
             )
         save_json(args.output/"metrics.json", report)
         print("Baseline validation complete", flush=True)
+    if distributed and first_step == 1:
+        torch.distributed.barrier()
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats()
     started = time.perf_counter()
@@ -535,16 +795,19 @@ def _train(args):
     tokens = Counter(report.get("tokens", {}))
     last_log_tokens = tokens["input"]
     last_log_time = started
-    sources = list(corpus["train"])
-    source_weights = SOURCE_WEIGHTS.copy()
-    if args.gsm_sampling_weight is not None:
-        source_weights["gsm8k"] = args.gsm_sampling_weight
-    weights = [source_weights[source] * (min(1., len(corpus["train"][source])/100)
-                                         if source in {"teacher-math", "original-text"} else 1.)
-               for source in sources]
-    smoke_text = "teacher-math" if "teacher-math" in sources else "gsm8k"
-    smoke_charts = [index for index, row in enumerate(corpus["train"].get("chartqa", ()))
-                    if WORK in row[1]] if args.smoke else []
+    if stream_ds is None:
+        sources = list(corpus["train"])
+        source_weights = SOURCE_WEIGHTS.copy()
+        if args.gsm_sampling_weight is not None:
+            source_weights["gsm8k"] = args.gsm_sampling_weight
+        weights = [source_weights[source] * (min(1., len(corpus["train"][source])/100)
+                                             if source in {"teacher-math", "original-text"} else 1.)
+                   for source in sources]
+        smoke_text = "teacher-math" if "teacher-math" in sources else "gsm8k"
+        smoke_charts = [index for index, row in enumerate(corpus["train"].get("chartqa", ()))
+                        if WORK in row[1]] if args.smoke else []
+    else:
+        sources, weights, smoke_text, smoke_charts = [], [], "", []
     for step in range(first_step, args.steps+1):
         model.train()
         while True:
@@ -552,23 +815,29 @@ def _train(args):
             batch_counts, batch_tokens, batch_unique = Counter(), Counter(), set()
             batches, batch_weight = [], 0.
             for accumulation in range(args.accumulate):
-                # Keep a batch homogeneous so text examples have no dummy image prefix.
-                vision_source = rng.choices(sources, weights, k=1)[0] if args.vision else None
-                if args.smoke and args.vision:
-                    vision_source = "chartqa" if accumulation % 2 == 0 else smoke_text
-                drawn = ([vision_source]*args.microbatch if vision_source
-                         else rng.choices(sources, weights, k=args.microbatch))
-                indices = [rng.choice(smoke_charts) if source == "chartqa" and smoke_charts
-                           else rng.randrange(len(corpus["train"][source])) for source in drawn]
-                rows = [corpus["train"][source][index] for source, index in zip(drawn, indices, strict=True)]
+                if stream_ds is not None:
+                    drawn, rows = stream_ds.next_rows(args.microbatch)
+                    indices = ()
+                else:
+                    # Keep a batch homogeneous so text examples have no dummy image prefix.
+                    vision_source = rng.choices(sources, weights, k=1)[0] if args.vision else None
+                    if args.smoke and args.vision:
+                        vision_source = "chartqa" if accumulation % 2 == 0 else smoke_text
+                    drawn = ([vision_source]*args.microbatch if vision_source
+                             else rng.choices(sources, weights, k=args.microbatch))
+                    indices = [rng.choice(smoke_charts) if source == "chartqa" and smoke_charts
+                               else rng.randrange(len(corpus["train"][source])) for source in drawn]
+                    rows = [corpus["train"][source][index] for source, index in zip(drawn, indices, strict=True)]
                 batches.append(rows)
                 batch_weight += sum(sum(row[2]) for row in rows)
-                batch_unique.update(zip(drawn, indices, strict=True))
+                if indices:
+                    batch_unique.update(zip(drawn, indices, strict=True))
                 batch_tokens["input"] += sum(len(row[0]) for row in rows)
                 batch_tokens["supervised"] += sum(sum(label != IGNORE for label in row[1]) for row in rows)
                 batch_tokens["image_prefix"] += 64 * sum(len(row) == 4 for row in rows)
                 batch_counts.update(drawn)
-            loss = backward_microbatches(model, batches, device, amp, scaler, batch_weight, autocast_dtype)
+            loss = backward_microbatches(model, batches, device, amp, scaler, batch_weight,
+                                         autocast_dtype, distributed=distributed)
             previous_scale = scaler.get_scale()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=not amp or args.bf16)
@@ -577,7 +846,8 @@ def _train(args):
             if scaler.get_scale() >= previous_scale:
                 break
             report["skipped_updates"] += 1
-            print(json.dumps({"event": "amp_overflow", "step": step, "scale": scaler.get_scale()}), flush=True)
+            if is_main:
+                print(json.dumps({"event": "amp_overflow", "step": step, "scale": scaler.get_scale()}), flush=True)
             if scaler.get_scale() < 1.:
                 raise FloatingPointError("AMP repeatedly overflowed. Retry with --fp32 or BF16")
         if scheduler is not None:
@@ -586,7 +856,7 @@ def _train(args):
         tokens.update(batch_tokens)
         for source, index in batch_unique:
             unique.setdefault(source, set()).add(index)
-        if step == 1 or step % args.log_every == 0 or step == args.steps:
+        if is_main and (step == 1 or step % args.log_every == 0 or step == args.steps):
             now = time.perf_counter()
             row = {"step": step, "loss": loss,
                    "seconds": prior_seconds+now-started, "samples": sum(samples.values()),
@@ -597,7 +867,7 @@ def _train(args):
             last_log_tokens, last_log_time = tokens["input"], now
             report["curve"].append(row)
             print(json.dumps(row), flush=True)
-        if step % args.save_every == 0 or step == args.steps:
+        if is_main and (step % args.save_every == 0 or step == args.steps):
             improved = False
             report["samples"] = dict(samples)
             report["tokens"] = dict(tokens)
@@ -606,36 +876,43 @@ def _train(args):
                 report["peak_cuda_allocated_bytes"] = torch.cuda.max_memory_allocated()
                 report["peak_cuda_reserved_bytes"] = torch.cuda.max_memory_reserved()
             if args.benchmark_external:
-                scores = evaluate(model, validation, device, amp, args.eval_examples, autocast_dtype)
+                scores = evaluate(raw_model, validation, device, amp, args.eval_examples, autocast_dtype)
                 nll = sum(row["nll"]*row["target_tokens"] for row in scores.values()) / sum(
                     row["target_tokens"] for row in scores.values())
                 report.setdefault("checkpoints", []).append({"step": step, "validation_nll": nll})
                 if nll < report.get("best_validation", {}).get("nll", math.inf):
                     report["best_validation"] = {"step": step, "nll": nll, "sources": scores}
                     export_weights(
-                        args.output/"best.pending.pt", model.state_dict(), metadata, corpus["words"], step,
+                        args.output/"best.pending.pt", raw_model.state_dict(), metadata, corpus["words"], step,
                         fp16=not getattr(args, "export_fp32", False),
                     )
                     improved = True
                 if step == args.steps:
                     report["after"] = scores
             elif step == args.steps:
-                report["after"] = evaluate(model, validation, device, amp, args.eval_examples, autocast_dtype)
+                report["after"] = evaluate(raw_model, validation, device, amp, args.eval_examples, autocast_dtype)
                 if args.gsm_generation_examples:
                     report["gsm_generation_after"] = gsm_generation(
-                        model, exam_rows, tokenizer, device, amp, architecture["context"],
+                        raw_model, exam_rows, tokenizer, device, amp, architecture["context"],
                         args.gsm_generation_examples, max_new_tokens, autocast_dtype,
                     )
                 if args.vision:
                     report["chart_generation_after"] = chart_generation(
-                        model, corpus["validation"]["chartqa"], tokenizer, device, amp, architecture["context"],
+                        raw_model, corpus["validation"]["chartqa"], tokenizer, device, amp, architecture["context"],
                         args.chart_generation_examples, autocast_dtype,
                     )
-            save_checkpoint(args, model, optimizer, scaler, scheduler, rng, metadata, report,
-                            corpus["words"], step, unique)
+            save_checkpoint(
+                args, raw_model, optimizer, scaler, scheduler, rng, metadata, report,
+                corpus["words"], step, unique,
+                stream_state=stream_ds.state_dict() if stream_ds is not None else None,
+            )
             if improved:
                 publish_best_checkpoint(args.output, report)
             save_json(args.output/"metrics.json", report)
+        if distributed and (step % args.save_every == 0 or step == args.steps):
+            torch.distributed.barrier()
+    if stream_ds is not None:
+        stream_ds.close()
 
 
 def generate(args):
@@ -683,6 +960,10 @@ def main():
                           help="Decoder memory architecture: classic SHRF or dual-mode SHRF-Omega")
     training.add_argument("--export-fp32", action="store_true",
                           help="Export inference checkpoints in full FP32 precision instead of FP16")
+    training.add_argument("--streaming", action="store_true",
+                          help="Stream JSONL/.jsonl.gz shards without loading the full corpus into RAM")
+    training.add_argument("--stream-buffer", type=int, default=1024,
+                          help="Reservoir shuffle buffer size for streaming corpora")
     precision = training.add_mutually_exclusive_group()
     precision.add_argument("--fp32", action="store_true")
     precision.add_argument("--bf16", action="store_true", help="Use BF16 autocast without FP16 loss scaling")

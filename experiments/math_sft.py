@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import time
@@ -16,7 +17,8 @@ import sympy as sp
 import torch
 
 from shrf import SHRFForCausalLM, SHRFUniversalConfig, UniversalTokenizer, fast_mode
-from shrf.decoder import chunked_cross_entropy
+from shrf.decoder import omega_v2_defaults
+from shrf.integration import optimizer_param_groups
 
 X = sp.Symbol("x", real=True)
 Y = sp.Symbol("y", real=True)
@@ -681,18 +683,37 @@ def main():
     parser.add_argument("--mlp-hidden", type=int, default=1408)
     parser.add_argument("--context", type=int, default=224)
     parser.add_argument("--layer-types", default="hybrid_1_1")
+    parser.add_argument("--delta-preset", choices=("legacy", "omega_v2"), default="omega_v2")
     parser.add_argument("--train-examples", type=int, default=30000)
     parser.add_argument("--eval-per-cat", type=int, default=25)
     parser.add_argument("--steps", type=int, default=2400)
     parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--grad-accum", type=int, default=1)
+    parser.add_argument("--save-every", type=int, default=0)
+    parser.add_argument("--resume", action="store_true")
     parser.add_argument("--lr", type=float, default=8e-4)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
-    torch.manual_seed(args.seed)
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    distributed = world_size > 1 and torch.distributed.is_available()
+    if distributed:
+        if os.name == "nt":
+            os.environ.setdefault("USE_LIBUV", "0")
+        backend = "nccl" if (args.device == "cuda" and torch.cuda.is_available() and os.name != "nt") else "gloo"
+        if args.device == "cuda" and torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            args.device = f"cuda:{local_rank}"
+        torch.distributed.init_process_group(backend=backend)
+    is_main = rank == 0
+
+    torch.manual_seed(args.seed + rank)
     tok = build_math_tokenizer()
-    print(f"Math tokenizer vocab_size={tok.vocab_size}", flush=True)
+    if is_main:
+        print(f"Math tokenizer vocab_size={tok.vocab_size}", flush=True)
 
     train_rows, eval_rows = generate_dataset(args.train_examples, args.eval_per_cat, seed=args.seed)
     encoded_train: list[tuple[list[int], list[int]]] = []
@@ -711,6 +732,25 @@ def main():
         json.dump({"train_count": len(encoded_train), "eval": eval_rows, "train_sample": train_rows[:50]}, gz)
 
     layer_spec = _resolve_layer_spec(args.layer_types, args.layers)
+    delta_cfg = (
+        {
+            **omega_v2_defaults(args.width),
+            "sem_heads": 4,
+            "r_key": 16,
+            "d_value": 32,
+            "use_output_gate": True,
+        }
+        if args.delta_preset == "omega_v2"
+        else {
+            "sem_heads": 4,
+            "assoc_heads": 1,
+            "assoc_slots": 4,
+            "r_key": 16,
+            "d_value": 32,
+            "use_rope": True,
+            "use_output_gate": True,
+        }
+    )
     cfg = SHRFUniversalConfig(
         vocab_size=tok.vocab_size,
         hidden_size=args.width,
@@ -726,37 +766,56 @@ def main():
         head_gate=True,
         local_lags=3,
         local_rank=32,
-        delta_config={
-            "sem_heads": 4,
-            "assoc_heads": 1,
-            "assoc_slots": 4,
-            "r_key": 16,
-            "d_value": 32,
-            "use_rope": True,
-            "use_output_gate": True,
-        },
+        delta_config=delta_cfg,
         bos_token_id=tok.bos_token_id,
         eos_token_id=tok.eos_token_id,
         pad_token_id=tok.pad_token_id,
     )
-    model = SHRFForCausalLM(cfg).to(args.device)
-    n_params = sum(p.numel() for p in model.parameters())
+    raw_model = SHRFForCausalLM(cfg).to(args.device)
+    n_params = sum(p.numel() for p in raw_model.parameters())
     assert n_params <= 100_000_000, f"Exceeded 100M cap: {n_params:,}"
-    print(f"Model SHRF-Math params={n_params:,} ({layer_spec}, w={args.width}, L={args.layers})", flush=True)
+    if is_main:
+        print(f"Model SHRF-Math params={n_params:,} ({layer_spec}, w={args.width}, L={args.layers})", flush=True)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.05, betas=(0.9, 0.95))
-    use_amp = args.device == "cuda"
+    model: torch.nn.Module = (
+        torch.nn.parallel.DistributedDataParallel(
+            raw_model, device_ids=[local_rank] if "cuda" in str(args.device) else None,
+        )
+        if distributed else raw_model
+    )
+    opt = torch.optim.AdamW(
+        optimizer_param_groups(raw_model, 0.05), lr=args.lr, betas=(0.9, 0.95),
+    )
+    device_type = torch.device(args.device).type
+    use_amp = device_type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-    rng = random.Random(args.seed + 1)
+    rng = random.Random(args.seed + 1 + rank)
     pad_id = tok.pad_token_id
-
-    t0 = time.perf_counter()
+    accum = max(1, args.grad_accum)
+    ckpt_path = args.output_dir / "training_sft.pt"
+    start_step = 1
     curve: list[dict] = []
     batches: list[list[tuple[list[int], list[int]]]] = []
     b_idx = 0
+    if args.resume and ckpt_path.is_file():
+        saved = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        raw_model.load_state_dict(saved["model"], strict=True)
+        opt.load_state_dict(saved["optimizer"])
+        scaler.load_state_dict(saved["scaler"])
+        rng.setstate(saved["rng"])
+        torch.set_rng_state(saved["torch_rng"])
+        if device_type == "cuda" and saved.get("cuda_rng") is not None:
+            torch.cuda.set_rng_state(saved["cuda_rng"], args.device)
+        if "batches" in saved:
+            batches = saved["batches"]
+            b_idx = int(saved.get("b_idx", 0))
+        start_step = int(saved["step"]) + 1
+        curve = list(saved.get("curve", []))
+
+    t0 = time.perf_counter()
     model.train()
     with fast_mode(True):
-        for step in range(1, args.steps + 1):
+        for step in range(start_step, args.steps + 1):
             # Cosine LR with 5% warmup
             warmup = max(20, int(0.05 * args.steps))
             if step <= warmup:
@@ -767,75 +826,113 @@ def main():
             for pg in opt.param_groups:
                 pg["lr"] = args.lr * lr_scale
 
-            if b_idx >= len(batches):
-                batches = _make_length_bucketed_batches(encoded_train, args.batch_size, rng)
-                b_idx = 0
-            batch_items = batches[b_idx]
-            b_idx += 1
-            max_t = max(len(x[0]) for x in batch_items)
-            ids = torch.full((args.batch_size, max_t), pad_id, dtype=torch.long, device=args.device)
-            labels = torch.full((args.batch_size, max_t), -100, dtype=torch.long, device=args.device)
-            mask = torch.zeros((args.batch_size, max_t), dtype=torch.bool, device=args.device)
-            for b, (x_ids, y_ids) in enumerate(batch_items):
-                L_i = len(x_ids)
-                ids[b, :L_i] = torch.tensor(x_ids, dtype=torch.long, device=args.device)
-                labels[b, :L_i] = torch.tensor(y_ids, dtype=torch.long, device=args.device)
-                mask[b, :L_i] = True
-
             opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=torch.float16, enabled=use_amp):
-                hidden, _, aux = model.model(ids, valid_mask=mask, return_hidden=True)
-                loss = chunked_cross_entropy(
-                    model.model.final(hidden[:, :-1]),
-                    model.model._output_weight(),
-                    labels[:, 1:],
-                    chunk_tokens=512,
+            micro_payloads = []
+            local_valid_toks = 0
+            for _micro in range(accum):
+                if b_idx >= len(batches):
+                    all_batches = _make_length_bucketed_batches(encoded_train, args.batch_size, rng)
+                    batches = all_batches[rank::world_size] if distributed else all_batches
+                    b_idx = 0
+                batch_items = batches[b_idx]
+                b_idx += 1
+                max_t = max(len(x[0]) for x in batch_items)
+                ids = torch.full((args.batch_size, max_t), pad_id, dtype=torch.long, device=args.device)
+                labels = torch.full((args.batch_size, max_t), -100, dtype=torch.long, device=args.device)
+                mask = torch.zeros((args.batch_size, max_t), dtype=torch.bool, device=args.device)
+                for b, (x_ids, y_ids) in enumerate(batch_items):
+                    L_i = len(x_ids)
+                    ids[b, :L_i] = torch.tensor(x_ids, dtype=torch.long, device=args.device)
+                    labels[b, :L_i] = torch.tensor(y_ids, dtype=torch.long, device=args.device)
+                    mask[b, :L_i] = True
+                n_valid = int(((labels[:, 1:] != -100) & mask[:, 1:]).sum().item()) if max_t > 1 else 0
+                local_valid_toks += n_valid
+                micro_payloads.append((ids, labels, mask, n_valid))
+
+            if distributed and torch.distributed.is_initialized():
+                wt_t = torch.tensor([float(local_valid_toks)], device=args.device, dtype=torch.float64)
+                torch.distributed.all_reduce(wt_t, op=torch.distributed.ReduceOp.SUM)
+                denom_toks = max(1.0, float(wt_t.item()) / world_size)
+            else:
+                denom_toks = max(1.0, float(local_valid_toks))
+
+            step_loss = 0.0
+            for _micro, (ids, labels, mask, n_valid) in enumerate(micro_payloads):
+                sync_ctx = (
+                    model.no_sync()
+                    if (distributed and _micro < accum - 1)
+                    else torch.enable_grad()
                 )
-                total_loss = loss + aux
-            scaler.scale(total_loss).backward()
+                weight_scale = (n_valid / denom_toks) if local_valid_toks > 0 else (1.0 / accum)
+                with sync_ctx, torch.amp.autocast(device_type, dtype=torch.float16, enabled=use_amp):
+                    out = model(ids, attention_mask=mask, labels=labels, use_cache=False, chunk_loss_tokens=512)
+                    loss = out.loss
+                    total_loss = loss * weight_scale + out.aux_loss / accum
+                scaler.scale(total_loss).backward()
+                step_loss += float(loss.item()) * weight_scale
             scaler.unscale_(opt)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             scaler.step(opt)
             scaler.update()
 
-            if step == 1 or step % 100 == 0 or step == args.steps:
+            if is_main and (step == 1 or step % 100 == 0 or step == args.steps):
                 elapsed = time.perf_counter() - t0
-                row_log = {"step": step, "loss": float(loss.item()), "lr": args.lr * lr_scale, "seconds": round(elapsed, 2)}
+                row_log = {"step": step, "loss": step_loss, "lr": args.lr * lr_scale, "seconds": round(elapsed, 2)}
                 curve.append(row_log)
                 print(row_log, flush=True)
+            if is_main and args.save_every > 0 and (step % args.save_every == 0 or step == args.steps):
+                args.output_dir.mkdir(parents=True, exist_ok=True)
+                tmp_ckpt = ckpt_path.with_suffix(".pt.tmp")
+                torch.save({
+                    "step": step,
+                    "model": raw_model.state_dict(),
+                    "optimizer": opt.state_dict(),
+                    "scaler": scaler.state_dict(),
+                    "rng": rng.getstate(),
+                    "torch_rng": torch.get_rng_state(),
+                    "cuda_rng": torch.cuda.get_rng_state(args.device) if device_type == "cuda" else None,
+                    "batches": batches,
+                    "b_idx": b_idx,
+                    "curve": curve,
+                }, tmp_ckpt)
+                os.replace(tmp_ckpt, ckpt_path)
 
-    eval_report = evaluate_math(model, tok, eval_rows, args.device)
-    print(
-        f"Held-out Eval: {eval_report['correct']}/{eval_report['total']} ({eval_report['overall_accuracy']*100:.1f}%)",
-        flush=True,
-    )
-    for cat, st in eval_report["per_category"].items():
-        print(f"  {cat:15s}: {st['correct']:2d}/{st['total']:2d} ({st['accuracy']*100:5.1f}%)", flush=True)
+    if is_main:
+        eval_report = evaluate_math(raw_model, tok, eval_rows, args.device)
+        print(
+            f"Held-out Eval: {eval_report['correct']}/{eval_report['total']} ({eval_report['overall_accuracy']*100:.1f}%)",
+            flush=True,
+        )
+        for cat, st in eval_report["per_category"].items():
+            print(f"  {cat:15s}: {st['correct']:2d}/{st['total']:2d} ({st['accuracy']*100:5.1f}%)", flush=True)
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    model.save_pretrained(args.output_dir, use_safetensors=True)
-    tok.save_pretrained(args.output_dir)
-    full_report = {
-        "parameters": n_params,
-        "config": {
-            "width": args.width,
-            "layers": args.layers,
-            "mlp_hidden": args.mlp_hidden,
-            "context": args.context,
-            "layer_types": list(model.model.layer_types),
-            "vocab_size": tok.vocab_size,
-            "steps": args.steps,
-            "batch_size": args.batch_size,
-            "train_examples": len(encoded_train),
-        },
-        "curve": curve,
-        "evaluation": eval_report,
-    }
-    args.eval_output.parent.mkdir(parents=True, exist_ok=True)
-    args.eval_output.write_text(json.dumps(full_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    (args.output_dir / "math_eval_report.json").write_text(
-        json.dumps(full_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
-    )
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        raw_model.save_pretrained(args.output_dir, use_safetensors=True)
+        tok.save_pretrained(args.output_dir)
+        full_report = {
+            "parameters": n_params,
+            "config": {
+                "width": args.width,
+                "layers": args.layers,
+                "mlp_hidden": args.mlp_hidden,
+                "context": args.context,
+                "layer_types": list(raw_model.model.layer_types),
+                "vocab_size": tok.vocab_size,
+                "steps": args.steps,
+                "batch_size": args.batch_size,
+                "grad_accum": accum,
+                "train_examples": len(encoded_train),
+            },
+            "curve": curve,
+            "evaluation": eval_report,
+        }
+        args.eval_output.parent.mkdir(parents=True, exist_ok=True)
+        args.eval_output.write_text(json.dumps(full_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        (args.output_dir / "math_eval_report.json").write_text(
+            json.dumps(full_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
+        )
+    if distributed:
+        torch.distributed.destroy_process_group()
 
 
 if __name__ == "__main__":

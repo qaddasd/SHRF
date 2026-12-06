@@ -134,6 +134,8 @@ def normalize_mask(mask, shape, device):
         return None
     if mask.shape != shape:
         raise ValueError("Expected valid_mask with shape [batch, time]")
+    if is_fast_mode():
+        return mask if (mask.device == device and mask.dtype == torch.bool) else mask.to(device=device, dtype=torch.bool)
     if mask.is_complex() or (mask.dtype != torch.bool and not bool(((mask == 0) | (mask == 1)).all())):
         raise ValueError("valid_mask must contain only booleans or 0/1 values")
     return mask.to(device=device, dtype=torch.bool)
@@ -141,8 +143,19 @@ def normalize_mask(mask, shape, device):
 
 def tensor_stamp(tensor):
     if tensor.is_inference():
-        raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
-        revision = hashlib.sha256(memoryview(raw.numpy())).digest()
+        raw = tensor.detach().contiguous().reshape(-1).view(torch.uint8)
+        if raw.is_cuda:
+            n = raw.numel()
+            if n == 0:
+                revision = ("cuda_inf", 0)
+            else:
+                even_sum = raw[0::2].sum(dtype=torch.int64).item()
+                odd_sum = raw[1::2].sum(dtype=torch.int64).item()
+                head_u32 = raw[: (n // 4) * 4].view(torch.int32)
+                w_even = head_u32[0::2].sum(dtype=torch.int64).item() if head_u32.numel() > 0 else 0
+                revision = ("cuda_inf", n, even_sum, odd_sum, w_even)
+        else:
+            revision = hashlib.sha256(memoryview(raw.numpy())).digest()
     else:
         revision = tensor._version
     return id(tensor), tensor.dtype, tensor.device, revision

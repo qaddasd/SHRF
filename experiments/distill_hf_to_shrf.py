@@ -14,6 +14,7 @@ from shrf import (
     distill_cross_architecture,
     transplant_hf_weights,
 )
+from shrf.decoder import omega_v2_defaults
 from shrf.distill import DistillationConfig
 from shrf.hf import _load_state_dict
 
@@ -81,9 +82,8 @@ def main():
     s_cfg = SHRFUniversalConfig.from_dict({**t_cfg_dict, "layer_types": new_types})
     if s_cfg.hidden_size >= 512 and not s_cfg.delta_config:
         s_cfg.delta_config = {
+            **omega_v2_defaults(s_cfg.hidden_size),
             "sem_heads": max(4, s_cfg.hidden_size // 256),
-            "assoc_heads": 2,
-            "assoc_slots": 4,
             "r_key": 64,
             "d_value": 64,
             "use_output_gate": True,

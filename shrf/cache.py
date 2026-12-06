@@ -76,6 +76,12 @@ def _clone_memory(state: MemoryState, order: list[int] | None) -> MemoryState:
         cloned._owner, cloned._stamp = state._owner, state._stamp
     if hasattr(state, "_decoder_binding"):
         cloned._decoder_binding = state._decoder_binding
+    if hasattr(state, "_has_left_pad"):
+        if order is not None and isinstance(cloned, AttentionState):
+            past_len = cloned.k_cache.shape[2]
+            cloned._has_left_pad = bool((cloned.count < past_len).any()) if past_len > 0 else False
+        else:
+            cloned._has_left_pad = state._has_left_pad
     return cloned
 
 
@@ -220,6 +226,8 @@ class RecurrentCache:
             cloned_mem._cow_shared = True
             if hasattr(mem, "_owner"):
                 cloned_mem._owner, cloned_mem._stamp = mem._owner, mem._stamp
+            if hasattr(mem, "_has_left_pad"):
+                cloned_mem._has_left_pad = mem._has_left_pad
             binding = getattr(mem, "_decoder_binding", None)
             if binding is not None:
                 weights, branch = binding

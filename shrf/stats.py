@@ -4,6 +4,8 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
+from ._stream import is_fast_mode
+
 
 class StatLayout:
     def __init__(self, r: int, q: int):
@@ -46,7 +48,11 @@ def fit(n, a, b, gram, cross, energy, key, diagonal):
     system = centered_gram + torch.diag_embed(diagonal)
     factor, info = torch.linalg.cholesky_ex(system, check_errors=False)
     failed = (info != 0)[..., None, None]
-    if bool(failed.any()):
+    if is_fast_mode() and not torch.is_grad_enabled():
+        resized = torch.eye(system.shape[-1], device=system.device, dtype=system.dtype)
+        factor = torch.where(failed, resized, factor)
+        centered_cross = centered_cross.masked_fill(failed, 0)
+    elif bool(failed.any()):
         # Rebuild failed systems before backward so malformed factors never enter autograd.
         resized = torch.eye(system.shape[-1], device=system.device, dtype=system.dtype)
         factor = torch.linalg.cholesky_ex(torch.where(failed, resized, system)).L

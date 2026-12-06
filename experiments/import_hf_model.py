@@ -79,15 +79,23 @@ def convert_hf_model(
     print(f"Building SHRF model config ({layer_types=}, {dtype=})...", flush=True)
     if raw_cfg.get("model_type") == "shrf":
         universal_cfg = SHRFUniversalConfig.from_dict(raw_cfg)
-        universal_cfg.layer_types = list(
-            resolve_layer_types(layer_types, universal_cfg.num_hidden_layers, memory_mode="omega")
+        is_v2_target = layer_types.lower() in ("omega_v2", "foundation", "universal")
+        universal_cfg.layer_types = (
+            layer_types
+            if is_v2_target
+            else list(resolve_layer_types(layer_types, universal_cfg.num_hidden_layers, memory_mode="omega"))
         )
         if delta_config:
             universal_cfg.delta_config = dict(delta_config)
     else:
         universal_cfg = shrf_from_hf_config(raw_cfg, layer_types=layer_types, delta_config=delta_config)
 
-    if universal_cfg.hidden_size >= 512 and "omega" in universal_cfg.layer_types and not universal_cfg.delta_config:
+    resolved_ltypes = universal_cfg.resolved_layer_types()
+    is_v2_target = (
+        isinstance(universal_cfg.layer_types, str)
+        and universal_cfg.layer_types.lower() in ("omega_v2", "foundation", "universal")
+    )
+    if universal_cfg.hidden_size >= 512 and "omega" in resolved_ltypes and not universal_cfg.delta_config and not is_v2_target:
         universal_cfg.delta_config = {
             "sem_heads": max(4, universal_cfg.hidden_size // 256),
             "assoc_slots": 4,

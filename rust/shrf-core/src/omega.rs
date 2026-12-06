@@ -2,6 +2,7 @@
 use std::alloc::{alloc, dealloc, Layout as AllocLayout};
 use std::slice;
 
+use crate::pool::MatvecPool;
 use crate::search::dot_f32;
 
 #[no_mangle]
@@ -22,9 +23,14 @@ pub struct OmegaConfig {
     pub write_lag: usize,
     pub use_rope: usize,
     pub surprise_gate: usize,
+    pub use_output_gate: usize,
     pub route_tau: f64,
     pub gate_power: f64,
     pub rope_theta: f64,
+    pub use_short_conv: usize,
+    pub short_conv_size: usize,
+    pub use_output_norm: usize,
+    pub assoc_decay: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -45,11 +51,19 @@ pub struct OmegaLayout {
     pub ab_w_off: usize,
     pub ab_b_off: usize,
     pub surp_off: usize,
+    pub ogate_w_off: usize,
+    pub ogate_b_off: usize,
+    pub conv_w_off: usize,
+    pub conv_b_off: usize,
+    pub onorm_off: usize,
+    pub aa_w_off: usize,
+    pub aa_b_off: usize,
     pub wo_off: usize,
     pub weights_len: usize,
     pub head_stride: usize,
     pub mem_per_batch: usize,
     pub prev_per_batch: usize,
+    pub conv_per_batch: usize,
 }
 
 impl OmegaConfig {
@@ -63,6 +77,11 @@ impl OmegaConfig {
             || self.write_lag > 1
             || self.use_rope > 1
             || self.surprise_gate > 1
+            || self.use_output_gate > 1
+            || self.use_short_conv > 1
+            || (self.use_short_conv == 1 && self.short_conv_size == 0)
+            || self.use_output_norm > 1
+            || self.assoc_decay > 1
             || (self.use_rope == 1 && !self.r_key.is_multiple_of(2))
             || self.assoc_top_k > self.assoc_slots
             || !self.route_tau.is_finite()
@@ -101,7 +120,40 @@ impl OmegaConfig {
         } else {
             0
         };
-        let wo_len = d.checked_mul(hs.checked_add(ah)?.checked_mul(q)?)?;
+        let y_cat_len = hs.checked_add(ah)?.checked_mul(q)?;
+        let ogate_w_len = if self.use_output_gate == 1 {
+            y_cat_len.checked_mul(d)?
+        } else {
+            0
+        };
+        let ogate_b_len = if self.use_output_gate == 1 {
+            y_cat_len
+        } else {
+            0
+        };
+        let conv_dim = 2usize.checked_mul(hs)?.checked_mul(r)?;
+        let conv_w_len = if self.use_short_conv == 1 {
+            conv_dim.checked_mul(self.short_conv_size)?
+        } else {
+            0
+        };
+        let conv_b_len = if self.use_short_conv == 1 {
+            conv_dim
+        } else {
+            0
+        };
+        let onorm_len = if self.use_output_norm == 1 {
+            y_cat_len
+        } else {
+            0
+        };
+        let aa_w_len = if self.assoc_decay == 1 { ak_len } else { 0 };
+        let aa_b_len = if self.assoc_decay == 1 {
+            ah.checked_mul(r)?
+        } else {
+            0
+        };
+        let wo_len = d.checked_mul(y_cat_len)?;
 
         let mut off = 0usize;
         let mut advance = |len: usize| -> Option<usize> {
@@ -124,12 +176,24 @@ impl OmegaConfig {
         let ab_w_off = advance(ab_w_len)?;
         let ab_b_off = advance(ab_b_len)?;
         let surp_off = advance(surp_len)?;
+        let ogate_w_off = advance(ogate_w_len)?;
+        let ogate_b_off = advance(ogate_b_len)?;
+        let conv_w_off = advance(conv_w_len)?;
+        let conv_b_off = advance(conv_b_len)?;
+        let onorm_off = advance(onorm_len)?;
+        let aa_w_off = advance(aa_w_len)?;
+        let aa_b_off = advance(aa_b_len)?;
         let wo_off = advance(wo_len)?;
         let weights_len = off;
 
         let head_stride = r.checked_mul(q)?;
         let mem_per_batch = total_heads.checked_mul(head_stride)?;
         let prev_per_batch = ah.checked_mul(r)?;
+        let conv_per_batch = if self.use_short_conv == 1 && self.short_conv_size > 1 {
+            conv_dim.checked_mul(self.short_conv_size - 1)?
+        } else {
+            0
+        };
 
         Some(OmegaLayout {
             total_heads,
@@ -148,11 +212,19 @@ impl OmegaConfig {
             ab_w_off,
             ab_b_off,
             surp_off,
+            ogate_w_off,
+            ogate_b_off,
+            conv_w_off,
+            conv_b_off,
+            onorm_off,
+            aa_w_off,
+            aa_b_off,
             wo_off,
             weights_len,
             head_stride,
             mem_per_batch,
             prev_per_batch,
+            conv_per_batch,
         })
     }
 }
@@ -282,8 +354,10 @@ pub(crate) struct OmegaScratch {
     pub(crate) aq: Vec<f32>,
     pub(crate) av: Vec<f32>,
     pub(crate) ab_logits: Vec<f32>,
+    pub(crate) aa: Vec<f32>,
     pub(crate) pred: Vec<f32>,
     pub(crate) y_concat: Vec<f32>,
+    pub(crate) ogate: Vec<f32>,
     pub(crate) logits: Vec<f32>,
     pub(crate) w_chosen: Vec<(usize, f32)>,
     pub(crate) r_chosen: Vec<(usize, f32)>,
@@ -305,8 +379,10 @@ impl OmegaScratch {
             aq: vec![0.0; ah * r],
             av: vec![0.0; ah * q],
             ab_logits: vec![0.0; ah],
+            aa: vec![0.0; if c.assoc_decay == 1 { ah * r } else { 0 }],
             pred: vec![0.0; q],
             y_concat: vec![0.0; (hs + ah) * q],
+            ogate: vec![0.0; (hs + ah) * q],
             logits: vec![0.0; c.assoc_slots],
             w_chosen: vec![(0, 0.0); c.assoc_slots],
             r_chosen: vec![(0, 0.0); c.assoc_slots],
@@ -321,6 +397,7 @@ pub struct OmegaState {
     pub(crate) weights: Vec<f32>,
     pub(crate) memory: Vec<f32>,
     pub(crate) previous_key: Vec<f32>,
+    pub(crate) conv_state: Vec<f32>,
     pub(crate) count: Vec<u64>,
     pub(crate) inv_freqs: Vec<f32>,
     pub(crate) scratches: Vec<OmegaScratch>,
@@ -344,6 +421,7 @@ impl OmegaState {
         }
         let total_mem = batch.checked_mul(layout.mem_per_batch)?;
         let total_prev = batch.checked_mul(layout.prev_per_batch)?;
+        let total_conv = batch.checked_mul(layout.conv_per_batch)?;
         let scratches = (0..batch).map(|_| OmegaScratch::new(cfg)).collect();
         Some(Self {
             cfg,
@@ -352,10 +430,72 @@ impl OmegaState {
             weights: vec![0.0; layout.weights_len],
             memory: vec![0.0; total_mem],
             previous_key: vec![0.0; total_prev],
+            conv_state: vec![0.0; total_conv],
             count: vec![0; batch],
             inv_freqs,
             scratches,
         })
+    }
+
+    pub(crate) fn apply_short_conv_inplace(
+        cfg: OmegaConfig,
+        conv_w: &[f32],
+        conv_b: &[f32],
+        conv_state: &mut [f32],
+        sc: &mut OmegaScratch,
+    ) {
+        if cfg.use_short_conv != 1 {
+            return;
+        }
+        let hs_r = cfg.sem_heads * cfg.r_key;
+        let conv_dim = 2 * hs_r;
+        let k_sz = cfg.short_conv_size;
+        let hist_len = k_sz - 1;
+        for ch in 0..conv_dim {
+            let cur_in = if ch < hs_r {
+                sc.sq[ch]
+            } else {
+                sc.sk[ch - hs_r]
+            };
+            let w_ch = &conv_w[ch * k_sz..(ch + 1) * k_sz];
+            let mut sum = conv_b[ch] + w_ch[k_sz - 1] * cur_in;
+            if hist_len > 0 {
+                let hist = &mut conv_state[ch * hist_len..(ch + 1) * hist_len];
+                for t in 0..hist_len {
+                    sum += w_ch[t] * hist[t];
+                }
+                for t in 0..hist_len - 1 {
+                    hist[t] = hist[t + 1];
+                }
+                hist[hist_len - 1] = cur_in;
+            }
+            let silu_val = sum * sigmoid_f32(sum);
+            if ch < hs_r {
+                sc.sq[ch] = silu_val;
+            } else {
+                sc.sk[ch - hs_r] = silu_val;
+            }
+        }
+    }
+
+    pub(crate) fn apply_output_norm_inplace(
+        cfg: OmegaConfig,
+        onorm_w: &[f32],
+        sc: &mut OmegaScratch,
+    ) {
+        if cfg.use_output_norm != 1 {
+            return;
+        }
+        let heads = cfg.sem_heads + cfg.assoc_heads;
+        let q = cfg.d_value;
+        for h in 0..heads {
+            let yh = &mut sc.y_concat[h * q..(h + 1) * q];
+            let onw = &onorm_w[h * q..(h + 1) * q];
+            let inv_rms = 1.0 / (dot_f32(yh, yh) / (q as f32) + 1e-6).sqrt();
+            for (y_val, &w_val) in yh.iter_mut().zip(onw.iter()) {
+                *y_val = *y_val * inv_rms * w_val;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -427,6 +567,7 @@ impl OmegaState {
         cfg: OmegaConfig,
         head_stride: usize,
         ab_b: &[f32],
+        aa_b: &[f32],
         route_w: &[f32],
         rbias_w: &[f32],
         surp_w: &[f32],
@@ -444,6 +585,11 @@ impl OmegaState {
 
         for (dst, &b) in sc.ab_logits.iter_mut().zip(ab_b) {
             *dst += b;
+        }
+        if cfg.assoc_decay == 1 {
+            for (dst, &b) in sc.aa.iter_mut().zip(aa_b) {
+                *dst = sigmoid_f32(*dst + b);
+            }
         }
         if cfg.surprise_gate == 1 {
             let sem_len = hs * q;
@@ -514,6 +660,18 @@ impl OmegaState {
             let mem_a_off = (hs + a * j) * head_stride;
             let mem_a = &mut mem[mem_a_off..mem_a_off + j * head_stride];
 
+            if cfg.assoc_decay == 1 {
+                let aa_a = &sc.aa[a * r..(a + 1) * r];
+                for slot in 0..j {
+                    let slot_mem = &mut mem_a[slot * head_stride..(slot + 1) * head_stride];
+                    for (i, &decay) in aa_a.iter().enumerate().take(r) {
+                        for col_val in slot_mem[i * q..(i + 1) * q].iter_mut() {
+                            *col_val *= decay;
+                        }
+                    }
+                }
+            }
+
             if abeta > 0.0 {
                 for &(slot, w_prob) in &sc.w_chosen[..nw] {
                     let b_slot = abeta * w_prob;
@@ -578,6 +736,7 @@ impl OmegaState {
         write_weight: f32,
         mem: &mut [f32],
         prev_key: &mut [f32],
+        conv_state: &mut [f32],
         count: &mut u64,
         sc: &mut OmegaScratch,
     ) {
@@ -601,11 +760,19 @@ impl OmegaState {
         let rbias_w = &weights[layout.rbias_off..layout.ab_w_off];
         let ab_w = &weights[layout.ab_w_off..layout.ab_b_off];
         let ab_b = &weights[layout.ab_b_off..layout.surp_off];
-        let surp_w = &weights[layout.surp_off..layout.wo_off];
+        let surp_w = &weights[layout.surp_off..layout.ogate_w_off];
+        let ogate_w = &weights[layout.ogate_w_off..layout.ogate_b_off];
+        let ogate_b = &weights[layout.ogate_b_off..layout.conv_w_off];
+        let conv_w = &weights[layout.conv_w_off..layout.conv_b_off];
+        let conv_b = &weights[layout.conv_b_off..layout.onorm_off];
+        let onorm_w = &weights[layout.onorm_off..layout.aa_w_off];
+        let aa_w = &weights[layout.aa_w_off..layout.aa_b_off];
+        let aa_b = &weights[layout.aa_b_off..layout.wo_off];
         let wo_w = &weights[layout.wo_off..];
 
         matvec(sq_w, hs * r, d, x, &mut sc.sq);
         matvec(sk_w, hs * r, d, x, &mut sc.sk);
+        Self::apply_short_conv_inplace(cfg, conv_w, conv_b, conv_state, sc);
         matvec(sv_w, hs * q, d, x, &mut sc.sv);
         matvec(sa_w, hs * r, d, x, &mut sc.sa);
         matvec(sb_w, hs, d, x, &mut sc.sb);
@@ -625,10 +792,14 @@ impl OmegaState {
         matvec(aqd_w, ah * r, d, x, &mut sc.aq);
         matvec(av_w, ah * q, d, x, &mut sc.av);
         matvec(ab_w, ah, d, x, &mut sc.ab_logits);
+        if cfg.assoc_decay == 1 {
+            matvec(aa_w, ah * r, d, x, &mut sc.aa);
+        }
         Self::step_assoc_branch(
             cfg,
             layout.head_stride,
             ab_b,
+            aa_b,
             route_w,
             rbias_w,
             surp_w,
@@ -638,7 +809,20 @@ impl OmegaState {
             count,
             sc,
         );
+        Self::apply_output_norm_inplace(cfg, onorm_w, sc);
 
+        if cfg.use_output_gate == 1 {
+            let y_len = (hs + ah) * q;
+            matvec(ogate_w, y_len, d, x, &mut sc.ogate);
+            for ((y_val, &g_val), &b_val) in sc
+                .y_concat
+                .iter_mut()
+                .zip(sc.ogate.iter())
+                .zip(ogate_b.iter())
+            {
+                *y_val *= sigmoid_f32(g_val + b_val);
+            }
+        }
         matvec(wo_w, d, (hs + ah) * q, &sc.y_concat, out);
     }
 
@@ -670,40 +854,60 @@ impl OmegaState {
         let inv_freqs = &self.inv_freqs;
 
         if b >= 2 && (b * layout.total_heads >= 4 || d >= 64) {
-            std::thread::scope(|scope| {
-                let mut x_rem = x;
-                let mut out_rem = out;
-                let mut mem_rem = self.memory.as_mut_slice();
-                let mut prev_rem = self.previous_key.as_mut_slice();
-                let mut cnt_rem = self.count.as_mut_slice();
-                let mut sc_rem = self.scratches.as_mut_slice();
-
-                for idx in 0..b {
-                    let (xi, xn) = x_rem.split_at(d);
-                    let (oi, on) = out_rem.split_at_mut(d);
-                    let (mi, mn) = mem_rem.split_at_mut(layout.mem_per_batch);
-                    let (pi, pn) = prev_rem.split_at_mut(layout.prev_per_batch);
-                    let (ci, cn) = cnt_rem.split_at_mut(1);
-                    let (si, sn) = sc_rem.split_at_mut(1);
-                    x_rem = xn;
-                    out_rem = on;
-                    mem_rem = mn;
-                    prev_rem = pn;
-                    cnt_rem = cn;
-                    sc_rem = sn;
-
+            let pool = MatvecPool::global();
+            let threads = pool.max_threads.min(b).max(1);
+            let out_ptr = out.as_mut_ptr() as usize;
+            let mem_ptr = self.memory.as_mut_ptr() as usize;
+            let prev_ptr = self.previous_key.as_mut_ptr() as usize;
+            let conv_ptr = self.conv_state.as_mut_ptr() as usize;
+            let cnt_ptr = self.count.as_mut_ptr() as usize;
+            let sc_ptr = self.scratches.as_mut_ptr() as usize;
+            pool.parallel_for(threads, |tid, n_threads| {
+                let start = (b * tid) / n_threads;
+                let end = (b * (tid + 1)) / n_threads;
+                for idx in start..end {
                     let valid = valid_mask.is_none_or(|m| m[idx] != 0);
+                    let oi =
+                        unsafe { slice::from_raw_parts_mut((out_ptr as *mut f32).add(idx * d), d) };
+                    if !valid {
+                        oi.fill(0.0);
+                        continue;
+                    }
                     let ww = write_weight.map_or(1.0, |w| w[idx]);
-                    scope.spawn(move || {
-                        if !valid {
-                            oi.fill(0.0);
-                        } else {
-                            Self::step_row(
-                                cfg, layout, weights, inv_freqs, xi, oi, ww, mi, pi, &mut ci[0],
-                                &mut si[0],
-                            );
-                        }
-                    });
+                    let mi = unsafe {
+                        slice::from_raw_parts_mut(
+                            (mem_ptr as *mut f32).add(idx * layout.mem_per_batch),
+                            layout.mem_per_batch,
+                        )
+                    };
+                    let pi = unsafe {
+                        slice::from_raw_parts_mut(
+                            (prev_ptr as *mut f32).add(idx * layout.prev_per_batch),
+                            layout.prev_per_batch,
+                        )
+                    };
+                    let cvi = unsafe {
+                        slice::from_raw_parts_mut(
+                            (conv_ptr as *mut f32).add(idx * layout.conv_per_batch),
+                            layout.conv_per_batch,
+                        )
+                    };
+                    let ci = unsafe { &mut *(cnt_ptr as *mut u64).add(idx) };
+                    let si = unsafe { &mut *(sc_ptr as *mut OmegaScratch).add(idx) };
+                    Self::step_row(
+                        cfg,
+                        layout,
+                        weights,
+                        inv_freqs,
+                        &x[idx * d..(idx + 1) * d],
+                        oi,
+                        ww,
+                        mi,
+                        pi,
+                        cvi,
+                        ci,
+                        si,
+                    );
                 }
             });
         } else {
@@ -726,6 +930,8 @@ impl OmegaState {
                     &mut self.memory[idx * layout.mem_per_batch..(idx + 1) * layout.mem_per_batch],
                     &mut self.previous_key
                         [idx * layout.prev_per_batch..(idx + 1) * layout.prev_per_batch],
+                    &mut self.conv_state
+                        [idx * layout.conv_per_batch..(idx + 1) * layout.conv_per_batch],
                     &mut self.count[idx],
                     &mut self.scratches[idx],
                 );
@@ -770,6 +976,7 @@ pub unsafe extern "C" fn shrf_omega_reset(state: *mut OmegaState) {
     let s = &mut *state;
     s.memory.fill(0.0);
     s.previous_key.fill(0.0);
+    s.conv_state.fill(0.0);
     s.count.fill(0);
 }
 
@@ -796,6 +1003,14 @@ pub unsafe extern "C" fn shrf_omega_set_weights(
     true
 }
 
+fn buffers_disjoint(a: usize, a_bytes: usize, b: usize, b_bytes: usize) -> bool {
+    if a_bytes == 0 || b_bytes == 0 {
+        return true;
+    }
+    a.checked_add(a_bytes).is_some_and(|a_end| a_end <= b)
+        || b.checked_add(b_bytes).is_some_and(|b_end| b_end <= a)
+}
+
 /// # Safety
 /// `state` must be valid; `x` and `out` must be disjoint `[batch, d_model]` buffers.
 #[no_mangle]
@@ -817,11 +1032,18 @@ pub unsafe extern "C" fn shrf_omega_step(
     }
     let s = &mut *state;
     let total = s.batch * s.cfg.d_model;
+    let total_bytes = total * std::mem::size_of::<f32>();
+    if !buffers_disjoint(x as usize, total_bytes, out as usize, total_bytes) {
+        return false;
+    }
     let x_s = slice::from_raw_parts(x, total);
     let out_s = slice::from_raw_parts_mut(out, total);
     let ww = if write_weight.is_null() {
         None
     } else {
+        if !write_weight.is_aligned() {
+            return false;
+        }
         Some(slice::from_raw_parts(write_weight, s.batch))
     };
     let vm = if valid_mask.is_null() {
@@ -845,7 +1067,14 @@ pub unsafe extern "C" fn shrf_omega_prefill(
     write_weight: *const f32,
     valid_mask: *const u8,
 ) -> usize {
-    if len == 0 || state.is_null() || !state.is_aligned() || x.is_null() || out.is_null() {
+    if len == 0
+        || state.is_null()
+        || !state.is_aligned()
+        || x.is_null()
+        || out.is_null()
+        || !x.is_aligned()
+        || !out.is_aligned()
+    {
         return 0;
     }
     let s = &mut *state;
@@ -854,17 +1083,36 @@ pub unsafe extern "C" fn shrf_omega_prefill(
     let Some(total) = b.checked_mul(len).and_then(|v| v.checked_mul(d)) else {
         return 0;
     };
+    let Some(total_bytes) = total.checked_mul(std::mem::size_of::<f32>()) else {
+        return 0;
+    };
+    if !buffers_disjoint(x as usize, total_bytes, out as usize, total_bytes) {
+        return 0;
+    }
     let x_s = slice::from_raw_parts(x, total);
     let out_s = slice::from_raw_parts_mut(out, total);
+    let Some(bt) = b.checked_mul(len) else {
+        return 0;
+    };
     let ww_all = if write_weight.is_null() {
         None
     } else {
-        Some(slice::from_raw_parts(write_weight, b * len))
+        if !write_weight.is_aligned() {
+            return 0;
+        }
+        let ww = slice::from_raw_parts(write_weight, bt);
+        if ww
+            .iter()
+            .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+        {
+            return 0;
+        }
+        Some(ww)
     };
     let vm_all = if valid_mask.is_null() {
         None
     } else {
-        Some(slice::from_raw_parts(valid_mask, b * len))
+        Some(slice::from_raw_parts(valid_mask, bt))
     };
     if !x_s.iter().all(|v| v.is_finite()) {
         return 0;
@@ -877,53 +1125,68 @@ pub unsafe extern "C" fn shrf_omega_prefill(
     let inv_freqs = &s.inv_freqs;
 
     if b >= 2 {
-        std::thread::scope(|scope| {
-            let stride_x = len * d;
-            let mut x_rem = x_s;
-            let mut out_rem = out_s;
-            let mut mem_rem = s.memory.as_mut_slice();
-            let mut prev_rem = s.previous_key.as_mut_slice();
-            let mut cnt_rem = s.count.as_mut_slice();
-            let mut sc_rem = s.scratches.as_mut_slice();
-            for bi in 0..b {
-                let (xb, xn) = x_rem.split_at(stride_x);
-                let (ob, on) = out_rem.split_at_mut(stride_x);
-                let (mb, mn) = mem_rem.split_at_mut(layout.mem_per_batch);
-                let (pb, pn) = prev_rem.split_at_mut(layout.prev_per_batch);
-                let (cb, cn) = cnt_rem.split_at_mut(1);
-                let (sb, sn) = sc_rem.split_at_mut(1);
-                x_rem = xn;
-                out_rem = on;
-                mem_rem = mn;
-                prev_rem = pn;
-                cnt_rem = cn;
-                sc_rem = sn;
+        let pool = MatvecPool::global();
+        let threads = pool.max_threads.min(b).max(1);
+        let stride_x = len * d;
+        let out_ptr = out_s.as_mut_ptr() as usize;
+        let mem_ptr = s.memory.as_mut_ptr() as usize;
+        let prev_ptr = s.previous_key.as_mut_ptr() as usize;
+        let conv_ptr = s.conv_state.as_mut_ptr() as usize;
+        let cnt_ptr = s.count.as_mut_ptr() as usize;
+        let sc_ptr = s.scratches.as_mut_ptr() as usize;
+        pool.parallel_for(threads, |tid, n_threads| {
+            let start = (b * tid) / n_threads;
+            let end = (b * (tid + 1)) / n_threads;
+            for bi in start..end {
+                let xb = &x_s[bi * stride_x..(bi + 1) * stride_x];
+                let ob = unsafe {
+                    slice::from_raw_parts_mut((out_ptr as *mut f32).add(bi * stride_x), stride_x)
+                };
+                let mb = unsafe {
+                    slice::from_raw_parts_mut(
+                        (mem_ptr as *mut f32).add(bi * layout.mem_per_batch),
+                        layout.mem_per_batch,
+                    )
+                };
+                let pb = unsafe {
+                    slice::from_raw_parts_mut(
+                        (prev_ptr as *mut f32).add(bi * layout.prev_per_batch),
+                        layout.prev_per_batch,
+                    )
+                };
+                let cvb = unsafe {
+                    slice::from_raw_parts_mut(
+                        (conv_ptr as *mut f32).add(bi * layout.conv_per_batch),
+                        layout.conv_per_batch,
+                    )
+                };
+                let cb = unsafe { &mut *(cnt_ptr as *mut u64).add(bi) };
+                let sb = unsafe { &mut *(sc_ptr as *mut OmegaScratch).add(bi) };
                 let w_row = ww_all.map(|w| &w[bi * len..(bi + 1) * len]);
                 let m_row = vm_all.map(|m| &m[bi * len..(bi + 1) * len]);
-                scope.spawn(move || {
-                    for t in 0..len {
-                        let ok = m_row.is_none_or(|m| m[t] != 0);
-                        let dst = &mut ob[t * d..(t + 1) * d];
-                        if !ok {
-                            dst.fill(0.0);
-                            continue;
-                        }
-                        let ww = w_row.map_or(1.0, |w| w[t]);
-                        OmegaState::step_row(
-                            cfg,
-                            layout,
-                            weights,
-                            inv_freqs,
-                            &xb[t * d..(t + 1) * d],
-                            dst,
-                            ww,
-                            mb,
-                            pb,
-                            &mut cb[0],
-                            &mut sb[0],
-                        );
+                for t in 0..len {
+                    let ok = m_row.is_none_or(|m| m[t] != 0);
+                    let dst = &mut ob[t * d..(t + 1) * d];
+                    if !ok {
+                        dst.fill(0.0);
+                        continue;
                     }
-                });
+                    let ww = w_row.map_or(1.0, |w| w[t]);
+                    OmegaState::step_row(
+                        cfg,
+                        layout,
+                        weights,
+                        inv_freqs,
+                        &xb[t * d..(t + 1) * d],
+                        dst,
+                        ww,
+                        mb,
+                        pb,
+                        cvb,
+                        cb,
+                        sb,
+                    );
+                }
             }
         });
     } else {
@@ -945,6 +1208,7 @@ pub unsafe extern "C" fn shrf_omega_prefill(
                 ww,
                 &mut s.memory,
                 &mut s.previous_key,
+                &mut s.conv_state,
                 &mut s.count[0],
                 &mut s.scratches[0],
             );

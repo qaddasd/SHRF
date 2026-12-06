@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import warnings
-from contextlib import closing
+from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -13,6 +13,7 @@ from torch import Tensor, nn
 from ._stream import (
     compact_mask,
     gather_time,
+    is_fast_mode,
     mask_spans,
     normalize_mask,
     stream_transaction,
@@ -383,11 +384,13 @@ class SHRFLayer(nn.Module):
         if x.ndim != 3 or x.shape[-1] != self.cfg.d_model:
             raise ValueError("Expected x with shape [batch, time, d_model]")
         B, T, _ = x.shape
+        strict = not is_fast_mode()
         supplied = state is not None
         if state is None:
             state = self.init_state(B, device=x.device)
         else:
-            self._check_owner(state)
+            if strict:
+                self._check_owner(state)
             if getattr(state, "_cow_shared", False):
                 state.heap = state.heap.clone()
                 if state.extra.numel():
@@ -397,9 +400,8 @@ class SHRFLayer(nn.Module):
                 if state.extra_time is not None:
                     state.extra_time = state.extra_time.clone()
                 state._cow_shared = False
-        if state.heap.shape[0] != B or state.heap.device != x.device:
-            raise ValueError("State batch or device does not match the input")
-        if (state.heap.shape[1:] != (self.cfg.n_trees, self.cfg.n_nodes, self.lay.dim)
+        if strict and (state.heap.shape[0] != B or state.heap.device != x.device
+                or state.heap.shape[1:] != (self.cfg.n_trees, self.cfg.n_nodes, self.lay.dim)
                 or not state.heap.is_contiguous() or not state.extra.is_contiguous()
                 or state.count.shape != (B,) or state.count.dtype != torch.long or state.count.device != x.device):
             raise ValueError("Invalid recurrent storage for this layer")
@@ -407,36 +409,38 @@ class SHRFLayer(nn.Module):
             raise ValueError("Expected write_weight with shape [batch, time]")
         valid_mask = normalize_mask(valid_mask, (B, T), x.device)
         if not T or not B:
-            with stream_transaction() as transaction:
-                transaction.watch_aux(self)
+            with (stream_transaction() if strict else nullcontext()) as transaction:
+                if transaction is not None:
+                    transaction.watch_aux(self)
                 aux = self.last_aux = x.new_zeros(())
             return (x, state, aux) if return_aux else (x, state)
 
         c = self.cfg
-        if supplied:
+        if strict and supplied:
             lengths = T if valid_mask is None else valid_mask.sum(1)
             if not bool(((state.count >= 0) & (state.count <= torch.iinfo(torch.long).max - lengths)).all()):
                 raise ValueError("Recurrent token positions must fit the non-negative int64 range")
-        if not bool(torch.isfinite(x).all()):
+        if strict and not bool(torch.isfinite(x).all()):
             raise ValueError("SHRF inputs must be finite")
         # Project in model precision. Keep float32/64 for moments and solves.
         raw_keys = torch.einsum("btd,erd->bter", x, self.W_k).to(state.heap.dtype)
         values = self.W_v(x).to(state.heap.dtype)
         logits = self.write_gate(x).squeeze(-1).to(state.heap.dtype)
-        # Reserve headroom for value-energy sums over any int64 token count.
-        value_cap = math.sqrt(torch.finfo(values.dtype).max / (c.d_value * 2**66))
-        safe_projections = ((raw_keys.abs() <= value_cap).all() & torch.isfinite(logits).all()
-                            & (values.abs() <= value_cap).all())
-        if self.context_mix is not None:
-            safe_projections = safe_projections & (self.context_mix.abs() <= value_cap).all()
-        if not bool(safe_projections):
-            raise ValueError("SHRF projections are non-finite or exceed the moment accumulation range")
+        if strict:
+            # Reserve headroom for value-energy sums over any int64 token count.
+            value_cap = math.sqrt(torch.finfo(values.dtype).max / (c.d_value * 2**66))
+            safe_projections = ((raw_keys.abs() <= value_cap).all() & torch.isfinite(logits).all()
+                                & (values.abs() <= value_cap).all())
+            if self.context_mix is not None:
+                safe_projections = safe_projections & (self.context_mix.abs() <= value_cap).all()
+            if not bool(safe_projections):
+                raise ValueError("SHRF projections are non-finite or exceed the moment accumulation range")
         gate = logits.sigmoid()
         if c.gate_power != 1:
             gate = gate.pow(c.gate_power)
         weight = None
         if write_weight is not None:
-            if write_weight.is_complex() or not bool(((write_weight >= 0) & (write_weight <= 1)).all()):
+            if strict and (write_weight.is_complex() or not bool(((write_weight >= 0) & (write_weight <= 1)).all())):
                 raise ValueError("write_weight must be real, finite and in [0, 1]")
             weight = write_weight.to(device=x.device, dtype=gate.dtype)
             gate = gate * weight
@@ -458,8 +462,8 @@ class SHRFLayer(nn.Module):
         if c.decay < 1 and chunk > 1:
             # Keep chunk-local inverse powers bounded even for very short half-lives.
             chunk = min(chunk, max(1, int(16 / -math.log(c.decay))))
-        with stream_transaction() as transaction:
-            tx = transaction if supplied else None
+        with (stream_transaction() if strict else nullcontext()) as transaction:
+            tx = transaction if (supplied and transaction is not None) else None
             if tx is not None:
                 tx.watch(state)
                 if getattr(state, "_owner", None) is None:
@@ -495,9 +499,10 @@ class SHRFLayer(nn.Module):
                     _, totals = coalesce_rows(torch.cat(nodes), torch.cat(parts))
                 balance_losses.append(self._balance_loss(totals))
             aux = c.load_balance_weight * torch.stack(balance_losses).mean() if balance_losses else y.new_zeros(())
-            if not bool(torch.isfinite(y).all() & torch.isfinite(aux)):
+            if strict and not bool(torch.isfinite(y).all() & torch.isfinite(aux)):
                 raise ValueError("SHRF produced non-finite output or routing loss")
-            transaction.watch_aux(self)
+            if transaction is not None:
+                transaction.watch_aux(self)
             self.last_aux = aux
         return (y, state, aux) if return_aux else (y, state)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+import warnings
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -28,6 +29,12 @@ class _ByteLevelBPEBackend:
     def __init__(self, tok_json: Path, tok_config: Path | None = None):
         data = json.loads(tok_json.read_text(encoding="utf-8"))
         model = data["model"]
+        model_type = str(model.get("type", "BPE"))
+        if model_type != "BPE":
+            raise RuntimeError(
+                f"Zero-dependency tokenizer fallback only supports BPE tokenizer.json (got {model_type!r}); "
+                "install `tokenizers` or `transformers` to load SentencePiece/Unigram/WordPiece tokenizers."
+            )
         self.vocab: dict[str, int] = {k: int(v) for k, v in model["vocab"].items()}
         self.id_to_token: dict[int, str] = {v: k for k, v in self.vocab.items()}
         self.added: dict[str, int] = {}
@@ -77,10 +84,20 @@ class _ByteLevelBPEBackend:
                     pattern.replace(r"\p{L}", r"[^\W\d_]")
                     .replace(r"\p{N}", r"\d")
                     .replace(r"\P{L}", r"[\W\d_]")
+                    .replace(r"\P{N}", r"\D")
+                    .replace(r"\p{P}", r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~]")
+                    .replace(r"\p{S}", r"[+<=>^`|~]")
+                    .replace(r"\p{Z}", r"\s")
                 )
                 try:
                     return re.compile(adapted)
                 except re.error:
+                    warnings.warn(
+                        f"Unsupported HF pre_tokenizer regex {pattern!r} without the `regex` package; "
+                        "falling back to GPT-2 pretokenization regex.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
                     return _ByteLevelBPEBackend._SPLIT_RE
 
     def _apply_normalizer(self, text: str, cfg: dict | None) -> str:
@@ -131,9 +148,15 @@ class _ByteLevelBPEBackend:
             behavior = cfg.get("behavior", "Isolated")
             out: list[str] = []
             pos = 0
+            pending_merge_next = False
             for m in rx.finditer(text):
                 if m.start() > pos:
-                    out.append(text[pos:m.start()])
+                    gap = text[pos:m.start()]
+                    if pending_merge_next and out:
+                        out[-1] += gap
+                        pending_merge_next = False
+                    else:
+                        out.append(gap)
                 if behavior != "Removed":
                     tok = m.group(0)
                     if tok:
@@ -141,12 +164,13 @@ class _ByteLevelBPEBackend:
                             out[-1] += tok
                         elif behavior == "MergedWithNext":
                             out.append(tok)
+                            pending_merge_next = True
                         else:
                             out.append(tok)
                 pos = m.end()
             if pos < len(text):
                 tail = text[pos:]
-                if behavior == "MergedWithNext" and out and rx.fullmatch(out[-1]):
+                if pending_merge_next and out:
                     out[-1] += tail
                 else:
                     out.append(tail)
@@ -218,6 +242,8 @@ class _ByteLevelBPEBackend:
             if len(word) == 1:
                 break
             pairs = {(word[k], word[k + 1]) for k in range(len(word) - 1)}
+        if len(self._cache) >= 65536:
+            self._cache.clear()
         self._cache[token] = word
         return word
 

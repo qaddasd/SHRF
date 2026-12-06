@@ -276,6 +276,9 @@ impl SafetensorsReader {
         file.read_exact(&mut hdr_len_buf)
             .map_err(|e| format!("read header len: {e}"))?;
         let hdr_len = u64::from_le_bytes(hdr_len_buf) as usize;
+        if hdr_len > 100 * 1024 * 1024 {
+            return Err("safetensors header exceeds 100 MiB safety limit".into());
+        }
         let mut hdr_bytes = vec![0u8; hdr_len];
         file.read_exact(&mut hdr_bytes)
             .map_err(|e| format!("read header: {e}"))?;
@@ -422,9 +425,14 @@ fn build_synthetic_hybrid(
         write_lag: 1,
         use_rope: 1,
         surprise_gate: 1,
+        use_output_gate: 0,
         route_tau: 0.1,
         gate_power: 1.0,
         rope_theta: 10000.0,
+        use_short_conv: 0,
+        short_conv_size: 4,
+        use_output_norm: 0,
+        assoc_decay: 0,
     };
     let ow = pseudo_vec(
         omega_cfg.layout().map(|l| l.weights_len).unwrap_or(0),
@@ -491,9 +499,14 @@ fn run_self_test() -> Result<(), String> {
         write_lag: 1,
         use_rope: 1,
         surprise_gate: 1,
+        use_output_gate: 0,
         route_tau: 0.1,
         gate_power: 1.0,
         rope_theta: 10000.0,
+        use_short_conv: 1,
+        short_conv_size: 4,
+        use_output_norm: 1,
+        assoc_decay: 1,
     };
     let st = shrf_omega_new(cfg, 2);
     if st.is_null() {
@@ -608,6 +621,17 @@ fn run_model_dir(
         );
     }
     let mut sf = SafetensorsReader::open(&sf_path)?;
+    if cfg
+        .get("episodic_retrieval")
+        .and_then(JsonVal::as_bool)
+        .unwrap_or(false)
+        || sf.has("episodic_bridge.ep_q.weight")
+    {
+        return Err(
+            "Model enables episodic_bridge which is not supported by native shrf-cli yet; run generation via Python SHRFForCausalLM"
+                .into(),
+        );
+    }
 
     let vocab = cfg
         .get("vocab_size")
@@ -637,6 +661,10 @@ fn run_model_dir(
         .get("ponder_steps")
         .and_then(JsonVal::as_usize)
         .unwrap_or(1);
+    let ponder_thresh = cfg
+        .get("ponder_threshold")
+        .and_then(JsonVal::as_f64)
+        .unwrap_or(0.99);
     let num_experts = cfg
         .get("num_experts")
         .and_then(JsonVal::as_usize)
@@ -658,7 +686,7 @@ fn run_model_dir(
             quantize_q8: usize::from(q8),
             ponder_steps,
             rms_norm_eps: eps,
-            ponder_threshold: 0.99,
+            ponder_threshold: ponder_thresh,
         })
         .ok_or("invalid EngineMeta")?,
     );
@@ -814,6 +842,23 @@ fn run_model_dir(
                         .unwrap_or(false),
                 );
                 let surp_gate = usize::from(sf.has(&format!("{pfx}.mem.a_surprise.weight")));
+                let use_ogate = usize::from(sf.has(&format!("{pfx}.mem.o_gate.weight")));
+                let use_sconv = usize::from(sf.has(&format!("{pfx}.mem.short_conv.weight")));
+                let conv_w_opt = if use_sconv == 1 {
+                    Some(sf.read_f32(&format!("{pfx}.mem.short_conv.weight"))?)
+                } else {
+                    None
+                };
+                let conv_k = conv_w_opt
+                    .as_ref()
+                    .map(|cw| cw.len() / (2 * sem_h * r_k).max(1))
+                    .or_else(|| {
+                        dcfg.and_then(|c| c.get("short_conv_size"))
+                            .and_then(JsonVal::as_usize)
+                    })
+                    .unwrap_or(4);
+                let use_onorm = usize::from(sf.has(&format!("{pfx}.mem.o_norm")));
+                let assoc_decay = usize::from(sf.has(&format!("{pfx}.mem.a_alpha.weight")));
                 let route_tau = dcfg
                     .and_then(|c| c.get("route_tau"))
                     .and_then(JsonVal::as_f64)
@@ -838,9 +883,14 @@ fn run_model_dir(
                     write_lag,
                     use_rope,
                     surprise_gate: surp_gate,
+                    use_output_gate: use_ogate,
                     route_tau,
                     gate_power,
                     rope_theta,
+                    use_short_conv: use_sconv,
+                    short_conv_size: conv_k,
+                    use_output_norm: use_onorm,
+                    assoc_decay,
                 };
                 let mut packed = Vec::new();
                 for sub in [
@@ -864,6 +914,21 @@ fn run_model_dir(
                 if surp_gate == 1 {
                     packed
                         .extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.a_surprise.weight"))?);
+                }
+                if use_ogate == 1 {
+                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.o_gate.weight"))?);
+                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.o_gate.bias"))?);
+                }
+                if let Some(cw) = conv_w_opt {
+                    packed.extend_from_slice(&cw);
+                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.short_conv.bias"))?);
+                }
+                if use_onorm == 1 {
+                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.o_norm"))?);
+                }
+                if assoc_decay == 1 {
+                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.a_alpha.weight"))?);
+                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.a_alpha.bias"))?);
                 }
                 packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.W_o.weight"))?);
                 unsafe {
@@ -1016,11 +1081,13 @@ fn run_model_dir(
             "local" | "gated_local" => {
                 let gated = sf.has(&format!("{pfx}.mem.in_proj.weight"));
                 let taps = sf.read_f32(&format!("{pfx}.mem.taps"))?;
-                let (iw, ow, width) = if gated {
+                let (iw, ow, width, in_b_name, out_b_name) = if gated {
                     (
                         sf.read_f32(&format!("{pfx}.mem.in_proj.weight"))?,
                         sf.read_f32(&format!("{pfx}.mem.out_proj.weight"))?,
                         d_model,
+                        format!("{pfx}.mem.in_proj.bias"),
+                        format!("{pfx}.mem.out_proj.bias"),
                     )
                 } else {
                     (
@@ -1029,7 +1096,20 @@ fn run_model_dir(
                         cfg.get("local_rank")
                             .and_then(JsonVal::as_usize)
                             .unwrap_or(32),
+                        format!("{pfx}.mem.reduce.bias"),
+                        format!("{pfx}.mem.expand.bias"),
                     )
+                };
+                let has_bias = sf.has(&out_b_name) || sf.has(&in_b_name);
+                let in_b = if sf.has(&in_b_name) {
+                    sf.read_f32(&in_b_name)?
+                } else {
+                    Vec::new()
+                };
+                let out_b = if sf.has(&out_b_name) {
+                    sf.read_f32(&out_b_name)?
+                } else {
+                    Vec::new()
                 };
                 let lags = taps.len() / width.max(1);
                 let spec = EngineLocalSpec {
@@ -1041,12 +1121,20 @@ fn run_model_dir(
                     ),
                     lags,
                     width,
-                    has_bias: 0,
+                    has_bias: usize::from(has_bias),
                     in_or_reduce_w: iw.as_ptr(),
-                    in_or_reduce_b: std::ptr::null(),
+                    in_or_reduce_b: if in_b.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        in_b.as_ptr()
+                    },
                     taps: taps.as_ptr(),
                     out_or_expand_w: ow.as_ptr(),
-                    out_or_expand_b: std::ptr::null(),
+                    out_or_expand_b: if out_b.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        out_b.as_ptr()
+                    },
                 };
                 unsafe {
                     if !shrf_engine_add_local_block(eng_ptr, wrap, mlp, spec) {

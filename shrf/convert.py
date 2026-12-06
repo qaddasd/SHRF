@@ -118,6 +118,10 @@ def shrf_from_hf_config(
             "d_value": d_v,
             "use_rope": True,
             "surprise_gate": True,
+            "use_short_conv": True,
+            "use_output_norm": True,
+            "assoc_decay": False,
+            "decay_bias_range": [-2.0, 5.5],
         }
 
     bos = cfg.get("bos_token_id")
@@ -416,30 +420,74 @@ def transplant_hf_weights(
             )
 
         # Standard HF SwiGLU names: gate_proj -> w1, up_proj -> w3, down_proj -> w2
-        _copy_if_compatible(
-            block.mlp.w1.weight,
-            src.get(
-                f"{prefix}.mlp.gate_proj.weight",
-                src.get(f"{prefix}.feed_forward.w1.weight", src.get(f"{prefix}.mlp.w1.weight")),
-            ),
-            f"blocks.{idx}.mlp.w1.weight", copied, skipped,
-        )
-        _copy_if_compatible(
-            block.mlp.w3.weight,
-            src.get(
-                f"{prefix}.mlp.up_proj.weight",
-                src.get(f"{prefix}.feed_forward.w3.weight", src.get(f"{prefix}.mlp.w3.weight")),
-            ),
-            f"blocks.{idx}.mlp.w3.weight", copied, skipped,
-        )
-        _copy_if_compatible(
-            block.mlp.w2.weight,
-            src.get(
-                f"{prefix}.mlp.down_proj.weight",
-                src.get(f"{prefix}.feed_forward.w2.weight", src.get(f"{prefix}.mlp.w2.weight")),
-            ),
-            f"blocks.{idx}.mlp.w2.weight", copied, skipped,
-        )
+        if hasattr(block.mlp, "experts"):
+            _copy_if_compatible(
+                block.mlp.router.weight,
+                src.get(
+                    f"{prefix}.mlp.gate.weight",
+                    src.get(f"{prefix}.block_sparse_moe.gate.weight", src.get(f"{prefix}.mlp.router.weight")),
+                ),
+                f"blocks.{idx}.mlp.router.weight", copied, skipped,
+            )
+            for e_idx, expert in enumerate(block.mlp.experts):
+                _copy_if_compatible(
+                    expert.w1.weight,
+                    src.get(
+                        f"{prefix}.mlp.experts.{e_idx}.gate_proj.weight",
+                        src.get(
+                            f"{prefix}.block_sparse_moe.experts.{e_idx}.w1.weight",
+                            src.get(f"{prefix}.mlp.experts.{e_idx}.w1.weight"),
+                        ),
+                    ),
+                    f"blocks.{idx}.mlp.experts.{e_idx}.w1.weight", copied, skipped,
+                )
+                _copy_if_compatible(
+                    expert.w3.weight,
+                    src.get(
+                        f"{prefix}.mlp.experts.{e_idx}.up_proj.weight",
+                        src.get(
+                            f"{prefix}.block_sparse_moe.experts.{e_idx}.w3.weight",
+                            src.get(f"{prefix}.mlp.experts.{e_idx}.w3.weight"),
+                        ),
+                    ),
+                    f"blocks.{idx}.mlp.experts.{e_idx}.w3.weight", copied, skipped,
+                )
+                _copy_if_compatible(
+                    expert.w2.weight,
+                    src.get(
+                        f"{prefix}.mlp.experts.{e_idx}.down_proj.weight",
+                        src.get(
+                            f"{prefix}.block_sparse_moe.experts.{e_idx}.w2.weight",
+                            src.get(f"{prefix}.mlp.experts.{e_idx}.w2.weight"),
+                        ),
+                    ),
+                    f"blocks.{idx}.mlp.experts.{e_idx}.w2.weight", copied, skipped,
+                )
+        else:
+            _copy_if_compatible(
+                block.mlp.w1.weight,
+                src.get(
+                    f"{prefix}.mlp.gate_proj.weight",
+                    src.get(f"{prefix}.feed_forward.w1.weight", src.get(f"{prefix}.mlp.w1.weight")),
+                ),
+                f"blocks.{idx}.mlp.w1.weight", copied, skipped,
+            )
+            _copy_if_compatible(
+                block.mlp.w3.weight,
+                src.get(
+                    f"{prefix}.mlp.up_proj.weight",
+                    src.get(f"{prefix}.feed_forward.w3.weight", src.get(f"{prefix}.mlp.w3.weight")),
+                ),
+                f"blocks.{idx}.mlp.w3.weight", copied, skipped,
+            )
+            _copy_if_compatible(
+                block.mlp.w2.weight,
+                src.get(
+                    f"{prefix}.mlp.down_proj.weight",
+                    src.get(f"{prefix}.feed_forward.w2.weight", src.get(f"{prefix}.mlp.w2.weight")),
+                ),
+                f"blocks.{idx}.mlp.w2.weight", copied, skipped,
+            )
 
         if isinstance(block.mem, AttentionLayer):
             attn_p = f"{prefix}.self_attn"

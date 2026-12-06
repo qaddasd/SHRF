@@ -1,6 +1,7 @@
 //! Batch-one CPU decoder for the Python SHRF equations. No external dependencies.
 pub mod engine;
 pub mod omega;
+pub(crate) mod pool;
 pub mod search;
 
 use std::alloc::{alloc, dealloc, Layout as AllocationLayout};

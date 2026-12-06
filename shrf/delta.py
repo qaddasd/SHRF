@@ -10,7 +10,15 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from ._cuda_ops import cuda_delta_scan, cuda_delta_scan_available
+from ._cuda_ops import (
+    cuda_delta_assoc_sparse_inplace,
+    cuda_delta_scan,
+    cuda_delta_scan_available,
+    cuda_delta_step,
+    cuda_delta_step_available,
+    cuda_delta_step_inplace,
+    get_delta_cuda_module,
+)
 from ._stream import (
     compact_mask,
     gather_time,
@@ -46,10 +54,15 @@ class SHRFDeltaConfig:
     surprise_gate: bool = False
     use_output_gate: bool = False
     strict_checks: bool = True
+    use_short_conv: bool = False
+    short_conv_size: int = 4
+    use_output_norm: bool = False
+    assoc_decay: bool = False
+    decay_bias_range: tuple[float, float] = (1.5, 5.5)
 
     def __post_init__(self):
         for name in ("d_model", "sem_heads", "assoc_slots", "r_key", "d_value",
-                     "chunk_size", "write_lag", "seed", "assoc_heads"):
+                     "chunk_size", "write_lag", "seed", "assoc_heads", "short_conv_size"):
             value = getattr(self, name)
             if type(value) is not int:
                 raise ValueError(f"{name} must be an integer")
@@ -73,6 +86,17 @@ class SHRFDeltaConfig:
             raise ValueError("assoc_gate_bias must be finite")
         if not math.isfinite(self.load_balance_weight) or self.load_balance_weight < 0:
             raise ValueError("load_balance_weight must be finite and non-negative")
+        if self.short_conv_size < 1:
+            raise ValueError("short_conv_size must be positive")
+        if isinstance(self.decay_bias_range, list):
+            self.decay_bias_range = tuple(float(v) for v in self.decay_bias_range)
+        if (
+            not isinstance(self.decay_bias_range, tuple)
+            or len(self.decay_bias_range) != 2
+            or not all(math.isfinite(float(v)) for v in self.decay_bias_range)
+            or float(self.decay_bias_range[0]) > float(self.decay_bias_range[1])
+        ):
+            raise ValueError("decay_bias_range must be an ordered pair of finite floats")
 
     @property
     def total_heads(self) -> int:
@@ -85,35 +109,62 @@ class SHRFDeltaState:
     previous_key: Tensor
     count: Tensor
     tape: None = None  # Compatibility marker for StreamTransaction.watch
+    conv_state: Tensor | None = None
+
+
+def _prefix_prod_small(x: Tensor) -> Tensor:
+    """Exact prefix product along dim -2 for small lengths (<= 8) without cumprod NaN at 0."""
+    n = x.shape[-2]
+    if n <= 1:
+        return x
+    p = x
+    step = 1
+    while step < n:
+        ones = x.new_ones((*p.shape[:-2], step, p.shape[-1]))
+        shifted = torch.cat((ones, p[..., :-step, :]), dim=-2)
+        p = p * shifted
+        step *= 2
+    return p
+
+
+def _subchunk_decay_mats(kc: Tensor, qc: Tensor, ac: Tensor) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Build exact chunk decay prefixes and intra-chunk dot matrices without log/exp/clamp."""
+    c = kc.shape[-2]
+    dec0 = _prefix_prod_small(ac)
+    end_dec = dec0[..., -1:, :]
+    ones = ac.new_ones((*ac.shape[:-2], 1, ac.shape[-1]))
+    if c == 1:
+        w_end_dec = ones
+    else:
+        tail_prod = _prefix_prod_small(ac[..., 1:, :].flip(-2)).flip(-2)
+        w_end_dec = torch.cat((tail_prod, ones), dim=-2)
+
+    qk = torch.diag_embed((qc * kc).sum(dim=-1), offset=0)
+    kk = qk.new_zeros(qk.shape)
+    k_shift = kc
+    for d in range(1, c):
+        k_shift = k_shift[..., :-1, :] * ac[..., d:, :]
+        kk = kk + torch.diag_embed((kc[..., d:, :] * k_shift).sum(dim=-1), offset=-d)
+        qk = qk + torch.diag_embed((qc[..., d:, :] * k_shift).sum(dim=-1), offset=-d)
+    return dec0, end_dec, w_end_dec, kk, qk
 
 
 def _delta_scan_chunk(
     kc: Tensor,
     vc: Tensor,
     qc: Tensor,
-    lac: Tensor,
+    ac: Tensor,
     bc: Tensor,
     cur: Tensor,
     eye: Tensor,
-    causal: Tensor,
-    strict: Tensor,
 ) -> tuple[Tensor, Tensor]:
     c = kc.shape[2]
-    cum = lac.cumsum(dim=2)
-    mid = cum[:, :, c // 2 : c // 2 + 1].detach()
-    rel = (cum - mid).clamp(-40.0, 40.0)
-    dec_rel = rel.exp()
-    inv_rel = (-rel).exp()
-    kk = torch.matmul(kc * dec_rel, (kc * inv_rel).transpose(-1, -2))
-    mat_a = kk.masked_fill(~strict[:c, :c], 0.0) * bc.unsqueeze(-1)
-    dec0 = cum.clamp(min=-80.0).exp()
+    dec0, end_dec, w_end_dec, kk, qk = _subchunk_decay_mats(kc, qc, ac)
+    mat_a = kk * bc.unsqueeze(-1)
     pred0 = torch.matmul(kc * dec0, cur)
     rhs = bc.unsqueeze(-1) * (vc - pred0)
     w = torch.linalg.solve_triangular(eye[:c, :c] + mat_a, rhs, upper=False, unitriangular=True)
-    qk = torch.matmul(qc * dec_rel, (kc * inv_rel).transpose(-1, -2)).masked_fill(~causal[:c, :c], 0.0)
     y_c = torch.matmul(qc * dec0, cur) + torch.matmul(qk, w)
-    end_dec = cum[:, :, -1:].clamp(min=-80.0).exp()
-    w_end_dec = (cum[:, :, -1:] - cum).clamp(min=-80.0).exp()
     cur = cur * end_dec.transpose(-1, -2) + torch.matmul((kc * w_end_dec).transpose(-1, -2), w)
     return y_c, cur
 
@@ -122,12 +173,12 @@ def _delta_scan_vec_assoc(
     k: Tensor,
     v: Tensor,
     q: Tensor,
-    log_a: Tensor,
+    alpha: Tensor,
     beta: Tensor,
     cur: Tensor,
     sub: int,
 ) -> tuple[Tensor, Tensor]:
-    """Two-level vectorized scan over sub-chunks of length <= 8 (zero clamp distortion)."""
+    """Two-level vectorized scan over sub-chunks of length <= 8 without log/exp/clamp."""
     batch, heads, length, r = k.shape
     q_dim = v.shape[-1]
     n_full = length // sub
@@ -139,31 +190,19 @@ def _delta_scan_vec_assoc(
         kc = k[:, :, :end_full].view(batch, heads, n_full, sub, r)
         vc = v[:, :, :end_full].view(batch, heads, n_full, sub, q_dim)
         qc = q[:, :, :end_full].view(batch, heads, n_full, sub, r)
-        lac = log_a[:, :, :end_full].view(batch, heads, n_full, sub, r)
+        ac = alpha[:, :, :end_full].view(batch, heads, n_full, sub, r)
         bc = beta[:, :, :end_full].view(batch, heads, n_full, sub)
 
         eye = torch.eye(sub, device=k.device, dtype=k.dtype)
-        causal = torch.tril(torch.ones((sub, sub), device=k.device, dtype=torch.bool), diagonal=0)
-        strict = torch.tril(torch.ones((sub, sub), device=k.device, dtype=torch.bool), diagonal=-1)
-
-        cum = lac.cumsum(dim=-2)
-        mid = cum[..., sub // 2 : sub // 2 + 1, :].detach()
-        rel = (cum - mid).clamp(-40.0, 40.0)
-        dec_rel = rel.exp()
-        inv_rel = (-rel).exp()
-        kk = torch.matmul(kc * dec_rel, (kc * inv_rel).transpose(-1, -2))
-        mat_a = kk.masked_fill(~strict, 0.0) * bc.unsqueeze(-1)
-        dec0 = cum.clamp(min=-80.0).exp()
+        dec0, end_dec, w_end_dec, kk, qk = _subchunk_decay_mats(kc, qc, ac)
+        mat_a = kk * bc.unsqueeze(-1)
         kc_dec0 = kc * dec0
         qc_dec0 = qc * dec0
         rhs_cat = torch.cat((bc.unsqueeze(-1) * vc, bc.unsqueeze(-1) * kc_dec0), dim=-1)
         sol = torch.linalg.solve_triangular(eye + mat_a, rhs_cat, upper=False, unitriangular=True)
         w_v, u_mat = sol.split((q_dim, r), dim=-1)
-        qk = torch.matmul(qc * dec_rel, (kc * inv_rel).transpose(-1, -2)).masked_fill(~causal, 0.0)
         y_local = torch.matmul(qk, w_v)
         q_eff = qc_dec0 - torch.matmul(qk, u_mat)
-        end_dec = cum[..., -1:, :].clamp(min=-80.0).exp()
-        w_end_dec = (cum[..., -1:, :] - cum).clamp(min=-80.0).exp()
         k_w_end = (kc * w_end_dec).transpose(-1, -2)
         b_chunk = torch.matmul(k_w_end, w_v)
         m_chunk = torch.diag_embed(end_dec.squeeze(-2)) - torch.matmul(k_w_end, u_mat)
@@ -194,16 +233,37 @@ def _delta_scan_vec_assoc(
 
     if rem > 0:
         eye_r = torch.eye(rem, device=k.device, dtype=k.dtype)
-        causal_r = torch.tril(torch.ones((rem, rem), device=k.device, dtype=torch.bool), diagonal=0)
-        strict_r = torch.tril(torch.ones((rem, rem), device=k.device, dtype=torch.bool), diagonal=-1)
         y_rem, cur = _delta_scan_chunk(
             k[:, :, n_full * sub :], v[:, :, n_full * sub :], q[:, :, n_full * sub :],
-            log_a[:, :, n_full * sub :], beta[:, :, n_full * sub :],
-            cur, eye_r, causal_r, strict_r,
+            alpha[:, :, n_full * sub :], beta[:, :, n_full * sub :],
+            cur, eye_r,
         )
         outs.append(y_rem)
 
     return (outs[0] if len(outs) == 1 else torch.cat(outs, dim=2)), cur
+
+
+@torch.jit.script
+def _delta_scan_jit(
+    k: Tensor,
+    v: Tensor,
+    q: Tensor,
+    alpha: Tensor,
+    beta: Tensor,
+    cur: Tensor,
+) -> tuple[Tensor, Tensor]:
+    length = k.shape[2]
+    ys: list[Tensor] = []
+    for t in range(length):
+        decayed = cur * alpha[:, :, t].unsqueeze(-1)
+        kc = k[:, :, t]
+        vc = v[:, :, t]
+        qc = q[:, :, t]
+        pred = torch.matmul(kc.unsqueeze(-2), decayed).squeeze(-2)
+        w = beta[:, :, t].unsqueeze(-1) * (vc - pred)
+        cur = decayed + kc.unsqueeze(-1) * w.unsqueeze(-2)
+        ys.append(torch.matmul(qc.unsqueeze(-2), cur).squeeze(-2))
+    return torch.stack(ys, dim=2), cur
 
 
 def delta_scan(
@@ -237,8 +297,17 @@ def delta_scan(
     k, v, q, alpha, beta = (t.to(work_dtype) for t in (k, v, q, alpha, beta))
     cur = state.to(work_dtype)
 
+    if torch.jit.is_tracing():
+        y_jit, next_state = _delta_scan_jit(k, v, q, alpha, beta, cur)
+        return y_jit.to(orig_dtype), next_state
+
     # Single-token fast path avoids building C x C triangular matrices.
     if length == 1:
+        if not torch.is_grad_enabled() and cuda_delta_step_available(k, v, cur):
+            y_cu, next_state = cuda_delta_step(
+                k[:, :, 0], v[:, :, 0], q[:, :, 0], alpha[:, :, 0], beta[:, :, 0], cur,
+            )
+            return y_cu.to(orig_dtype), next_state
         kc = k[:, :, 0]
         vc = v[:, :, 0]
         qc = q[:, :, 0]
@@ -256,36 +325,32 @@ def delta_scan(
         y_cu, next_state = cuda_delta_scan(k, v, q, alpha, beta, cur)
         return y_cu.to(orig_dtype), next_state
 
-    log_a = alpha.clamp_min(1e-4 if work_dtype == torch.float32 else 1e-12).log()
-    # Keep sub-chunk <= 8 so |cum - mid| <= 36.84 < 40 even at alpha=1e-4 (zero clamp error).
     sub = min(chunk_size, 8)
     if length >= 16:
         super_len = sub * 64
         if length <= super_len:
-            y_all, cur = _delta_scan_vec_assoc(k, v, q, log_a, beta, cur, sub)
+            y_all, cur = _delta_scan_vec_assoc(k, v, q, alpha, beta, cur, sub)
             return y_all.to(orig_dtype), cur
         outs = []
         for start in range(0, length, super_len):
             end = min(start + super_len, length)
             y_part, cur = _delta_scan_vec_assoc(
                 k[:, :, start:end], v[:, :, start:end], q[:, :, start:end],
-                log_a[:, :, start:end], beta[:, :, start:end], cur, sub,
+                alpha[:, :, start:end], beta[:, :, start:end], cur, sub,
             )
             outs.append(y_part.to(orig_dtype))
         return torch.cat(outs, dim=2), cur
 
-    block = min(chunk_size, 9)
+    block = min(chunk_size, 8)
     outputs = []
     eye = torch.eye(block, device=k.device, dtype=work_dtype)
-    causal = torch.tril(torch.ones((block, block), device=k.device, dtype=torch.bool), diagonal=0)
-    strict = torch.tril(torch.ones((block, block), device=k.device, dtype=torch.bool), diagonal=-1)
 
     for start in range(0, length, block):
         end = min(start + block, length)
         y_c, cur = _delta_scan_chunk(
             k[:, :, start:end], v[:, :, start:end], q[:, :, start:end],
-            log_a[:, :, start:end], beta[:, :, start:end],
-            cur, eye, causal, strict,
+            alpha[:, :, start:end], beta[:, :, start:end],
+            cur, eye,
         )
         outputs.append(y_c.to(orig_dtype))
 
@@ -324,8 +389,9 @@ class SHRFDeltaLayer(nn.Module):
         self.sv = nn.Linear(cfg.d_model, cfg.sem_heads * cfg.d_value, bias=False)
         self.s_alpha = nn.Linear(cfg.d_model, cfg.sem_heads * cfg.r_key)
         nn.init.zeros_(self.s_alpha.weight)
+        lo_bias, hi_bias = float(cfg.decay_bias_range[0]), float(cfg.decay_bias_range[1])
         with torch.no_grad():
-            self.s_alpha.bias.copy_(torch.linspace(1.5, 5.5, cfg.r_key).repeat(cfg.sem_heads))
+            self.s_alpha.bias.copy_(torch.linspace(lo_bias, hi_bias, cfg.r_key).repeat(cfg.sem_heads))
         self.s_beta = nn.Linear(cfg.d_model, cfg.sem_heads)
         nn.init.zeros_(self.s_beta.weight)
         nn.init.constant_(self.s_beta.bias, 0.0)
@@ -346,6 +412,19 @@ class SHRFDeltaLayer(nn.Module):
         self.a_beta = nn.Linear(cfg.d_model, ah)
         nn.init.zeros_(self.a_beta.weight)
         nn.init.constant_(self.a_beta.bias, cfg.assoc_gate_bias)
+        if cfg.assoc_decay:
+            self.a_alpha = nn.Linear(cfg.d_model, ah * cfg.r_key)
+            nn.init.zeros_(self.a_alpha.weight)
+            with torch.no_grad():
+                self.a_alpha.bias.copy_(torch.linspace(max(lo_bias, 0.5), hi_bias, cfg.r_key).repeat(ah))
+        else:
+            self.a_alpha = None
+
+        if cfg.use_short_conv:
+            conv_dim = 2 * cfg.sem_heads * cfg.r_key
+            self.short_conv = nn.Conv1d(conv_dim, conv_dim, kernel_size=cfg.short_conv_size, groups=conv_dim, bias=True)
+        else:
+            self.short_conv = None
 
         self.sem_rope = RotaryEmbedding(cfg.r_key, cfg.rope_theta, 1.0, "half") if cfg.use_rope else None
         if cfg.surprise_gate:
@@ -353,6 +432,8 @@ class SHRFDeltaLayer(nn.Module):
             nn.init.zeros_(self.a_surprise.weight)
         else:
             self.a_surprise = None
+
+        self.o_norm = nn.Parameter(torch.ones(cfg.sem_heads + ah, cfg.d_value)) if cfg.use_output_norm else None
 
         if cfg.use_output_gate:
             self.o_gate = nn.Linear(cfg.d_model, (cfg.sem_heads + ah) * cfg.d_value, bias=True)
@@ -364,6 +445,7 @@ class SHRFDeltaLayer(nn.Module):
         self.W_o = nn.Linear((cfg.sem_heads + ah) * cfg.d_value, cfg.d_model, bias=False)
         self._stream_owner = uuid4().hex
         self.last_aux = 0.0
+        self._w_cat_cache = None
 
     def _stream_stamp(self):
         tensors = [
@@ -372,6 +454,12 @@ class SHRFDeltaLayer(nn.Module):
             self.ak.weight, self.aq_delta.weight, self.av.weight,
             self.a_route, self.a_rbias, self.a_beta.weight, self.a_beta.bias,
         ]
+        if self.a_alpha is not None:
+            tensors.extend((self.a_alpha.weight, self.a_alpha.bias))
+        if self.short_conv is not None:
+            tensors.extend((self.short_conv.weight, self.short_conv.bias))
+        if self.o_norm is not None:
+            tensors.append(self.o_norm)
         if self.a_surprise is not None:
             tensors.append(self.a_surprise.weight)
         if self.o_gate is not None:
@@ -402,7 +490,11 @@ class SHRFDeltaLayer(nn.Module):
         c = self.cfg
         elem_size = 8 if dtype == torch.float64 else 4
         floats = c.total_heads * c.r_key * c.d_value + c.assoc_heads * c.r_key
-        return batch * (floats * elem_size + 8)
+        conv_floats = (
+            2 * c.sem_heads * c.r_key * (c.short_conv_size - 1)
+            if (c.use_short_conv and c.short_conv_size > 1) else 0
+        )
+        return batch * ((floats + conv_floats) * elem_size + 8)
 
     def init_state(self, B: int, device=None, dtype=None, *, bind: bool = True) -> SHRFDeltaState:
         c = self.cfg
@@ -411,7 +503,15 @@ class SHRFDeltaLayer(nn.Module):
         memory = torch.zeros((B, c.total_heads, c.r_key, c.d_value), device=device, dtype=dtype)
         previous_key = torch.zeros((B, c.assoc_heads, c.r_key), device=device, dtype=dtype)
         count = torch.zeros(B, device=device, dtype=torch.long)
-        state = SHRFDeltaState(memory=memory, previous_key=previous_key, count=count)
+        conv_state = (
+            torch.zeros(
+                (B, 2 * c.sem_heads * c.r_key, c.short_conv_size - 1),
+                device=device,
+                dtype=self.ak.weight.dtype,
+            )
+            if (c.use_short_conv and c.short_conv_size > 1) else None
+        )
+        state = SHRFDeltaState(memory=memory, previous_key=previous_key, count=count, conv_state=conv_state)
         if bind:
             self._bind_state(state)
         return state
@@ -419,7 +519,7 @@ class SHRFDeltaLayer(nn.Module):
     def _fused_projections(self, x: Tensor):
         c = self.cfg
         H_s, ah, r, q = c.sem_heads, c.assoc_heads, c.r_key, c.d_value
-        w_cat = torch.cat((
+        weights: list[Tensor] = [
             self.sq.weight,
             self.sk.weight,
             self.sv.weight,
@@ -429,54 +529,144 @@ class SHRFDeltaLayer(nn.Module):
             self.s_alpha.weight,
             self.s_beta.weight,
             self.a_beta.weight,
-        ), dim=0)
+        ]
+        splits: list[int] = [H_s * r, H_s * r, H_s * q, ah * r, ah * r, ah * q, H_s * r, H_s, ah]
+        if self.a_alpha is not None:
+            weights.append(self.a_alpha.weight)
+            splits.append(ah * r)
+        if self.o_gate is not None:
+            weights.append(self.o_gate.weight)
+            splits.append((H_s + ah) * q)
+
+        if not torch.is_grad_enabled() and not any(w.is_inference() for w in weights):
+            key = (x.device, weights[0].dtype, tuple(w._version for w in weights))
+            cached = self._w_cat_cache
+            if cached is not None and cached[0] == key:
+                w_cat = cached[1]
+            else:
+                w_cat = torch.cat(weights, dim=0)
+                self._w_cat_cache = (key, w_cat)
+        else:
+            w_cat = torch.cat(weights, dim=0)
         proj = F.linear(x, w_cat)
-        splits = (H_s * r, H_s * r, H_s * q, ah * r, ah * r, ah * q, H_s * r, H_s, ah)
-        sq_r, sk_r, sv_r, ak_raw, aq_d, av_r, sa_r, sb_r, ab_r = proj.split(splits, dim=-1)
+        parts = proj.split(splits, dim=-1)
+        sq_r, sk_r, sv_r, ak_raw, aq_d, av_r, sa_r, sb_r, ab_r = parts[:9]
+        idx = 9
+        a_alpha_r = None
+        if self.a_alpha is not None:
+            a_alpha_r = parts[idx] + self.a_alpha.bias
+            idx += 1
+        o_gate_r = None
+        if self.o_gate is not None:
+            o_gate_r = parts[idx] + self.o_gate.bias
         sa_r = sa_r + self.s_alpha.bias
         sb_r = sb_r + self.s_beta.bias
         ab_r = ab_r + self.a_beta.bias
-        return sq_r, sk_r, sv_r, ak_raw, aq_d, av_r, sa_r, sb_r, ab_r
+        qk_cat = proj[:, :, : 2 * H_s * r]
+        return sq_r, sk_r, sv_r, ak_raw, aq_d, av_r, sa_r, sb_r, ab_r, a_alpha_r, o_gate_r, qk_cat
 
     def _span(self, x, state, write_weight, valid_batch, balance):
         c = self.cfg
         B, T, _ = x.shape
         H_s, ah, J, r, q = c.sem_heads, c.assoc_heads, c.assoc_slots, c.r_key, c.d_value
 
-        sq_r, sk_r, sv_r, ak_raw, aq_d, av_r, sa_r, sb_r, ab_r = self._fused_projections(x)
+        sq_r, sk_r, sv_r, ak_raw, aq_d, av_r, sa_r, sb_r, ab_r, a_alpha_r, o_gate_r, qk_cat = (
+            self._fused_projections(x)
+        )
 
-        sq = F.normalize(sq_r.unflatten(-1, (H_s, r)).transpose(1, 2), dim=-1, eps=1e-6)
-        sk = F.normalize(sk_r.unflatten(-1, (H_s, r)).transpose(1, 2), dim=-1, eps=1e-6)
+        next_conv = None
+        if self.short_conv is not None:
+            conv_dim = 2 * H_s * r
+            qk_in = qk_cat.transpose(1, 2)  # [B, conv_dim, T] without extra torch.cat
+            k_sz = c.short_conv_size
+            if k_sz == 1:
+                w_c = self.short_conv.weight.to(qk_in.dtype)
+                b_c = self.short_conv.bias.to(qk_in.dtype)
+                y_c = F.conv1d(qk_in, w_c, b_c, groups=conv_dim)
+            elif T == 1 and not torch.jit.is_tracing() and not (torch.is_grad_enabled() or x.requires_grad):
+                conv_prev = state.conv_state.to(qk_in.dtype)
+                w_c = self.short_conv.weight.squeeze(1).to(qk_in.dtype)
+                b_c = self.short_conv.bias.to(qk_in.dtype)
+                y_c = (
+                    (conv_prev * w_c[:, :-1].unsqueeze(0)).sum(dim=-1)
+                    + qk_in[:, :, 0] * w_c[:, -1].unsqueeze(0)
+                    + b_c.unsqueeze(0)
+                ).unsqueeze(-1)
+                next_conv = (
+                    torch.cat((state.conv_state[:, :, 1:], qk_in.to(state.conv_state.dtype)), dim=-1)
+                    if k_sz > 2
+                    else qk_in.to(state.conv_state.dtype)
+                )
+            else:
+                full_c = torch.cat((state.conv_state.to(qk_in.dtype), qk_in), dim=-1)
+                w_c = self.short_conv.weight.to(full_c.dtype)
+                b_c = self.short_conv.bias.to(full_c.dtype)
+                y_c = F.conv1d(full_c, w_c, b_c, groups=conv_dim)
+                next_conv = full_c[:, :, -(k_sz - 1):].to(state.conv_state.dtype)
+            sq_r, sk_r = F.silu(y_c).transpose(1, 2).split(H_s * r, dim=-1)
+
+        work_dtype = torch.float32 if sq_r.dtype in (torch.float16, torch.bfloat16) else sq_r.dtype
+        sq = F.normalize(sq_r.to(work_dtype).unflatten(-1, (H_s, r)).transpose(1, 2), dim=-1, eps=1e-6)
+        sk = F.normalize(sk_r.to(work_dtype).unflatten(-1, (H_s, r)).transpose(1, 2), dim=-1, eps=1e-6)
         sv = sv_r.unflatten(-1, (H_s, q)).transpose(1, 2)
-        s_alpha = sa_r.sigmoid().unflatten(-1, (H_s, r)).transpose(1, 2)
-        s_beta = sb_r.sigmoid().transpose(1, 2)
+        s_alpha = sa_r.to(work_dtype).sigmoid().unflatten(-1, (H_s, r)).transpose(1, 2)
+        s_beta = sb_r.to(work_dtype).sigmoid().transpose(1, 2)
 
         if self.sem_rope is not None:
-            rel_pos = torch.arange(T, device=x.device, dtype=torch.long).unsqueeze(0)
-            positions = state.count.unsqueeze(1) + rel_pos
+            if T == 1:
+                positions = state.count.unsqueeze(1)
+            else:
+                rel_pos = torch.arange(T, device=x.device, dtype=torch.long).unsqueeze(0)
+                positions = state.count.unsqueeze(1) + rel_pos
             sq, sk = self.sem_rope.apply(sq, sk, positions)
 
         if write_weight is not None:
             s_beta = s_beta * write_weight.unsqueeze(1).to(s_beta.dtype)
 
-        ak_raw_h = ak_raw.unflatten(-1, (ah, r))  # [B, T, ah, r]
+        ak_raw_h = ak_raw.to(work_dtype).unflatten(-1, (ah, r))  # [B, T, ah, r]
         ak = F.normalize(ak_raw_h, dim=-1, eps=1e-6)
-        aq = F.normalize(ak_raw_h + aq_d.unflatten(-1, (ah, r)), dim=-1, eps=1e-6)
+        aq = F.normalize(ak_raw_h + aq_d.to(work_dtype).unflatten(-1, (ah, r)), dim=-1, eps=1e-6)
         av = av_r.unflatten(-1, (ah, q))  # [B, T, ah, q]
+
+        strict = c.strict_checks and not is_fast_mode()
+        can_inplace_cuda = (
+            T == 1
+            and not strict
+            and not torch.jit.is_tracing()
+            and not torch.is_grad_enabled()
+            and valid_batch is None
+            and state.memory.is_cuda
+            and state.memory.dtype == torch.float32
+            and state.memory.stride(-1) == 1
+            and state.memory.stride(-2) == q
+            and r <= 64
+            and q <= 128
+            and get_delta_cuda_module() is not None
+        )
+        if can_inplace_cuda and getattr(state, "_cow_shared", False):
+            state.memory = state.memory.clone()
+            state._cow_shared = False
 
         if self.a_surprise is not None:
             # Causal two-stage scan so surprise uses exact semantic causal predictions
-            with torch.autocast(device_type=x.device.type, enabled=False):
-                y_sem_t, next_sem_mem = delta_scan(
-                    sk, sv, sq, s_alpha, s_beta, state.memory[:, :H_s], chunk_size=c.chunk_size,
+            if can_inplace_cuda:
+                sv_step = sv[:, :, 0].to(work_dtype)
+                y_sem_t = cuda_delta_step_inplace(
+                    sk[:, :, 0], sv_step, sq[:, :, 0], s_alpha[:, :, 0], s_beta[:, :, 0], state.memory, 0,
                 )
+                next_sem_mem = state.memory[:, :H_s]
+            else:
+                with torch.autocast(device_type=x.device.type, enabled=False):
+                    y_sem_t, next_sem_mem = delta_scan(
+                        sk, sv, sq, s_alpha, s_beta, state.memory[:, :H_s], chunk_size=c.chunk_size,
+                    )
             y_sem = y_sem_t.transpose(1, 2).flatten(-2)
             surprise_err = sv.transpose(1, 2).flatten(-2) - y_sem.to(sv.dtype)
             ab_r = ab_r + self.a_surprise(surprise_err.to(self.a_surprise.weight.dtype))
         else:
             y_sem_t = next_sem_mem = None
 
-        abeta = ab_r.sigmoid()  # [B, T, ah]
+        abeta = ab_r.to(work_dtype).sigmoid()  # [B, T, ah]
         if c.gate_power != 1.0:
             abeta = abeta.pow(c.gate_power)
         if write_weight is not None:
@@ -485,25 +675,34 @@ class SHRFDeltaLayer(nn.Module):
         if c.write_lag:
             first_valid = (state.count > 0).to(abeta.dtype)  # [B]
             prev_k = state.previous_key.to(ak.dtype).unsqueeze(1)  # [B, 1, ah, r]
-            ak_w = torch.cat((prev_k, ak[:, :-1]), dim=1)  # [B, T, ah, r]
-            abeta = torch.cat((abeta[:, :1] * first_valid[:, None, None], abeta[:, 1:]), dim=1)
+            if T == 1 and not torch.jit.is_tracing():
+                ak_w = prev_k
+                abeta = abeta * first_valid[:, None, None]
+            else:
+                ak_w = torch.cat((prev_k, ak[:, :-1]), dim=1)  # [B, T, ah, r]
+                abeta = torch.cat((abeta[:, :1] * first_valid[:, None, None], abeta[:, 1:]), dim=1)
         else:
             ak_w = ak
 
         route_dir = self.a_route.to(aq.dtype)
         route_bias = self.a_rbias.to(aq.dtype)
+        inv_tau = 1.0 / c.route_tau
         if ah == 1:
             aq_s, akw_s = aq[:, :, 0], ak_w[:, :, 0]
-            r_read_logits = (aq_s @ route_dir.T + route_bias) / c.route_tau  # [B, T, J]
-            r_write_logits = (akw_s @ route_dir.T + route_bias) / c.route_tau
+            r_read_logits = (aq_s @ route_dir.T + route_bias) * inv_tau  # [B, T, J]
+            r_write_logits = (akw_s @ route_dir.T + route_bias) * inv_tau
         else:
-            # route_dir: [ah, J, r], aq: [B, T, ah, r]
-            r_read_logits = (torch.einsum("btar,ajr->btaj", aq, route_dir) + route_bias) / c.route_tau
-            r_write_logits = (torch.einsum("btar,ajr->btaj", ak_w, route_dir) + route_bias) / c.route_tau
+            # route_dir: [ah, J, r], aq/ak_w: [B, T, ah, r]
+            rd_t = route_dir.transpose(-1, -2)  # [ah, r, J]
+            qa_cat = torch.cat((aq, ak_w), dim=1).transpose(1, 2)  # [B, ah, 2*T, r]
+            rw_logits = (torch.matmul(qa_cat, rd_t).transpose(1, 2) + route_bias) * inv_tau
+            r_read_logits, r_write_logits = rw_logits.chunk(2, dim=1)
 
+        in_place_updated = False
         # True O(top_k) sparse execution for single-token inference when assoc_top_k < J.
         if (
             T == 1
+            and not torch.jit.is_tracing()
             and c.assoc_top_k is not None
             and c.assoc_top_k < J
             and not torch.is_grad_enabled()
@@ -518,36 +717,70 @@ class SHRFDeltaLayer(nn.Module):
             w_probs = w_vals.softmax(dim=-1)
 
             if y_sem_t is None:
-                with torch.autocast(device_type=x.device.type, enabled=False):
-                    y_sem_t, next_sem_mem = delta_scan(
-                        sk, sv, sq, s_alpha, s_beta, state.memory[:, :H_s], chunk_size=c.chunk_size,
+                if can_inplace_cuda:
+                    y_sem_t = cuda_delta_step_inplace(
+                        sk[:, :, 0], sv[:, :, 0].to(work_dtype), sq[:, :, 0],
+                        s_alpha[:, :, 0], s_beta[:, :, 0], state.memory, 0,
                     )
+                    next_sem_mem = state.memory[:, :H_s]
+                else:
+                    with torch.autocast(device_type=x.device.type, enabled=False):
+                        y_sem_t, next_sem_mem = delta_scan(
+                            sk, sv, sq, s_alpha, s_beta, state.memory[:, :H_s], chunk_size=c.chunk_size,
+                        )
                 y_sem = y_sem_t.transpose(1, 2).flatten(-2)
 
-            acc_dtype = torch.float64 if state.memory.dtype == torch.float64 else torch.float32
-            ass_mem = state.memory[:, H_s:].to(acc_dtype).view(B, ah, J, r, q)
-            w_mem = ass_mem.gather(2, w_idx[..., None, None].expand(-1, -1, -1, r, q))
-            ak_w_step = ak_w[:, 0].to(acc_dtype).unsqueeze(2)  # [B, ah, 1, r]
-            av_step = av[:, 0].to(acc_dtype).unsqueeze(2)    # [B, ah, 1, q]
-            ab_step = (abeta[:, 0].to(acc_dtype).unsqueeze(-1) * w_probs.to(acc_dtype))  # [B, ah, k_top]
-            pred_w = torch.matmul(ak_w_step.unsqueeze(-2), w_mem).squeeze(-2)
-            delta_w = ab_step.unsqueeze(-1) * (av_step - pred_w)
-            w_mem_new = w_mem + ak_w_step.unsqueeze(-1) * delta_w.unsqueeze(-2)
-            next_ass_mem = ass_mem.scatter(2, w_idx[..., None, None].expand(-1, -1, -1, r, q), w_mem_new)
+            if can_inplace_cuda:
+                a_opt = a_alpha_r[:, 0].to(work_dtype).sigmoid().view(B, ah, r) if a_alpha_r is not None else None
+                w_beta = abeta[:, 0].to(work_dtype).unsqueeze(-1) * w_probs.to(work_dtype)
+                y_ass_h = cuda_delta_assoc_sparse_inplace(
+                    ak_w[:, 0].to(work_dtype),
+                    av[:, 0].to(work_dtype),
+                    aq[:, 0].to(work_dtype),
+                    a_opt,
+                    w_idx,
+                    w_beta,
+                    r_idx,
+                    r_probs.to(work_dtype),
+                    state.memory,
+                    H_s,
+                    J,
+                )
+                y_ass = y_ass_h.unsqueeze(1).flatten(-2)
+                next_mem = state.memory
+                in_place_updated = True
+            else:
+                acc_dtype = torch.float64 if state.memory.dtype == torch.float64 else torch.float32
+                ass_mem = state.memory[:, H_s:].to(acc_dtype).view(B, ah, J, r, q)
+                if a_alpha_r is not None:
+                    a_alpha_step = a_alpha_r.to(acc_dtype).sigmoid().view(B, ah, 1, r, 1)
+                    ass_mem = ass_mem * a_alpha_step
+                w_mem = ass_mem.gather(2, w_idx[..., None, None].expand(-1, -1, -1, r, q))
+                ak_w_step = ak_w[:, 0].to(acc_dtype).unsqueeze(2)  # [B, ah, 1, r]
+                av_step = av[:, 0].to(acc_dtype).unsqueeze(2)    # [B, ah, 1, q]
+                ab_step = (abeta[:, 0].to(acc_dtype).unsqueeze(-1) * w_probs.to(acc_dtype))  # [B, ah, k_top]
+                pred_w = torch.matmul(ak_w_step.unsqueeze(-2), w_mem).squeeze(-2)
+                delta_w = ab_step.unsqueeze(-1) * (av_step - pred_w)
+                w_mem_new = w_mem + ak_w_step.unsqueeze(-1) * delta_w.unsqueeze(-2)
+                next_ass_mem = ass_mem.scatter(2, w_idx[..., None, None].expand(-1, -1, -1, r, q), w_mem_new)
 
-            r_mem = next_ass_mem.gather(2, r_idx[..., None, None].expand(-1, -1, -1, r, q))
-            aq_step = aq[:, 0].to(acc_dtype).unsqueeze(2)  # [B, ah, 1, r]
-            y_r = torch.matmul(aq_step.unsqueeze(-2), r_mem).squeeze(-2)  # [B, ah, k_top, q]
-            y_ass = (y_r * r_probs.to(acc_dtype).unsqueeze(-1)).sum(dim=2).unsqueeze(1).flatten(-2)  # [B, 1, ah*q]
-            next_mem = torch.cat((next_sem_mem, next_ass_mem.view(B, ah * J, r, q)), dim=1)
-            r_read = None
+                r_mem = next_ass_mem.gather(2, r_idx[..., None, None].expand(-1, -1, -1, r, q))
+                aq_step = aq[:, 0].to(acc_dtype).unsqueeze(2)  # [B, ah, 1, r]
+                y_r = torch.matmul(aq_step.unsqueeze(-2), r_mem).squeeze(-2)  # [B, ah, k_top, q]
+                y_ass = (y_r * r_probs.to(acc_dtype).unsqueeze(-1)).sum(dim=2).unsqueeze(1).flatten(-2)  # [B, 1, ah*q]
+                next_mem = torch.cat((next_sem_mem, next_ass_mem.view(B, ah * J, r, q)), dim=1)
+            bal_logits = r_read_logits * (c.route_tau / max(c.route_tau, 1.0)) if c.route_tau < 1.0 else r_read_logits
+            r_balance = bal_logits.softmax(dim=-1) if balance else None
         else:
+            bal_logits = r_read_logits * (c.route_tau / max(c.route_tau, 1.0)) if (balance and c.route_tau < 1.0) else r_read_logits
             if ah == 1:
                 r_read = _topk_softmax(r_read_logits, c.assoc_top_k).unsqueeze(2)  # [B, T, 1, J]
                 r_write = _topk_softmax(r_write_logits, c.assoc_top_k).unsqueeze(2)
+                r_balance = bal_logits.softmax(dim=-1).unsqueeze(2) if balance else None
             else:
                 r_read = _topk_softmax(r_read_logits, c.assoc_top_k)  # [B, T, ah, J]
                 r_write = _topk_softmax(r_write_logits, c.assoc_top_k)
+                r_balance = bal_logits.softmax(dim=-1) if balance else None
 
             # Associative keys/values shaped [B, ah * J, T, r/q]
             ak_h = ak_w.permute(0, 2, 1, 3).unsqueeze(2).expand(-1, -1, J, -1, -1).reshape(B, ah * J, T, r)
@@ -555,8 +788,12 @@ class SHRFDeltaLayer(nn.Module):
             av_h = av.permute(0, 2, 1, 3).unsqueeze(2).expand(-1, -1, J, -1, -1).reshape(B, ah * J, T, q)
             a_beta_h = (abeta.unsqueeze(-1) * r_write).reshape(B, T, ah * J).transpose(1, 2)
 
-            if y_sem_t is None:
+            if a_alpha_r is not None:
+                a_alpha_raw = a_alpha_r.to(work_dtype).sigmoid().unflatten(-1, (ah, r))
+                a_alpha = a_alpha_raw.permute(0, 2, 1, 3).unsqueeze(2).expand(-1, -1, J, -1, -1).reshape(B, ah * J, T, r)
+            else:
                 a_alpha = ak_h.new_ones(ak_h.shape)
+            if y_sem_t is None:
                 all_k = torch.cat((sk, ak_h), dim=1)
                 all_v = torch.cat((sv, av_h), dim=1)
                 all_q = torch.cat((sq, aq_h), dim=1)
@@ -569,7 +806,6 @@ class SHRFDeltaLayer(nn.Module):
                 y_sem = y_all[:, :H_s].transpose(1, 2).flatten(-2)
                 y_ass_raw = y_all[:, H_s:]
             else:
-                a_alpha = ak_h.new_ones(ak_h.shape)
                 with torch.autocast(device_type=x.device.type, enabled=False):
                     y_ass_raw, next_ass_mem = delta_scan(
                         ak_h, av_h, aq_h, a_alpha, a_beta_h, state.memory[:, H_s:], chunk_size=c.chunk_size,
@@ -579,33 +815,46 @@ class SHRFDeltaLayer(nn.Module):
             y_ass = (
                 y_ass_raw.view(B, ah, J, T, q).permute(0, 3, 1, 2, 4) * r_read.unsqueeze(-1)
             ).sum(3).flatten(-2)
-        y_cat = torch.cat((y_sem, y_ass), dim=-1).to(self.W_o.weight.dtype)
-        if self.o_gate is not None:
-            y_cat = y_cat * self.o_gate(x).sigmoid().to(y_cat.dtype)
-        out = self.W_o(y_cat)
+        if y_sem.dtype != y_ass.dtype:
+            y_sem = y_sem.to(y_ass.dtype)
+        y_cat_f = torch.cat((y_sem, y_ass), dim=-1)
+        if self.o_norm is not None:
+            y_h = y_cat_f.view(B, T, H_s + ah, q)
+            y_h_in = y_h.float() if y_h.dtype in (torch.float16, torch.bfloat16) else y_h
+            y_h_norm = y_h_in * torch.rsqrt(y_h_in.square().mean(-1, keepdim=True) + 1e-6)
+            y_cat_f = (y_h_norm * self.o_norm.to(y_h_norm.dtype)).flatten(-2)
+        if o_gate_r is not None:
+            y_cat_f = y_cat_f * o_gate_r.to(y_cat_f.dtype).sigmoid()
+        out = self.W_o(y_cat_f.to(self.W_o.weight.dtype))
 
         next_prev = ak[:, -1].to(state.previous_key.dtype)
-        next_mem = next_mem.to(state.memory.dtype)
+        if not in_place_updated:
+            next_mem = next_mem.to(state.memory.dtype)
         if valid_batch is not None:
             out = out.masked_fill(~valid_batch[:, None, None], 0)
             next_mem = torch.where(valid_batch[:, None, None, None], next_mem, state.memory)
             next_prev = torch.where(valid_batch[:, None, None], next_prev, state.previous_key)
             next_count = state.count + T * valid_batch.to(state.count.dtype)
+            if next_conv is not None:
+                next_conv = torch.where(valid_batch[:, None, None], next_conv, state.conv_state)
         else:
             next_count = state.count + T
 
-        state.memory = next_mem
+        if not in_place_updated:
+            state.memory = next_mem
         state.previous_key = next_prev
         state.count = next_count
+        if next_conv is not None:
+            state.conv_state = next_conv
 
         balance_stats = None
-        if balance and r_read is not None:
-            weights = torch.ones((B, T), device=x.device, dtype=r_read.dtype)
+        if balance and r_balance is not None:
+            weights = torch.ones((B, T), device=x.device, dtype=r_balance.dtype)
             if write_weight is not None:
-                weights = weights * write_weight.detach().to(r_read.dtype)
+                weights = weights * write_weight.detach().to(r_balance.dtype)
             if valid_batch is not None:
-                weights = weights * valid_batch[:, None].to(r_read.dtype)
-            weighted_probs = r_read * weights[:, :, None, None]  # [B, T, ah, J]
+                weights = weights * valid_batch[:, None].to(r_balance.dtype)
+            weighted_probs = r_balance * weights[:, :, None, None]  # [B, T, ah, J]
             balance_stats = (weighted_probs.sum(dim=(0, 1)), weights.sum())
         return out, balance_stats
 
@@ -624,7 +873,12 @@ class SHRFDeltaLayer(nn.Module):
         if strict and (state.memory.shape != (B, c.total_heads, c.r_key, c.d_value)
                 or state.previous_key.shape != (B, c.assoc_heads, c.r_key)
                 or state.count.shape != (B,) or state.count.dtype != torch.long
-                or state.memory.device != x.device):
+                or state.memory.device != x.device
+                or (c.use_short_conv and c.short_conv_size > 1 and (
+                    state.conv_state is None
+                    or state.conv_state.shape != (B, 2 * c.sem_heads * c.r_key, c.short_conv_size - 1)
+                    or state.conv_state.device != x.device
+                ))):
             raise ValueError("Invalid recurrent storage for this delta layer")
         if write_weight is not None and write_weight.shape != (B, T):
             raise ValueError("Expected write_weight with shape [batch, time]")

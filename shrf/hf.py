@@ -16,7 +16,12 @@ from ._stream import fast_mode
 from .attention import AttentionConfig, LocalConfig
 from .cache import RecurrentCache
 from .config import SHRFConfig
-from .decoder import SHRFDecoder, chunked_cross_entropy, resolve_layer_types
+from .decoder import (
+    SHRFDecoder,
+    chunked_cross_entropy,
+    omega_v2_defaults,
+    resolve_layer_types,
+)
 from .delta import SHRFDeltaConfig
 
 _WEIGHT_FILES = (
@@ -133,10 +138,17 @@ class SHRFUniversalConfig:
             rank=self.local_rank,
             include_current=self.conv_include_current,
         )
+        is_v2_preset = (
+            isinstance(self.layer_types, str)
+            and self.layer_types.lower() in ("omega_v2", "foundation", "universal")
+        )
+        merged_delta_dict = {
+            **(omega_v2_defaults(self.hidden_size) if is_v2_preset else {}),
+            **{k: v for k, v in self.delta_config.items() if k not in ("d_model", "chunk_size")},
+        }
         delta_cfg = (
-            SHRFDeltaConfig(d_model=self.hidden_size, chunk_size=effective_chunk,
-                            **{k: v for k, v in self.delta_config.items() if k not in ("d_model", "chunk_size")})
-            if self.delta_config and "omega" in layers_resolved
+            SHRFDeltaConfig(d_model=self.hidden_size, chunk_size=effective_chunk, **merged_delta_dict)
+            if merged_delta_dict and "omega" in layers_resolved
             else None
         )
         shrf_cfg = (
@@ -200,6 +212,17 @@ class SHRFUniversalConfig:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        is_v2_preset = (
+            isinstance(self.layer_types, str)
+            and self.layer_types.lower() in ("omega_v2", "foundation", "universal")
+        )
+        if is_v2_preset:
+            v2_defs = omega_v2_defaults(self.hidden_size)
+            v2_defs["decay_bias_range"] = list(v2_defs["decay_bias_range"])
+            data["delta_config"] = {
+                **v2_defs,
+                **{k: v for k, v in self.delta_config.items() if k not in ("d_model", "chunk_size")},
+            }
         data["layer_types"] = list(self.resolved_layer_types())
         return data
 
@@ -251,6 +274,7 @@ class SHRFForCausalLM(nn.Module):
         logits_to_keep: int | None = None,
         chunk_loss_tokens: int | None = 512,
         write_weight: Tensor | None = None,
+        checkpoint_blocks: bool = False,
     ) -> CausalLMOutput:
         valid_mask = None if attention_mask is None else attention_mask.bool()
         if labels is not None and logits_to_keep is None:
@@ -260,6 +284,7 @@ class SHRFForCausalLM(nn.Module):
                 past_key_values,
                 write_weight=write_weight,
                 valid_mask=valid_mask,
+                checkpoint_blocks=checkpoint_blocks,
                 return_hidden=True,
             )
             shift_h = hidden[:, :-1]
@@ -282,6 +307,7 @@ class SHRFForCausalLM(nn.Module):
             past_key_values,
             write_weight=write_weight,
             valid_mask=valid_mask,
+            checkpoint_blocks=checkpoint_blocks,
             logits_to_keep=logits_to_keep,
         )
         loss = None
@@ -322,12 +348,14 @@ class SHRFForCausalLM(nn.Module):
         valid_mask = None if attention_mask is None else attention_mask.bool()
         with fast_mode(fast):
             logits, cache = self.model.prefill(input_ids, valid_mask=valid_mask)
-            generated = [input_ids]
-            batch = input_ids.shape[0]
+            batch, prompt_len = input_ids.shape
+            out = input_ids.new_empty((batch, prompt_len + max_new_tokens))
+            out[:, :prompt_len] = input_ids
+            written = 0
             finished = torch.zeros(batch, dtype=torch.bool, device=input_ids.device)
             pad_id = 0 if self.config.pad_token_id is None else int(self.config.pad_token_id)
 
-            for _ in range(max_new_tokens):
+            for step_idx in range(max_new_tokens):
                 step_logits = logits[:, -1]
                 if temperature <= 0.0:
                     next_tok = step_logits.argmax(dim=-1, keepdim=True)
@@ -337,16 +365,26 @@ class SHRFForCausalLM(nn.Module):
                         vals, _ = torch.topk(scaled, top_k, dim=-1)
                         scaled = scaled.masked_fill(scaled < vals[:, -1:], -torch.inf)
                     next_tok = torch.multinomial(scaled.softmax(dim=-1), num_samples=1)
-                next_tok = torch.where(finished[:, None], torch.full_like(next_tok, pad_id), next_tok)
-                generated.append(next_tok)
-                if eos_set:
-                    for eid in eos_set:
-                        finished = finished | (next_tok[:, 0] == eid)
-                if bool(finished.all()):
-                    break
-                step_mask = (~finished)[:, None]
-                logits, cache, _ = self.model(next_tok, cache, valid_mask=step_mask, return_last_logits=True)
-        return torch.cat(generated, dim=1)
+                if batch == 1:
+                    out[:, prompt_len + step_idx] = next_tok[:, 0]
+                    written += 1
+                    if eos_set and int(next_tok.item()) in eos_set:
+                        break
+                    if step_idx + 1 < max_new_tokens:
+                        logits, _, _ = self.model(next_tok, cache, return_last_logits=True)
+                else:
+                    next_tok = torch.where(finished[:, None], torch.full_like(next_tok, pad_id), next_tok)
+                    out[:, prompt_len + step_idx] = next_tok[:, 0]
+                    written += 1
+                    if eos_set:
+                        for eid in eos_set:
+                            finished = finished | (next_tok[:, 0] == eid)
+                    if eos_set and bool(finished.all()):
+                        break
+                    if step_idx + 1 < max_new_tokens:
+                        step_mask = (~finished)[:, None]
+                        logits, _, _ = self.model(next_tok, cache, valid_mask=step_mask, return_last_logits=True)
+        return out[:, : prompt_len + written]
 
     def save_pretrained(self, save_directory: str | Path, *, use_safetensors: bool = True) -> Path:
         out = self.config.save_pretrained(save_directory)
@@ -359,6 +397,24 @@ class SHRFForCausalLM(nn.Module):
             return out
         torch.save(state, out / "pytorch_model.bin")
         return out
+
+    def export_gguf(self, path: str | Path, *, quantize: str = "f32") -> Path:
+        """Export model config and weights to GGUF v3 binary format (f32, f16, or q8_0)."""
+        from .export import export_gguf
+
+        return export_gguf(self, path, quantize=quantize)
+
+    def export_torchscript(self, path: str | Path, *, seq_len: int = 16) -> Path:
+        """Export a traced stateless TorchScript prefill graph (.pt)."""
+        from .export import export_torchscript
+
+        return export_torchscript(self, path, seq_len=seq_len)
+
+    def export_onnx(self, path: str | Path, *, seq_len: int = 16, opset_version: int = 17) -> Path:
+        """Export an ONNX prefill graph with dynamic batch/sequence axes."""
+        from .export import export_onnx
+
+        return export_onnx(self, path, seq_len=seq_len, opset_version=opset_version)
 
     @classmethod
     def from_pretrained(
@@ -476,18 +532,42 @@ def load_safetensors_file(path: str | Path, *, device: str | torch.device = "cpu
     return tensors
 
 
+def _load_torch_weights(path: Path, *, map_location="cpu") -> dict[str, Tensor]:
+    try:
+        loaded = torch.load(path, map_location=map_location, weights_only=True, mmap=True)
+    except (TypeError, RuntimeError):
+        loaded = torch.load(path, map_location=map_location, weights_only=True)
+    if isinstance(loaded, dict) and "model" in loaded and isinstance(loaded["model"], dict):
+        return loaded["model"]
+    return loaded
+
+
 def _load_state_dict(directory: Path, *, map_location="cpu") -> dict[str, Tensor]:
     sf_path = directory / "model.safetensors"
     if sf_path.is_file():
         return load_safetensors_file(sf_path, device=map_location)
+    sf_index = directory / "model.safetensors.index.json"
+    if sf_index.is_file():
+        weight_map = json.loads(sf_index.read_text(encoding="utf-8")).get("weight_map", {})
+        merged: dict[str, Tensor] = {}
+        for shard_name in dict.fromkeys(weight_map.values()):
+            shard_path = directory / shard_name
+            if not shard_path.is_file():
+                raise FileNotFoundError(f"Missing safetensors shard {shard_path!r} referenced by {sf_index!r}")
+            merged.update(load_safetensors_file(shard_path, device=map_location))
+        return merged
+    pt_index = directory / "pytorch_model.bin.index.json"
+    if pt_index.is_file():
+        weight_map = json.loads(pt_index.read_text(encoding="utf-8")).get("weight_map", {})
+        merged = {}
+        for shard_name in dict.fromkeys(weight_map.values()):
+            shard_path = directory / shard_name
+            if not shard_path.is_file():
+                raise FileNotFoundError(f"Missing checkpoint shard {shard_path!r} referenced by {pt_index!r}")
+            merged.update(_load_torch_weights(shard_path, map_location=map_location))
+        return merged
     for name in _WEIGHT_FILES[1:]:
         candidate = directory / name
         if candidate.is_file():
-            try:
-                loaded = torch.load(candidate, map_location=map_location, weights_only=True, mmap=True)
-            except (TypeError, RuntimeError):
-                loaded = torch.load(candidate, map_location=map_location, weights_only=True)
-            if isinstance(loaded, dict) and "model" in loaded and isinstance(loaded["model"], dict):
-                return loaded["model"]
-            return loaded
+            return _load_torch_weights(candidate, map_location=map_location)
     raise FileNotFoundError(f"No weights file ({', '.join(_WEIGHT_FILES)}) found in {directory!r}")

@@ -31,12 +31,49 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x):
+        if (is_fast_mode() or x.dtype == torch.float16) and hasattr(F, "rms_norm"):
+            w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+            return F.rms_norm(x, self.weight.shape, w, self.eps)
         norm_input = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
         floor = math.sqrt(self.eps)
         scale = norm_input.detach().abs().amax(-1, keepdim=True).clamp_min(floor)
         scaled = norm_input / scale
         inverse_rms = torch.rsqrt(scaled.square().mean(-1, keepdim=True) + (floor / scale).square())
-        return self.weight * (scaled * inverse_rms).to(x.dtype)
+        w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+        return w * (scaled * inverse_rms).to(x.dtype)
+
+
+def optimizer_param_groups(
+    module: nn.Module,
+    weight_decay: float,
+    *,
+    allowed_params=None,
+) -> list[dict[str, object]]:
+    """Split trainable module parameters into decay and no-decay AdamW groups."""
+    decay: list[nn.Parameter] = []
+    no_decay: list[nn.Parameter] = []
+    norm_params = {
+        id(p)
+        for m in module.modules()
+        if isinstance(m, (RMSNorm, nn.LayerNorm))
+        for p in m.parameters(recurse=False)
+    }
+    allowed_ids = None if allowed_params is None else {id(p) for p in allowed_params}
+    for name, param in module.named_parameters():
+        if not param.requires_grad:
+            continue
+        if allowed_ids is not None and id(param) not in allowed_ids:
+            continue
+        if param.ndim < 2 or name.endswith(".bias") or id(param) in norm_params:
+            no_decay.append(param)
+        else:
+            decay.append(param)
+    groups: list[dict[str, object]] = []
+    if decay:
+        groups.append({"params": decay, "weight_decay": weight_decay})
+    if no_decay:
+        groups.append({"params": no_decay, "weight_decay": 0.0})
+    return groups
 
 
 class SwiGLU(nn.Module):
@@ -65,7 +102,7 @@ class SwiGLUMoE(nn.Module):
         self.experts = nn.ModuleList(SwiGLU(d, hidden) for _ in range(num_experts))
         self.last_aux = 0.0
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, valid_mask: torch.Tensor | None = None) -> torch.Tensor:
         orig_shape = x.shape
         flat = x.reshape(-1, orig_shape[-1])
         logits = self.router(flat).float()
@@ -73,24 +110,59 @@ class SwiGLUMoE(nn.Module):
         top_w, top_idx = probs.topk(self.top_k, dim=-1)
         top_w = (top_w / top_w.sum(dim=-1, keepdim=True).clamp_min(1e-8)).to(x.dtype)
 
-        # Load-balancing loss: N * sum_e(f_e * P_e)
+        flat_valid = None if valid_mask is None else valid_mask.reshape(-1)
+        if flat_valid is not None:
+            w_tok = flat_valid.to(probs.dtype).unsqueeze(-1)
+            top_w = top_w * w_tok.to(top_w.dtype)
+
+        # Load-balancing loss: N * sum_e(f_e * P_e), excluding padding tokens when valid_mask is given.
         if self.aux_weight != 0.0 and (torch.is_grad_enabled() or flat.requires_grad):
-            one_hot = F.one_hot(top_idx[:, 0], self.num_experts).to(probs.dtype)
-            f_e = one_hot.mean(dim=0)
-            p_e = probs.mean(dim=0)
-            self.last_aux = self.aux_weight * self.num_experts * (f_e * p_e).sum()
+            one_hot = F.one_hot(top_idx, self.num_experts).to(probs.dtype).mean(dim=1)
+            if flat_valid is not None:
+                w_tok = flat_valid.to(probs.dtype).unsqueeze(-1)
+                denom = w_tok.sum().clamp_min(1.0)
+                has_valid = (w_tok.sum() > 0).to(probs.dtype)
+                f_e = (one_hot * w_tok).sum(dim=0) / denom
+                p_e = (probs * w_tok).sum(dim=0) / denom
+                self.last_aux = has_valid * self.aux_weight * self.num_experts * (f_e * p_e).sum()
+            else:
+                f_e = one_hot.mean(dim=0)
+                p_e = probs.mean(dim=0)
+                self.last_aux = self.aux_weight * self.num_experts * (f_e * p_e).sum()
         else:
             self.last_aux = x.new_zeros(())
+
+        if flat.shape[0] == 1 and not torch.is_grad_enabled():
+            chosen = top_idx[0].tolist()
+            out_acc = self.experts[chosen[0]](flat) * top_w[0, 0]
+            for k_slot in range(1, self.top_k):
+                out_acc = out_acc + self.experts[chosen[k_slot]](flat) * top_w[0, k_slot]
+            return out_acc.reshape(orig_shape)
 
         out = torch.zeros_like(flat)
         flat_idx = top_idx.reshape(-1)
         flat_w = top_w.reshape(-1, 1)
         tok_idx = torch.arange(flat.shape[0], device=flat.device).repeat_interleave(self.top_k)
-        for e_id, expert in enumerate(self.experts):
-            sel = flat_idx == e_id
-            if sel.any():
-                chosen_tok = tok_idx[sel]
-                out.index_add_(0, chosen_tok, flat_w[sel] * expert(flat[chosen_tok]))
+        if flat_valid is not None:
+            keep = flat_valid.repeat_interleave(self.top_k)
+            flat_idx = flat_idx[keep]
+            flat_w = flat_w[keep]
+            tok_idx = tok_idx[keep]
+        if flat_idx.numel() > 0:
+            order = flat_idx.argsort(stable=False)
+            sorted_exp = flat_idx[order]
+            sorted_tok = tok_idx[order]
+            sorted_w = flat_w[order]
+            counts = torch.bincount(sorted_exp, minlength=self.num_experts).tolist()
+            sorted_in = flat.index_select(0, sorted_tok)
+            expert_outs = []
+            offset = 0
+            for e_id, count in enumerate(counts):
+                if count > 0:
+                    expert_outs.append(self.experts[e_id](sorted_in[offset : offset + count]) * sorted_w[offset : offset + count])
+                    offset += count
+            if expert_outs:
+                out.index_add_(0, sorted_tok, torch.cat(expert_outs, dim=0))
         return out.reshape(orig_shape)
 
 
@@ -108,6 +180,20 @@ class CausalLocalMixer(nn.Module):
     def forward(self, x, state=None, *, valid_mask=None):
         fast = is_fast_mode()
         raw = self.reduce(x)
+        if x.shape[1] == 1 and valid_mask is None and not torch.jit.is_tracing() and not (torch.is_grad_enabled() or x.requires_grad):
+            if state is None:
+                state = raw.new_zeros((x.shape[0], self.lags, raw.shape[-1]))
+            elif not fast and (not isinstance(state, torch.Tensor)
+                  or state.shape != (x.shape[0], self.lags, raw.shape[-1])
+                  or state.device != x.device or not state.is_floating_point()):
+                raise ValueError("Invalid local mixer history state")
+            taps_rev = self.taps.flip(0).to(raw.dtype)
+            mixed = (state.to(raw.dtype) * taps_rev.unsqueeze(0)).sum(dim=1, keepdim=True)
+            next_state = raw if self.lags == 1 else torch.cat((state[:, 1:].to(raw.dtype), raw), dim=1)
+            output = self.expand(mixed)
+            if not fast and not bool(torch.isfinite(output).all() & torch.isfinite(next_state).all()):
+                raise ValueError("Local mixer produced non-finite output or history")
+            return output, (next_state if fast else next_state.clone())
         valid_mask, order = compact_mask(normalize_mask(valid_mask, x.shape[:2], x.device))
         if order is not None:
             raw = gather_time(raw, order)
@@ -204,7 +290,8 @@ class LlamaSHRFBlock(nn.Module):
             if self.post_ln1 is not None:
                 h = self.post_ln1(h)
             x = x + h
-            ffn_out = self.mlp(self.ln2(x))
+            ffn_in = self.ln2(x)
+            ffn_out = self.mlp(ffn_in, valid_mask=valid_mask) if isinstance(self.mlp, SwiGLUMoE) else self.mlp(ffn_in)
             if self.post_ln2 is not None:
                 ffn_out = self.post_ln2(ffn_out)
             x = x + ffn_out

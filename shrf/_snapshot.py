@@ -316,6 +316,8 @@ def restore(decoder, checkpoint):
                 raise ValueError("Stream checkpoint block does not match AttentionLayer")
             values = {name: tensors[name] for name in _ATTENTION_TENSORS}
             mem = AttentionState(**values)
+            past_len = tensors["k_cache"].shape[2]
+            mem._has_left_pad = bool((tensors["count"] < past_len).any()) if past_len > 0 else False
         elif isinstance(block.mem, LocalLayer):
             if set(tensors) != {*_LOCAL_TENSORS, "local_history"}:
                 raise ValueError("Stream checkpoint block does not match LocalLayer")

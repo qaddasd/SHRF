@@ -194,7 +194,7 @@ def generate_with_tools(
             round_tokens.append(next_id)
             all_generated.append(next_id)
             step = torch.tensor([[next_id]], dtype=torch.long, device=device)
-            logits, cache, _ = decoder(step, cache, return_last_logits=True)
+            logits, _, _ = decoder(step, cache, return_last_logits=True)
 
             text_so_far = tokenizer.decode(round_tokens, skip_special_tokens=False)
             match = _TOOL_CALL_RE.search(text_so_far)

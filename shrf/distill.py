@@ -7,10 +7,12 @@ from dataclasses import dataclass
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
+from torch.utils.checkpoint import checkpoint
 
 from ._stream import fast_mode
 from .decoder import SHRFDecoder, chunked_cross_entropy, chunked_kl_divergence
 from .hf import SHRFForCausalLM
+from .integration import SwiGLUMoE, optimizer_param_groups
 
 
 def _unwrap_decoder(model: SHRFDecoder | SHRFForCausalLM) -> SHRFDecoder:
@@ -71,6 +73,7 @@ def _set_trainable(
     layer_indices: Sequence[int],
     *,
     train_all: bool = False,
+    include_post_norm: bool = True,
 ) -> list[nn.Parameter]:
     for p in student_dec.parameters():
         p.requires_grad_(train_all)
@@ -82,15 +85,28 @@ def _set_trainable(
             if blk.memory_gate is not None:
                 for p in blk.memory_gate.parameters():
                     p.requires_grad_(True)
-            if blk.post_ln1 is not None:
+            if include_post_norm and blk.post_ln1 is not None:
                 for p in blk.post_ln1.parameters():
                     p.requires_grad_(True)
     return [p for p in student_dec.parameters() if p.requires_grad]
 
 
+def _embed_text(decoder: SHRFDecoder, ids: Tensor) -> Tensor:
+    h = decoder.embed(ids)
+    if decoder.modality is not None:
+        h = decoder.modality._tag_modality(h, 0)
+    return h
+
+
+def _mlp_forward(block, x: Tensor, valid_mask: Tensor | None) -> Tensor:
+    if isinstance(block.mlp, SwiGLUMoE):
+        return block.mlp(x, valid_mask=valid_mask)
+    return block.mlp(x)
+
+
 @dataclass
 class DistillationConfig:
-    """Hyperparameters for 3-stage MOHAWK/RADLADS attention-to-SHRF distillation."""
+    """Hyperparameters for 3-stage MOHAWK/LoLCATs/RADLADS attention-to-SHRF distillation."""
 
     stage1_steps: int = 50
     stage2_steps: int = 50
@@ -105,6 +121,7 @@ class DistillationConfig:
     ce_weight: float = 0.1
     chunk_vocab_tokens: int = 256
     train_all_stage3: bool = False
+    checkpoint_blocks: bool = False
 
 
 def distill_stage1_operator_alignment(
@@ -127,11 +144,13 @@ def distill_stage1_operator_alignment(
         return {"stage1_loss": 0.0, "layers": float(len(indices))}
 
     batch_list = _iter_batches(batches)
-    params = _set_trainable(s_dec, indices, train_all=False)
+    # Keep post_ln1 fixed to the transplanted teacher weights in Stage 1 so operator MSE
+    # supervises magnitude cleanly instead of being washed out by post-norm rescaling.
+    params = _set_trainable(s_dec, indices, train_all=False, include_post_norm=False)
     if not params:
         return {"stage1_loss": 0.0, "layers": float(len(indices))}
 
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+    opt = torch.optim.AdamW(optimizer_param_groups(s_dec, weight_decay), lr=lr)
     s_dec.train()
     last_loss = 0.0
     with fast_mode(True):
@@ -139,24 +158,23 @@ def distill_stage1_operator_alignment(
             ids, mask = batch_list[step % len(batch_list)]
             valid_mask = None if mask is None else mask.bool()
             with torch.no_grad():
-                h = t_dec.embed(ids)
+                h = _embed_text(t_dec, ids)
                 teacher_pairs: dict[int, tuple[Tensor, Tensor]] = {}
                 target_set = set(indices)
                 for idx, tb in enumerate(t_dec.blocks):
                     norm_in = tb.ln1(h)
-                    t_mem_out, _ = tb.mem(norm_in, valid_mask=valid_mask)
-                    if idx in target_set:
-                        teacher_pairs[idx] = (norm_in.detach(), t_mem_out.detach())
-                    h_op = t_mem_out
+                    h_op, _ = tb.mem(norm_in, valid_mask=valid_mask)
                     if tb.memory_gate is not None:
                         h_op = h_op * tb.memory_gate(norm_in).sigmoid()
                     if tb.local is not None:
                         loc, _ = tb.local(norm_in, valid_mask=valid_mask)
                         h_op = h_op + loc
+                    if idx in target_set:
+                        teacher_pairs[idx] = (norm_in.detach(), h_op.detach())
                     if tb.post_ln1 is not None:
                         h_op = tb.post_ln1(h_op)
                     h = h + h_op
-                    ffn = tb.mlp(tb.ln2(h))
+                    ffn = _mlp_forward(tb, tb.ln2(h), valid_mask)
                     if tb.post_ln2 is not None:
                         ffn = tb.post_ln2(ffn)
                     h = h + ffn
@@ -164,13 +182,18 @@ def distill_stage1_operator_alignment(
             opt.zero_grad(set_to_none=True)
             total_loss = ids.new_zeros((), dtype=torch.float32)
             for idx in indices:
-                norm_in, t_mem_out = teacher_pairs[idx]
+                norm_in, t_op = teacher_pairs[idx]
                 sb = s_dec.blocks[idx]
-                s_mem_out, _ = sb.mem(norm_in, valid_mask=valid_mask)
+                s_op, _ = sb.mem(norm_in, valid_mask=valid_mask)
+                if sb.memory_gate is not None:
+                    s_op = s_op * sb.memory_gate(norm_in).sigmoid()
+                if sb.local is not None:
+                    loc, _ = sb.local(norm_in, valid_mask=valid_mask)
+                    s_op = s_op + loc
                 aux = getattr(sb.mem, "last_aux", 0.0)
                 loss_l = (
-                    _masked_mse(s_mem_out, t_mem_out, valid_mask)
-                    + cosine_weight * _cosine_distance(s_mem_out, t_mem_out, valid_mask)
+                    _masked_mse(s_op, t_op, valid_mask)
+                    + cosine_weight * _cosine_distance(s_op, t_op, valid_mask)
                     + (aux.float() if isinstance(aux, Tensor) else float(aux))
                 )
                 # Backward per layer so memory scales with a single block instead of all L blocks.
@@ -193,6 +216,7 @@ def distill_stage2_hidden_alignment(
     weight_decay: float = 0.01,
     grad_clip: float = 1.0,
     cosine_weight: float = 0.25,
+    checkpoint_blocks: bool = False,
 ) -> dict[str, float]:
     """Stage 2 (MOHAWK): Align end-to-end residual hidden-state trajectories across blocks."""
     t_dec = _unwrap_decoder(teacher).eval()
@@ -206,7 +230,7 @@ def distill_stage2_hidden_alignment(
     if not params:
         return {"stage2_loss": 0.0}
 
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+    opt = torch.optim.AdamW(optimizer_param_groups(s_dec, weight_decay), lr=lr)
     s_dec.train()
     target_set = set(indices)
     last_loss = 0.0
@@ -215,7 +239,7 @@ def distill_stage2_hidden_alignment(
             ids, mask = batch_list[step % len(batch_list)]
             valid_mask = None if mask is None else mask.bool()
             with torch.no_grad():
-                th = t_dec.embed(ids)
+                th = _embed_text(t_dec, ids)
                 t_states: list[Tensor] = []
                 for idx, tb in enumerate(t_dec.blocks):
                     th, _ = tb(th, valid_mask=valid_mask)
@@ -223,20 +247,25 @@ def distill_stage2_hidden_alignment(
                         t_states.append(th.detach())
 
             opt.zero_grad(set_to_none=True)
-            sh = s_dec.embed(ids)
+            sh = _embed_text(s_dec, ids)
             loss = ids.new_zeros((), dtype=torch.float32)
             t_ptr = 0
             for idx, sb in enumerate(s_dec.blocks):
-                sh, _ = sb(sh, valid_mask=valid_mask)
+                if checkpoint_blocks:
+                    sh, sb_aux = checkpoint(
+                        SHRFDecoder._train_block, sb, sh, None, valid_mask, True, use_reentrant=False
+                    )
+                else:
+                    sh, _ = sb(sh, valid_mask=valid_mask)
+                    sb_aux = getattr(sb, "last_aux", 0.0)
                 if idx in target_set:
                     target_h = t_states[t_ptr]
                     t_ptr += 1
-                    aux = getattr(sb, "last_aux", 0.0)
                     loss = (
                         loss
                         + _masked_mse(sh, target_h, valid_mask)
                         + cosine_weight * _cosine_distance(sh, target_h, valid_mask)
-                        + (aux.float() if isinstance(aux, Tensor) else float(aux))
+                        + (sb_aux.float() if isinstance(sb_aux, Tensor) else float(sb_aux))
                     )
             loss = loss / len(indices)
             loss.backward()
@@ -260,6 +289,7 @@ def distill_stage3_kl_logits(
     ce_weight: float = 0.1,
     chunk_tokens: int = 256,
     train_all: bool = False,
+    checkpoint_blocks: bool = False,
 ) -> dict[str, float]:
     """Stage 3 (RADLADS/LoLCATs): Memory-bounded chunked KL + CE logit distillation."""
     t_dec = _unwrap_decoder(teacher).eval()
@@ -273,7 +303,7 @@ def distill_stage3_kl_logits(
     if not params:
         return {"stage3_loss": 0.0}
 
-    opt = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+    opt = torch.optim.AdamW(optimizer_param_groups(s_dec, weight_decay), lr=lr)
     s_dec.train()
     last_loss = 0.0
     with fast_mode(True):
@@ -285,7 +315,12 @@ def distill_stage3_kl_logits(
                 t_normed = t_dec.final(t_hidden).detach()
 
             opt.zero_grad(set_to_none=True)
-            s_hidden, _, aux = s_dec(ids, valid_mask=valid_mask, return_hidden=True)
+            s_hidden, _, aux = s_dec(
+                ids,
+                valid_mask=valid_mask,
+                return_hidden=True,
+                checkpoint_blocks=checkpoint_blocks,
+            )
             s_normed = s_dec.final(s_hidden)
             kl = chunked_kl_divergence(
                 s_normed,
@@ -346,6 +381,7 @@ def distill_cross_architecture(
         weight_decay=cfg.weight_decay,
         grad_clip=cfg.grad_clip,
         cosine_weight=cfg.cosine_weight,
+        checkpoint_blocks=cfg.checkpoint_blocks,
     )
     r3 = distill_stage3_kl_logits(
         teacher,
@@ -360,5 +396,6 @@ def distill_cross_architecture(
         ce_weight=cfg.ce_weight,
         chunk_tokens=cfg.chunk_vocab_tokens,
         train_all=cfg.train_all_stage3,
+        checkpoint_blocks=cfg.checkpoint_blocks,
     )
     return {**r1, **r2, **r3}
