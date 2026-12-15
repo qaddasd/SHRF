@@ -1,4 +1,4 @@
-"""Fused CUDA kernels for channel-gated DeltaNet scan, single-step, and sparse associative updates."""
+"""Fused CUDA kernels for channel-gated DeltaNet scan, Chunkwise WY, broadcast assoc, and T=1 decode."""
 from __future__ import annotations
 
 import glob
@@ -10,6 +10,8 @@ from functools import lru_cache
 import torch
 
 _OUTER_CHK = 64
+_WY_C = 32
+_WY_SUPER_CHUNKS = 16  # 16 * 32 = 512 tokens per superchunk
 
 _CUDA_SOURCE = r"""
 #include <torch/extension.h>
@@ -17,6 +19,7 @@ _CUDA_SOURCE = r"""
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
+#include <math.h>
 #include <vector>
 
 namespace {
@@ -32,6 +35,16 @@ __device__ __forceinline__ float warp_sum(float val) {
 }
 
 template <int WIDTH>
+__device__ __forceinline__ void warp_sum2(float& a, float& b) {
+    constexpr unsigned mask = (WIDTH == 16) ? 0x0000ffffu : 0xffffffffu;
+    #pragma unroll
+    for (int offset = WIDTH / 2; offset > 0; offset >>= 1) {
+        a += __shfl_down_sync(mask, a, offset);
+        b += __shfl_down_sync(mask, b, offset);
+    }
+}
+
+template <int WIDTH>
 __device__ __forceinline__ void warp_sum3(float& a, float& b, float& c) {
     constexpr unsigned mask = (WIDTH == 16) ? 0x0000ffffu : 0xffffffffu;
     #pragma unroll
@@ -40,6 +53,14 @@ __device__ __forceinline__ void warp_sum3(float& a, float& b, float& c) {
         b += __shfl_down_sync(mask, b, offset);
         c += __shfl_down_sync(mask, c, offset);
     }
+}
+
+__device__ __forceinline__ float sigmoidf_fast(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float siluf_fast(float x) {
+    return x / (1.0f + expf(-x));
 }
 
 template <int MAX_R>
@@ -325,9 +346,6 @@ __global__ void delta_scan_bwd_kernel(
     const bool active = (j < Q_dim);
     const bool use_atomic = (gridDim.y > 1);
 
-    // Shared layout:
-    // sk[MAX_R], sq[MAX_R], sa[MAX_R], warp_k[NUM_WARPS * R], warp_q[NUM_WARPS * R],
-    // warp_a[NUM_WARPS * R], warp_db[NUM_WARPS], s_hist[SUB * R * BQ]
     extern __shared__ float smem[];
     float* sk = smem;
     float* sq = sk + MAX_R;
@@ -425,7 +443,6 @@ __global__ void delta_scan_bwd_kernel(
             }
         }
 
-        // 2) Reverse sweep across sub-chunks
         for (int sub = n_sub - 1; sub >= 0; --sub) {
             const int sub_t0 = t0 + sub * SUB;
             const int sub_len = min(SUB, clen - sub * SUB);
@@ -454,7 +471,6 @@ __global__ void delta_scan_bwd_kernel(
                 }
             }
 
-            // Sub-chunk forward replay into shared s_hist[u][i][tx]
             for (int u = 0; u < sub_len; ++u) {
                 const int t = sub_t0 + u;
                 const int64_t base_r = (static_cast<int64_t>(bh) * T + t) * R;
@@ -494,7 +510,6 @@ __global__ void delta_scan_bwd_kernel(
                 __syncthreads();
             }
 
-            // Sub-chunk backward sweep
             for (int u = sub_len - 1; u >= 0; --u) {
                 const int t = sub_t0 + u;
                 const int64_t base_r = (static_cast<int64_t>(bh) * T + t) * R;
@@ -621,6 +636,943 @@ __global__ void delta_scan_bwd_kernel(
             }
         }
     }
+}
+
+// ============================================================================
+// Chunkwise WY (C=32) Fused Stage-1 Forward, Broadcast T_inv Solver, & Stage-1 Backward
+// ============================================================================
+
+__global__ void wy_stage1_fwd_kernel(
+    const float* __restrict__ K,        // [BH, T, R]
+    const float* __restrict__ Q,        // [BH, T, R]
+    const float* __restrict__ A,        // [BH, T, R]
+    const float* __restrict__ B,        // [BH, T] or nullptr (shared-head mode)
+    float* __restrict__ K_dec0,         // [BH * M, 32, R]
+    float* __restrict__ Q_dec0,         // [BH * M, 32, R]
+    float* __restrict__ K_end,          // [BH * M, 32, R]
+    float* __restrict__ end_dec,        // [BH * M, R]
+    float* __restrict__ QK_out,         // [BH * M, 32, 32]
+    float* __restrict__ KK_out,         // [BH * M, 32, 32] or nullptr
+    float* __restrict__ T_inv_out,      // [BH * M, 32, 32] or nullptr
+    float* __restrict__ T_inv_B_out,    // [BH * M, 32, 32] or nullptr
+    int T, int R, int t0, int M
+) {
+    constexpr int C = 32;
+    const int chunk_id = blockIdx.x;
+    const int bh = chunk_id / M;
+    const int m = chunk_id - bh * M;
+    const int t_base = t0 + m * C;
+    const int clen = max(0, min(C, T - t_base));
+    const int tx = threadIdx.x;
+    const int warp = tx >> 5;
+    const int lane = tx & 31;
+
+    __shared__ float sK[C * 64];
+    __shared__ float sQ[C * 64];
+    __shared__ float sA[C * 64];
+    __shared__ float sKK[C * C];
+    __shared__ float sB[C];
+
+    const int64_t seq_base = (static_cast<int64_t>(bh) * T + t_base) * R;
+    for (int idx = tx; idx < C * 64; idx += blockDim.x) {
+        const int i = idx >> 6;
+        const int r = idx & 63;
+        if (i < clen && r < R) {
+            const int64_t off = seq_base + static_cast<int64_t>(i) * R + r;
+            sK[idx] = K[off];
+            sQ[idx] = Q[off];
+            sA[idx] = A[off];
+        } else {
+            sK[idx] = 0.0f;
+            sQ[idx] = 0.0f;
+            sA[idx] = (r < R) ? 1.0f : 0.0f;
+        }
+    }
+    if (tx < C) {
+        sB[tx] = (B != nullptr && tx < clen) ? B[static_cast<int64_t>(bh) * T + t_base + tx] : 0.0f;
+    }
+    for (int idx = tx; idx < C * C; idx += blockDim.x) {
+        const int i = idx >> 5;
+        const int j = idx & 31;
+        if (j > i) {
+            sKK[idx] = 0.0f;
+            QK_out[static_cast<int64_t>(chunk_id) * C * C + idx] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    // Compute K_dec0, Q_dec0, K_end, end_dec in parallel across r = 0..R-1
+    if (tx < R) {
+        const int r = tx;
+        const int64_t c_base = static_cast<int64_t>(chunk_id) * C * R + r;
+        float p = 1.0f;
+        for (int i = 0; i < C; ++i) {
+            p *= sA[i * 64 + r];
+            K_dec0[c_base + i * R] = sK[i * 64 + r] * p;
+            Q_dec0[c_base + i * R] = sQ[i * 64 + r] * p;
+        }
+        end_dec[static_cast<int64_t>(chunk_id) * R + r] = p;
+
+        float pe = 1.0f;
+        for (int i = C - 1; i >= 0; --i) {
+            K_end[c_base + i * R] = sK[i * 64 + r] * pe;
+            pe *= sA[i * 64 + r];
+        }
+    }
+
+    // Compute lower-triangular sKK (i > j) and QK_out (i >= j) using 8 warps
+    float* qk_chunk = QK_out + static_cast<int64_t>(chunk_id) * C * C;
+    for (int j = warp; j < C; j += 8) {
+        float v0 = sK[j * 64 + lane];
+        float v1 = sK[j * 64 + lane + 32];
+        float qk0 = sQ[j * 64 + lane] * v0 + sQ[j * 64 + lane + 32] * v1;
+        qk0 = warp_sum<32>(qk0);
+        if (lane == 0) {
+            sKK[j * C + j] = 0.0f;
+            qk_chunk[j * C + j] = qk0;
+        }
+        for (int i = j + 1; i < C; ++i) {
+            v0 *= sA[i * 64 + lane];
+            v1 *= sA[i * 64 + lane + 32];
+            float kk = sK[i * 64 + lane] * v0 + sK[i * 64 + lane + 32] * v1;
+            float qk = sQ[i * 64 + lane] * v0 + sQ[i * 64 + lane + 32] * v1;
+            warp_sum2<32>(kk, qk);
+            if (lane == 0) {
+                sKK[i * C + j] = kk;
+                qk_chunk[i * C + j] = qk;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (KK_out != nullptr) {
+        float* kk_chunk = KK_out + static_cast<int64_t>(chunk_id) * C * C;
+        for (int idx = tx; idx < C * C; idx += blockDim.x) {
+            kk_chunk[idx] = sKK[idx];
+        }
+    }
+
+    // Solve T_inv = (I + diag(B) * KK)^{-1} in warp 0 (each lane owns independent column j!)
+    if ((T_inv_out != nullptr || T_inv_B_out != nullptr) && tx < C) {
+        const int j = tx;
+        const float bj = sB[j];
+        float col[C];
+        for (int i = 0; i < C; ++i) {
+            float val;
+            if (j > i) {
+                val = 0.0f;
+            } else if (j == i) {
+                val = 1.0f;
+            } else {
+                const float bi = sB[i];
+                if (bi == 0.0f) {
+                    val = 0.0f;
+                } else {
+                    float acc = 0.0f;
+                    for (int m_k = j; m_k < i; ++m_k) {
+                        acc = fmaf(-bi * sKK[i * C + m_k], col[m_k], acc);
+                    }
+                    val = acc;
+                }
+            }
+            col[i] = val;
+            const int64_t out_off = static_cast<int64_t>(chunk_id) * C * C + i * C + j;
+            if (T_inv_out != nullptr) {
+                T_inv_out[out_off] = val;
+            }
+            if (T_inv_B_out != nullptr) {
+                T_inv_B_out[out_off] = val * bj;
+            }
+        }
+    }
+}
+
+__global__ void wy_solve_tinv_broadcast_kernel(
+    const float* __restrict__ KK_a,      // [BA * M, 32, 32]
+    const float* __restrict__ W_beta,    // [BA, J, T]
+    float* __restrict__ T_inv_out,       // [BA, M, J, 32, 32] or nullptr
+    float* __restrict__ T_inv_B_out,     // [BA, M, J, 32, 32]
+    int J, int T, int t0, int M
+) {
+    constexpr int C = 32;
+    const int blk = blockIdx.x;  // indexes (ba * M + m) * J + j_slot
+    const int j_slot = blk % J;
+    const int ba_m = blk / J;
+    const int ba = ba_m / M;
+    const int m = ba_m - ba * M;
+    const int t_base = t0 + m * C;
+    const int clen = max(0, min(C, T - t_base));
+    const int col = threadIdx.x;  // 0..31
+
+    const float b_col = (col < clen)
+        ? W_beta[(static_cast<int64_t>(ba) * J + j_slot) * T + t_base + col]
+        : 0.0f;
+
+    const unsigned active_mask = __ballot_sync(0xffffffffu, b_col != 0.0f);
+    const int64_t base_out = static_cast<int64_t>(blk) * C * C;
+
+    if (active_mask == 0u) {
+        for (int i = 0; i < C; ++i) {
+            if (T_inv_out != nullptr) {
+                T_inv_out[base_out + i * C + col] = (i == col) ? 1.0f : 0.0f;
+            }
+            T_inv_B_out[base_out + i * C + col] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ float sB[C];
+    sB[col] = b_col;
+    __syncwarp(0xffffffffu);
+
+    const float* kk = KK_a + static_cast<int64_t>(ba_m) * C * C;
+    float tcol[C];
+    for (int i = 0; i < C; ++i) {
+        float val;
+        if (col > i) {
+            val = 0.0f;
+        } else if (col == i) {
+            val = 1.0f;
+        } else {
+            const float bi = sB[i];
+            if (bi == 0.0f) {
+                val = 0.0f;
+            } else {
+                float acc = 0.0f;
+                for (int k_m = col; k_m < i; ++k_m) {
+                    acc = fmaf(-bi * kk[i * C + k_m], tcol[k_m], acc);
+                }
+                val = acc;
+            }
+        }
+        tcol[i] = val;
+        if (T_inv_out != nullptr) {
+            T_inv_out[base_out + i * C + col] = val;
+        }
+        T_inv_B_out[base_out + i * C + col] = val * b_col;
+    }
+}
+
+__global__ void wy_stage1_bwd_kernel(
+    const float* __restrict__ K,        // [BH, T, R]
+    const float* __restrict__ Q,        // [BH, T, R]
+    const float* __restrict__ A,        // [BH, T, R]
+    const float* __restrict__ dK_dec0,  // [BH * M, 32, R]
+    const float* __restrict__ dQ_dec0,  // [BH * M, 32, R]
+    const float* __restrict__ dK_end,   // [BH * M, 32, R]
+    const float* __restrict__ dEnd_dec, // [BH * M, R]
+    const float* __restrict__ dKK,      // [BH * M, 32, 32]
+    const float* __restrict__ dQK,      // [BH * M, 32, 32]
+    float* __restrict__ dK,             // [BH, T, R]
+    float* __restrict__ dQ,             // [BH, T, R]
+    float* __restrict__ dA,             // [BH, T, R]
+    int T, int R, int t0, int M
+) {
+    constexpr int C = 32;
+    const int chunk_id = blockIdx.x;
+    const int bh = chunk_id / M;
+    const int m = chunk_id - bh * M;
+    const int t_base = t0 + m * C;
+    const int clen = max(0, min(C, T - t_base));
+    const int tx = threadIdx.x;  // 0..63
+
+    __shared__ float sdKK[C * C];
+    __shared__ float sdQK[C * C];
+    __shared__ float s_dk[C * 64];
+    __shared__ float s_dq[C * 64];
+    __shared__ float s_da[C * 64];
+
+    const int64_t mat_base = static_cast<int64_t>(chunk_id) * C * C;
+    for (int idx = tx; idx < C * C; idx += blockDim.x) {
+        sdKK[idx] = dKK[mat_base + idx];
+        sdQK[idx] = dQK[mat_base + idx];
+    }
+    __syncthreads();
+
+    if (tx >= R || clen == 0) return;
+    const int r = tx;
+    const int64_t seq_base = (static_cast<int64_t>(bh) * T + t_base) * R + r;
+    const int64_t c_base = static_cast<int64_t>(chunk_id) * C * R + r;
+
+    for (int i = 0; i < clen; ++i) {
+        s_dk[i * 64 + r] = 0.0f;
+        s_dq[i * 64 + r] = 0.0f;
+        s_da[i * 64 + r] = 0.0f;
+    }
+
+    float p_arr[C];
+
+    // 1. Backprop through KK (i > j) and QK (i >= j)
+    for (int j = 0; j < clen; ++j) {
+        float p = K[seq_base + static_cast<int64_t>(j) * R];
+        p_arr[j] = p;
+        for (int i = j + 1; i < clen; ++i) {
+            p *= A[seq_base + static_cast<int64_t>(i) * R];
+            p_arr[i] = p;
+        }
+        float dp = 0.0f;
+        for (int i = clen - 1; i >= j; --i) {
+            const float g_qk = sdQK[i * C + j];
+            const float pi = p_arr[i];
+            s_dq[i * 64 + r] = fmaf(g_qk, pi, s_dq[i * 64 + r]);
+            dp = fmaf(g_qk, Q[seq_base + static_cast<int64_t>(i) * R], dp);
+            if (i > j) {
+                const float g_kk = sdKK[i * C + j];
+                s_dk[i * 64 + r] = fmaf(g_kk, pi, s_dk[i * 64 + r]);
+                dp = fmaf(g_kk, K[seq_base + static_cast<int64_t>(i) * R], dp);
+                s_da[i * 64 + r] = fmaf(dp, p_arr[i - 1], s_da[i * 64 + r]);
+                dp *= A[seq_base + static_cast<int64_t>(i) * R];
+            }
+        }
+        s_dk[j * 64 + r] += dp;
+    }
+
+    // 2. Backprop through K_dec0, Q_dec0, end_dec
+    {
+        float d0 = 1.0f;
+        for (int i = 0; i < clen; ++i) {
+            d0 *= A[seq_base + static_cast<int64_t>(i) * R];
+            p_arr[i] = d0;
+        }
+        float dp = dEnd_dec[static_cast<int64_t>(chunk_id) * R + r];
+        for (int i = clen - 1; i >= 0; --i) {
+            const float g_kd = dK_dec0[c_base + i * R];
+            const float g_qd = dQ_dec0[c_base + i * R];
+            s_dk[i * 64 + r] = fmaf(g_kd, p_arr[i], s_dk[i * 64 + r]);
+            s_dq[i * 64 + r] = fmaf(g_qd, p_arr[i], s_dq[i * 64 + r]);
+            dp = fmaf(g_kd, K[seq_base + static_cast<int64_t>(i) * R], dp);
+            dp = fmaf(g_qd, Q[seq_base + static_cast<int64_t>(i) * R], dp);
+            const float prev_d0 = (i > 0) ? p_arr[i - 1] : 1.0f;
+            s_da[i * 64 + r] = fmaf(dp, prev_d0, s_da[i * 64 + r]);
+            dp *= A[seq_base + static_cast<int64_t>(i) * R];
+        }
+    }
+
+    // 3. Backprop through K_end
+    {
+        float we = 1.0f;
+        for (int i = clen - 1; i >= 0; --i) {
+            p_arr[i] = we;
+            if (i > 0) {
+                we *= A[seq_base + static_cast<int64_t>(i) * R];
+            }
+        }
+        float dp = 0.0f;
+        for (int i = 0; i < clen; ++i) {
+            const float g_ke = dK_end[c_base + i * R];
+            s_dk[i * 64 + r] = fmaf(g_ke, p_arr[i], s_dk[i * 64 + r]);
+            dp = fmaf(g_ke, K[seq_base + static_cast<int64_t>(i) * R], dp);
+            if (i + 1 < clen) {
+                s_da[(i + 1) * 64 + r] = fmaf(dp, p_arr[i + 1], s_da[(i + 1) * 64 + r]);
+                dp *= A[seq_base + static_cast<int64_t>(i + 1) * R];
+            }
+        }
+    }
+
+    for (int i = 0; i < clen; ++i) {
+        const int64_t out_off = seq_base + static_cast<int64_t>(i) * R;
+        dK[out_off] = s_dk[i * 64 + r];
+        dQ[out_off] = s_dq[i * 64 + r];
+        dA[out_off] = s_da[i * 64 + r];
+    }
+}
+
+template <int MAX_R>
+__global__ void wy_stage2_fwd_kernel(
+    const float* __restrict__ U,          // [BH, M, 32, Q] (if J==1) or [BA, M, J, 32, Q] (if J>1)
+    const float* __restrict__ W_mat,      // [BH, M, 32, R] (if J==1) or [BA, M, J, 32, R] (if J>1)
+    const float* __restrict__ K_end,      // [BA, M, 32, R]
+    const float* __restrict__ end_dec,    // [BA, M, R] or nullptr
+    float* __restrict__ S_cur,            // [BH, R, Q] (in-place updated!)
+    float* __restrict__ S_chunks,         // [BH, M, R, Q] (if J==1) or [BA, M, J, R, Q] (if J>1)
+    float* __restrict__ W_all,            // [BH, M, 32, Q] (if J==1) or [BA, M, J, 32, Q] (if J>1)
+    int J, int M, int R, int Q_dim, bool has_alpha, bool update_last_state
+) {
+    constexpr int C = 32;
+    const int bh = blockIdx.x;
+    const int ba = (J == 1) ? bh : (bh / J);
+    const int j_slot = (J == 1) ? 0 : (bh - ba * J);
+    const int tx = threadIdx.x;
+    const int j = blockIdx.y * blockDim.x + tx;
+    const bool active = (j < Q_dim);
+
+    __shared__ float s_tile[8 * MAX_R];
+
+    float s[MAX_R];
+    #pragma unroll
+    for (int i = 0; i < MAX_R; ++i) {
+        s[i] = 0.0f;
+    }
+    if (active) {
+        const float* sp = S_cur + static_cast<int64_t>(bh) * R * Q_dim + j;
+        #pragma unroll
+        for (int i = 0; i < MAX_R; ++i) {
+            if (i < R) {
+                s[i] = sp[static_cast<int64_t>(i) * Q_dim];
+            }
+        }
+    }
+
+    for (int m = 0; m < M; ++m) {
+        const int64_t bam = static_cast<int64_t>(ba) * M + m;
+        const int64_t bhm = (J == 1) ? bam : (bam * J + j_slot);
+        if (active) {
+            float* scp = S_chunks + bhm * R * Q_dim + j;
+            #pragma unroll
+            for (int i = 0; i < MAX_R; ++i) {
+                if (i < R) {
+                    scp[static_cast<int64_t>(i) * Q_dim] = s[i];
+                }
+            }
+        }
+
+        // Compute W_all[bh, m, c, j] = U[bh, m, c, j] - dot(W_mat[bh, m, c, :], s[:])
+        const float* wm_base = W_mat + bhm * C * R;
+        const float* u_base = U + bhm * C * Q_dim + j;
+        float* wa_base = W_all + bhm * C * Q_dim + j;
+        for (int c0 = 0; c0 < C; c0 += 8) {
+            for (int idx = tx; idx < 8 * MAX_R; idx += blockDim.x) {
+                const int u = idx / MAX_R;
+                const int r = idx - u * MAX_R;
+                s_tile[idx] = (r < R) ? wm_base[static_cast<int64_t>(c0 + u) * R + r] : 0.0f;
+            }
+            __syncthreads();
+            if (active) {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    float pred = 0.0f;
+                    const float* row = s_tile + u * MAX_R;
+                    #pragma unroll
+                    for (int i = 0; i < MAX_R; ++i) {
+                        pred = fmaf(row[i], s[i], pred);
+                    }
+                    wa_base[static_cast<int64_t>(c0 + u) * Q_dim] =
+                        u_base[static_cast<int64_t>(c0 + u) * Q_dim] - pred;
+                }
+            }
+            __syncthreads();
+        }
+
+        if (m + 1 < M || update_last_state) {
+            if (active && has_alpha) {
+                const float* ed_ptr = end_dec + bam * R;
+                #pragma unroll
+                for (int i = 0; i < MAX_R; ++i) {
+                    if (i < R) {
+                        s[i] *= ed_ptr[i];
+                    }
+                }
+            }
+            const float* ke_base = K_end + bam * C * R;
+            for (int c0 = 0; c0 < C; c0 += 8) {
+                for (int idx = tx; idx < 8 * MAX_R; idx += blockDim.x) {
+                    const int u = idx / MAX_R;
+                    const int r = idx - u * MAX_R;
+                    s_tile[idx] = (r < R) ? ke_base[static_cast<int64_t>(c0 + u) * R + r] : 0.0f;
+                }
+                __syncthreads();
+                if (active) {
+                    #pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        const float wv = wa_base[static_cast<int64_t>(c0 + u) * Q_dim];
+                        const float* row = s_tile + u * MAX_R;
+                        #pragma unroll
+                        for (int i = 0; i < MAX_R; ++i) {
+                            s[i] = fmaf(row[i], wv, s[i]);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        }
+    }
+
+    if (active && update_last_state) {
+        float* sp = S_cur + static_cast<int64_t>(bh) * R * Q_dim + j;
+        #pragma unroll
+        for (int i = 0; i < MAX_R; ++i) {
+            if (i < R) {
+                sp[static_cast<int64_t>(i) * Q_dim] = s[i];
+            }
+        }
+    }
+}
+
+template <int MAX_R>
+__global__ void wy_stage2_bwd_kernel(
+    const float* __restrict__ dW_y,       // [BH, M, 32, Q] (if J==1) or [BA, M, J, 32, Q] (if J>1)
+    const float* __restrict__ dS_y,       // [BH, M, R, Q] (if J==1) or [BA, M, J, R, Q] (if J>1)
+    const float* __restrict__ K_end,      // [BA, M, 32, R]
+    const float* __restrict__ W_mat,      // [BH, M, 32, R] (if J==1) or [BA, M, J, 32, R] (if J>1)
+    const float* __restrict__ end_dec,    // [BA, M, R] or nullptr
+    float* __restrict__ dS_cur,           // [BH, R, Q] (in-place updated!)
+    float* __restrict__ dS_chunks,        // [BH, M, R, Q] (if J==1) or [BA, M, J, R, Q] (if J>1)
+    float* __restrict__ dW_all,           // [BH, M, 32, Q] (if J==1) or [BA, M, J, 32, Q] (if J>1)
+    int J, int M, int R, int Q_dim, bool has_alpha
+) {
+    constexpr int C = 32;
+    const int bh = blockIdx.x;
+    const int ba = (J == 1) ? bh : (bh / J);
+    const int j_slot = (J == 1) ? 0 : (bh - ba * J);
+    const int tx = threadIdx.x;
+    const int j = blockIdx.y * blockDim.x + tx;
+    const bool active = (j < Q_dim);
+
+    __shared__ float s_tile[8 * MAX_R];
+
+    float ds[MAX_R];
+    #pragma unroll
+    for (int i = 0; i < MAX_R; ++i) {
+        ds[i] = 0.0f;
+    }
+    if (active) {
+        const float* dsp = dS_cur + static_cast<int64_t>(bh) * R * Q_dim + j;
+        #pragma unroll
+        for (int i = 0; i < MAX_R; ++i) {
+            if (i < R) {
+                ds[i] = dsp[static_cast<int64_t>(i) * Q_dim];
+            }
+        }
+    }
+
+    for (int m = M - 1; m >= 0; --m) {
+        const int64_t bam = static_cast<int64_t>(ba) * M + m;
+        const int64_t bhm = (J == 1) ? bam : (bam * J + j_slot);
+        if (active) {
+            float* dscp = dS_chunks + bhm * R * Q_dim + j;
+            #pragma unroll
+            for (int i = 0; i < MAX_R; ++i) {
+                if (i < R) {
+                    dscp[static_cast<int64_t>(i) * Q_dim] = ds[i];
+                }
+            }
+        }
+
+        // dW_all[bh, m, c, j] = dW_y[bh, m, c, j] + dot(K_end[ba, m, c, :], ds[:])
+        const float* ke_base = K_end + bam * C * R;
+        const float* dwy_base = dW_y + bhm * C * Q_dim + j;
+        float* dwa_base = dW_all + bhm * C * Q_dim + j;
+        for (int c0 = 0; c0 < C; c0 += 8) {
+            for (int idx = tx; idx < 8 * MAX_R; idx += blockDim.x) {
+                const int u = idx / MAX_R;
+                const int r = idx - u * MAX_R;
+                s_tile[idx] = (r < R) ? ke_base[static_cast<int64_t>(c0 + u) * R + r] : 0.0f;
+            }
+            __syncthreads();
+            if (active) {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    float dot = 0.0f;
+                    const float* row = s_tile + u * MAX_R;
+                    #pragma unroll
+                    for (int i = 0; i < MAX_R; ++i) {
+                        dot = fmaf(row[i], ds[i], dot);
+                    }
+                    dwa_base[static_cast<int64_t>(c0 + u) * Q_dim] =
+                        dwy_base[static_cast<int64_t>(c0 + u) * Q_dim] + dot;
+                }
+            }
+            __syncthreads();
+        }
+
+        // ds[:] = ds[:] * end_dec + dS_y - sum_c W_mat[c, :] * dW_all[c, j]
+        if (active) {
+            const float* dsy_ptr = dS_y + bhm * R * Q_dim + j;
+            if (has_alpha) {
+                const float* ed_ptr = end_dec + bam * R;
+                #pragma unroll
+                for (int i = 0; i < MAX_R; ++i) {
+                    if (i < R) {
+                        ds[i] = fmaf(ds[i], ed_ptr[i], dsy_ptr[static_cast<int64_t>(i) * Q_dim]);
+                    }
+                }
+            } else {
+                #pragma unroll
+                for (int i = 0; i < MAX_R; ++i) {
+                    if (i < R) {
+                        ds[i] += dsy_ptr[static_cast<int64_t>(i) * Q_dim];
+                    }
+                }
+            }
+        }
+
+        const float* wm_base = W_mat + bhm * C * R;
+        for (int c0 = 0; c0 < C; c0 += 8) {
+            for (int idx = tx; idx < 8 * MAX_R; idx += blockDim.x) {
+                const int u = idx / MAX_R;
+                const int r = idx - u * MAX_R;
+                s_tile[idx] = (r < R) ? wm_base[static_cast<int64_t>(c0 + u) * R + r] : 0.0f;
+            }
+            __syncthreads();
+            if (active) {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    const float dwv = dwa_base[static_cast<int64_t>(c0 + u) * Q_dim];
+                    const float* row = s_tile + u * MAX_R;
+                    #pragma unroll
+                    for (int i = 0; i < MAX_R; ++i) {
+                        ds[i] = fmaf(-row[i], dwv, ds[i]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (active) {
+        float* dsp = dS_cur + static_cast<int64_t>(bh) * R * Q_dim + j;
+        #pragma unroll
+        for (int i = 0; i < MAX_R; ++i) {
+            if (i < R) {
+                dsp[static_cast<int64_t>(i) * Q_dim] = ds[i];
+            }
+        }
+    }
+}
+
+void launch_wy_stage2_fwd(
+    const torch::Tensor& U, const torch::Tensor& W_mat, const torch::Tensor& K_end,
+    const float* end_dec_ptr, torch::Tensor& S_cur, torch::Tensor& S_chunks, torch::Tensor& W_all,
+    int BH, int J, int M, int R, int Q_dim, bool has_alpha, bool update_last_state, cudaStream_t stream
+) {
+    const int threads = (Q_dim <= 16) ? 16 : ((Q_dim <= 32) ? 32 : 64);
+    const dim3 grid(BH, (Q_dim + threads - 1) / threads);
+    if (R <= 16) {
+        wy_stage2_fwd_kernel<16><<<grid, threads, 0, stream>>>(
+            U.data_ptr<float>(), W_mat.data_ptr<float>(), K_end.data_ptr<float>(), end_dec_ptr,
+            S_cur.data_ptr<float>(), S_chunks.data_ptr<float>(), W_all.data_ptr<float>(),
+            J, M, R, Q_dim, has_alpha, update_last_state
+        );
+    } else if (R <= 32) {
+        wy_stage2_fwd_kernel<32><<<grid, threads, 0, stream>>>(
+            U.data_ptr<float>(), W_mat.data_ptr<float>(), K_end.data_ptr<float>(), end_dec_ptr,
+            S_cur.data_ptr<float>(), S_chunks.data_ptr<float>(), W_all.data_ptr<float>(),
+            J, M, R, Q_dim, has_alpha, update_last_state
+        );
+    } else {
+        wy_stage2_fwd_kernel<64><<<grid, threads, 0, stream>>>(
+            U.data_ptr<float>(), W_mat.data_ptr<float>(), K_end.data_ptr<float>(), end_dec_ptr,
+            S_cur.data_ptr<float>(), S_chunks.data_ptr<float>(), W_all.data_ptr<float>(),
+            J, M, R, Q_dim, has_alpha, update_last_state
+        );
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void launch_wy_stage2_bwd(
+    const torch::Tensor& dW_y, const torch::Tensor& dS_y, const torch::Tensor& K_end,
+    const torch::Tensor& W_mat, const float* end_dec_ptr, torch::Tensor& dS_cur,
+    torch::Tensor& dS_chunks, torch::Tensor& dW_all,
+    int BH, int J, int M, int R, int Q_dim, bool has_alpha, cudaStream_t stream
+) {
+    const int threads = (Q_dim <= 16) ? 16 : ((Q_dim <= 32) ? 32 : 64);
+    const dim3 grid(BH, (Q_dim + threads - 1) / threads);
+    if (R <= 16) {
+        wy_stage2_bwd_kernel<16><<<grid, threads, 0, stream>>>(
+            dW_y.data_ptr<float>(), dS_y.data_ptr<float>(), K_end.data_ptr<float>(),
+            W_mat.data_ptr<float>(), end_dec_ptr, dS_cur.data_ptr<float>(),
+            dS_chunks.data_ptr<float>(), dW_all.data_ptr<float>(),
+            J, M, R, Q_dim, has_alpha
+        );
+    } else if (R <= 32) {
+        wy_stage2_bwd_kernel<32><<<grid, threads, 0, stream>>>(
+            dW_y.data_ptr<float>(), dS_y.data_ptr<float>(), K_end.data_ptr<float>(),
+            W_mat.data_ptr<float>(), end_dec_ptr, dS_cur.data_ptr<float>(),
+            dS_chunks.data_ptr<float>(), dW_all.data_ptr<float>(),
+            J, M, R, Q_dim, has_alpha
+        );
+    } else {
+        wy_stage2_bwd_kernel<64><<<grid, threads, 0, stream>>>(
+            dW_y.data_ptr<float>(), dS_y.data_ptr<float>(), K_end.data_ptr<float>(),
+            W_mat.data_ptr<float>(), end_dec_ptr, dS_cur.data_ptr<float>(),
+            dS_chunks.data_ptr<float>(), dW_all.data_ptr<float>(),
+            J, M, R, Q_dim, has_alpha
+        );
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// ============================================================================
+// Fused T=1 Decode Prep & Post Kernels (Eliminate ~50 tiny launches/layer)
+// ============================================================================
+
+template <typename scalar_t>
+__global__ void delta_t1_prep_kernel(
+    const scalar_t* __restrict__ proj,      // [B, proj_dim]
+    scalar_t* __restrict__ conv_state,      // [B, 2*H_s*R, k_sz - 1] or nullptr
+    const scalar_t* __restrict__ conv_w,    // [2*H_s*R, k_sz] or nullptr
+    const scalar_t* __restrict__ conv_b,    // [2*H_s*R] or nullptr
+    const float* __restrict__ inv_freq,     // [R/2] or nullptr
+    const int64_t* __restrict__ count,      // [B]
+    float* __restrict__ sq_out,             // [B, H_s, R]
+    float* __restrict__ sk_out,             // [B, H_s, R]
+    float* __restrict__ sv_out,             // [B, H_s, Q]
+    float* __restrict__ sa_out,             // [B, H_s, R]
+    float* __restrict__ sb_out,             // [B, H_s]
+    float* __restrict__ ak_out,             // [B, ah, R]
+    float* __restrict__ aq_out,             // [B, ah, R]
+    float* __restrict__ av_out,             // [B, ah, Q]
+    float* __restrict__ ab_out,             // [B, ah]
+    float* __restrict__ aa_out,             // [B, ah, R] or nullptr
+    int proj_dim, int H_s, int ah, int R, int Q_dim, int k_sz,
+    float beta_scale, bool has_rope, bool has_a_alpha
+) {
+    const int b = blockIdx.x;
+    const int unit = blockIdx.y;  // 0..H_s-1 = semantic heads, H_s..H_s+ah-1 = assoc heads
+    const int tx = threadIdx.x;   // blockDim.x = 64 (or 128 if Q_dim > 64)
+    const int lane = tx & 31;
+    const int warp = tx >> 5;
+
+    const scalar_t* p_row = proj + static_cast<int64_t>(b) * proj_dim;
+    const int sq_off = 0;
+    const int sk_off = H_s * R;
+    const int sv_off = 2 * H_s * R;
+    const int ak_off = sv_off + H_s * Q_dim;
+    const int aqd_off = ak_off + ah * R;
+    const int av_off = aqd_off + ah * R;
+    const int sa_off = av_off + ah * Q_dim;
+    const int sb_off = sa_off + H_s * R;
+    const int ab_off = sb_off + H_s;
+    const int aa_off = ab_off + ah;
+
+    __shared__ float buf0[64];
+    __shared__ float buf1[64];
+    __shared__ float warp_red0[4];
+    __shared__ float warp_red1[4];
+
+    if (unit < H_s) {
+        const int h = unit;
+        const int conv_dim = 2 * H_s * R;
+        const int hist_len = k_sz - 1;
+
+        // 1. Load sq and sk (with optional short_conv + in-place shift + SiLU)
+        float q_val = 0.0f;
+        float k_val = 0.0f;
+        if (tx < R) {
+            const int ch_q = h * R + tx;
+            const int ch_k = H_s * R + h * R + tx;
+            const float raw_q = static_cast<float>(p_row[sq_off + ch_q]);
+            const float raw_k = static_cast<float>(p_row[sk_off + ch_k - H_s * R]);
+            if (k_sz > 0) {
+                float yq = raw_q * static_cast<float>(conv_w[ch_q * k_sz + (k_sz - 1)]) + static_cast<float>(conv_b[ch_q]);
+                float yk = raw_k * static_cast<float>(conv_w[ch_k * k_sz + (k_sz - 1)]) + static_cast<float>(conv_b[ch_k]);
+                if (hist_len > 0) {
+                    scalar_t* cs_q = conv_state + (static_cast<int64_t>(b) * conv_dim + ch_q) * hist_len;
+                    scalar_t* cs_k = conv_state + (static_cast<int64_t>(b) * conv_dim + ch_k) * hist_len;
+                    for (int t = 0; t < hist_len; ++t) {
+                        yq = fmaf(static_cast<float>(cs_q[t]), static_cast<float>(conv_w[ch_q * k_sz + t]), yq);
+                        yk = fmaf(static_cast<float>(cs_k[t]), static_cast<float>(conv_w[ch_k * k_sz + t]), yk);
+                    }
+                    for (int t = 0; t + 1 < hist_len; ++t) {
+                        cs_q[t] = cs_q[t + 1];
+                        cs_k[t] = cs_k[t + 1];
+                    }
+                    cs_q[hist_len - 1] = p_row[sq_off + ch_q];
+                    cs_k[hist_len - 1] = p_row[sk_off + h * R + tx];
+                }
+                q_val = siluf_fast(yq);
+                k_val = siluf_fast(yk);
+            } else {
+                q_val = raw_q;
+                k_val = raw_k;
+            }
+            buf0[tx] = q_val;
+            buf1[tx] = k_val;
+        }
+
+        // 2. L2 normalize sq & sk (matching F.normalize eps=1e-6)
+        float q_sq = (tx < R) ? (q_val * q_val) : 0.0f;
+        float k_sq = (tx < R) ? (k_val * k_val) : 0.0f;
+        warp_sum2<32>(q_sq, k_sq);
+        if (lane == 0) {
+            warp_red0[warp] = q_sq;
+            warp_red1[warp] = k_sq;
+        }
+        __syncthreads();
+        const int nwarps = blockDim.x >> 5;
+        float tot_q = 0.0f, tot_k = 0.0f;
+        for (int w = 0; w < nwarps; ++w) {
+            tot_q += warp_red0[w];
+            tot_k += warp_red1[w];
+        }
+        const float inv_nq = 1.0f / fmaxf(sqrtf(tot_q), 1e-6f);
+        const float inv_nk = 1.0f / fmaxf(sqrtf(tot_k), 1e-6f);
+        if (tx < R) {
+            buf0[tx] *= inv_nq;
+            buf1[tx] *= inv_nk;
+        }
+        __syncthreads();
+
+        // 3. Optional half-RoPE + write sq, sk, s_alpha
+        const int64_t r_base = (static_cast<int64_t>(b) * H_s + h) * R;
+        if (has_rope) {
+            const int half = R >> 1;
+            const float pos = static_cast<float>(count[b]);
+            if (tx < half) {
+                const float angle = pos * inv_freq[tx];
+                float s_val, c_val;
+                sincosf(angle, &s_val, &c_val);
+                const float q1 = buf0[tx], q2 = buf0[tx + half];
+                sq_out[r_base + tx] = fmaf(q1, c_val, -q2 * s_val);
+                sq_out[r_base + tx + half] = fmaf(q2, c_val, q1 * s_val);
+                const float k1 = buf1[tx], k2 = buf1[tx + half];
+                sk_out[r_base + tx] = fmaf(k1, c_val, -k2 * s_val);
+                sk_out[r_base + tx + half] = fmaf(k2, c_val, k1 * s_val);
+            }
+        } else if (tx < R) {
+            sq_out[r_base + tx] = buf0[tx];
+            sk_out[r_base + tx] = buf1[tx];
+        }
+        if (tx < R) {
+            sa_out[r_base + tx] = sigmoidf_fast(static_cast<float>(p_row[sa_off + h * R + tx]));
+        }
+        if (tx == 0) {
+            sb_out[static_cast<int64_t>(b) * H_s + h] =
+                sigmoidf_fast(static_cast<float>(p_row[sb_off + h])) * beta_scale;
+        }
+        for (int j = tx; j < Q_dim; j += blockDim.x) {
+            sv_out[(static_cast<int64_t>(b) * H_s + h) * Q_dim + j] =
+                static_cast<float>(p_row[sv_off + h * Q_dim + j]);
+        }
+    } else {
+        const int a = unit - H_s;
+        float k_val = 0.0f;
+        float q_val = 0.0f;
+        if (tx < R) {
+            k_val = static_cast<float>(p_row[ak_off + a * R + tx]);
+            q_val = k_val + static_cast<float>(p_row[aqd_off + a * R + tx]);
+        }
+        float k_sq = (tx < R) ? (k_val * k_val) : 0.0f;
+        float q_sq = (tx < R) ? (q_val * q_val) : 0.0f;
+        warp_sum2<32>(k_sq, q_sq);
+        if (lane == 0) {
+            warp_red0[warp] = k_sq;
+            warp_red1[warp] = q_sq;
+        }
+        __syncthreads();
+        const int nwarps = blockDim.x >> 5;
+        float tot_k = 0.0f, tot_q = 0.0f;
+        for (int w = 0; w < nwarps; ++w) {
+            tot_k += warp_red0[w];
+            tot_q += warp_red1[w];
+        }
+        const float inv_nk = 1.0f / fmaxf(sqrtf(tot_k), 1e-6f);
+        const float inv_nq = 1.0f / fmaxf(sqrtf(tot_q), 1e-6f);
+        const int64_t r_base = (static_cast<int64_t>(b) * ah + a) * R;
+        if (tx < R) {
+            ak_out[r_base + tx] = k_val * inv_nk;
+            aq_out[r_base + tx] = q_val * inv_nq;
+            if (has_a_alpha) {
+                aa_out[r_base + tx] = sigmoidf_fast(static_cast<float>(p_row[aa_off + a * R + tx]));
+            }
+        }
+        if (tx == 0) {
+            ab_out[static_cast<int64_t>(b) * ah + a] = static_cast<float>(p_row[ab_off + a]);
+        }
+        for (int j = tx; j < Q_dim; j += blockDim.x) {
+            av_out[(static_cast<int64_t>(b) * ah + a) * Q_dim + j] =
+                static_cast<float>(p_row[av_off + a * Q_dim + j]);
+        }
+    }
+}
+
+template <typename out_t>
+__global__ void delta_t1_post_kernel(
+    const float* __restrict__ y_sem,    // [B, H_s, Q]
+    const float* __restrict__ y_ass,    // [B, ah, Q]
+    const float* __restrict__ o_norm,   // [H_s + ah, Q] or nullptr
+    const out_t* __restrict__ o_gate_r, // [B, (H_s + ah) * Q] or nullptr
+    const float* __restrict__ ak,       // [B, ah, R]
+    float* __restrict__ prev_key,       // [B, ah, R] (mutated in-place)
+    int64_t* __restrict__ count,        // [B] (mutated in-place: += 1)
+    out_t* __restrict__ y_out,          // [B, (H_s + ah) * Q]
+    int H_s, int ah, int R, int Q_dim, int og_stride
+) {
+    const int b = blockIdx.x;
+    const int unit = blockIdx.y;
+    const int H_tot = H_s + ah;
+    const int tx = threadIdx.x;
+
+    if (unit == H_tot) {
+        const int tot_r = ah * R;
+        const int64_t base = static_cast<int64_t>(b) * tot_r;
+        for (int i = tx; i < tot_r; i += blockDim.x) {
+            prev_key[base + i] = ak[base + i];
+        }
+        if (tx == 0) {
+            count[b] += 1;
+        }
+        return;
+    }
+
+    const int h = unit;
+    const float* src = (h < H_s)
+        ? (y_sem + (static_cast<int64_t>(b) * H_s + h) * Q_dim)
+        : (y_ass + (static_cast<int64_t>(b) * ah + (h - H_s)) * Q_dim);
+
+    __shared__ float warp_red[4];
+    float sq_sum = 0.0f;
+    if (o_norm != nullptr) {
+        for (int j = tx; j < Q_dim; j += blockDim.x) {
+            const float v = src[j];
+            sq_sum = fmaf(v, v, sq_sum);
+        }
+        sq_sum = warp_sum<32>(sq_sum);
+        if ((tx & 31) == 0) {
+            warp_red[tx >> 5] = sq_sum;
+        }
+        __syncthreads();
+        const int nwarps = blockDim.x >> 5;
+        float tot = 0.0f;
+        for (int w = 0; w < nwarps; ++w) {
+            tot += warp_red[w];
+        }
+        const float inv_rms = rsqrtf(tot / static_cast<float>(Q_dim) + 1e-6f);
+        const float* norm_row = o_norm + static_cast<int64_t>(h) * Q_dim;
+        out_t* dst = y_out + (static_cast<int64_t>(b) * H_tot + h) * Q_dim;
+        const out_t* og = (o_gate_r != nullptr)
+            ? (o_gate_r + static_cast<int64_t>(b) * og_stride + static_cast<int64_t>(h) * Q_dim)
+            : nullptr;
+        for (int j = tx; j < Q_dim; j += blockDim.x) {
+            float val = src[j] * inv_rms * norm_row[j];
+            if (og != nullptr) {
+                val *= sigmoidf_fast(static_cast<float>(og[j]));
+            }
+            dst[j] = static_cast<out_t>(val);
+        }
+    } else {
+        out_t* dst = y_out + (static_cast<int64_t>(b) * H_tot + h) * Q_dim;
+        const out_t* og = (o_gate_r != nullptr)
+            ? (o_gate_r + static_cast<int64_t>(b) * og_stride + static_cast<int64_t>(h) * Q_dim)
+            : nullptr;
+        for (int j = tx; j < Q_dim; j += blockDim.x) {
+            float val = src[j];
+            if (og != nullptr) {
+                val *= sigmoidf_fast(static_cast<float>(og[j]));
+            }
+            dst[j] = static_cast<out_t>(val);
+        }
+    }
+}
+
+torch::Tensor pad_time_3d(const torch::Tensor& x, int t0, int slen, int pad_len) {
+    auto sub = x.narrow(1, t0, slen);
+    if (slen == pad_len) {
+        return sub.contiguous();
+    }
+    auto out = torch::zeros({x.size(0), pad_len, x.size(2)}, x.options());
+    out.narrow(1, 0, slen).copy_(sub);
+    return out;
+}
+
+torch::Tensor pad_time_2d(const torch::Tensor& x, int t0, int slen, int pad_len) {
+    auto sub = x.narrow(1, t0, slen);
+    if (slen == pad_len) {
+        return sub.contiguous();
+    }
+    auto out = torch::zeros({x.size(0), pad_len}, x.options());
+    out.narrow(1, 0, slen).copy_(sub);
+    return out;
 }
 
 }  // namespace
@@ -804,7 +1756,7 @@ std::vector<torch::Tensor> delta_scan_fwd(
 
     const int batch = K.size(0), heads = K.size(1), T = K.size(2), R = K.size(3), Q_dim = V.size(3);
     const int BH = batch * heads;
-    const int outer_chk = (R <= 16) ? 16 : 32;
+    const int outer_chk = (R <= 16) ? 16 : ((R <= 32) ? 32 : 64);
     const int n_chk = save_chk ? ((T + outer_chk - 1) / outer_chk) : 0;
 
     auto Y = torch::empty({BH, T, Q_dim}, K.options());
@@ -844,7 +1796,7 @@ std::vector<torch::Tensor> delta_scan_fwd(
             Y.data_ptr<float>(), S_out.data_ptr<float>(), chk_ptr, T, R, Q_dim, n_chk
         );
     } else {
-        delta_scan_fwd_kernel<64, 32><<<grid, threads, smem, stream>>>(
+        delta_scan_fwd_kernel<64, 64><<<grid, threads, smem, stream>>>(
             K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
             A_c.data_ptr<float>(), B_c.data_ptr<float>(), S0_c.data_ptr<float>(),
             Y.data_ptr<float>(), S_out.data_ptr<float>(), chk_ptr, T, R, Q_dim, n_chk
@@ -865,7 +1817,7 @@ std::vector<torch::Tensor> delta_scan_bwd(
 
     const int batch = K.size(0), heads = K.size(1), T = K.size(2), R = K.size(3), Q_dim = V.size(3);
     const int BH = batch * heads;
-    const int outer_chk = (R <= 16) ? 16 : 32;
+    const int outer_chk = (R <= 16) ? 16 : ((R <= 32) ? 32 : 64);
     const int n_chk = (T + outer_chk - 1) / outer_chk;
     const int sub = (R <= 16) ? 8 : ((R <= 32) ? 4 : 2);
     const int max_r = (R <= 16) ? 16 : ((R <= 32) ? 32 : 64);
@@ -952,7 +1904,7 @@ std::vector<torch::Tensor> delta_scan_bwd(
         }
     } else {
         if (bq == 16) {
-            delta_scan_bwd_kernel<64, 32, 2, 16><<<grid, 16, smem, stream>>>(
+            delta_scan_bwd_kernel<64, 64, 2, 16><<<grid, 16, smem, stream>>>(
                 K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
                 A_c.data_ptr<float>(), B_c.data_ptr<float>(), S_chk_c.data_ptr<float>(),
                 dY_c.data_ptr<float>(), dS_c.data_ptr<float>(), S_sub.data_ptr<float>(),
@@ -961,7 +1913,7 @@ std::vector<torch::Tensor> delta_scan_bwd(
                 T, R, Q_dim, n_chk
             );
         } else {
-            delta_scan_bwd_kernel<64, 32, 2, 32><<<grid, 32, smem, stream>>>(
+            delta_scan_bwd_kernel<64, 64, 2, 32><<<grid, 32, smem, stream>>>(
                 K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
                 A_c.data_ptr<float>(), B_c.data_ptr<float>(), S_chk_c.data_ptr<float>(),
                 dY_c.data_ptr<float>(), dS_c.data_ptr<float>(), S_sub.data_ptr<float>(),
@@ -981,6 +1933,723 @@ std::vector<torch::Tensor> delta_scan_bwd(
         dB.view({batch, heads, T}),
         dS0.view({batch, heads, R, Q_dim}),
     };
+}
+
+// ============================================================================
+// Chunkwise WY C++ Entry Points (Superchunked = 512 tokens, cuBLAS GEMMs)
+// ============================================================================
+
+std::vector<torch::Tensor> delta_scan_wy_fwd(
+    torch::Tensor K, torch::Tensor V, torch::Tensor Q,
+    torch::Tensor A, torch::Tensor B, torch::Tensor S0,
+    bool save_chk, bool return_pred
+) {
+    TORCH_CHECK(K.is_cuda() && K.scalar_type() == torch::kFloat32, "delta_scan_wy_fwd requires CUDA float32");
+    c10::impl::ExcludeDispatchKeyGuard guard_no_autocast(c10::autocast_dispatch_keyset);
+    const at::cuda::CUDAGuard device_guard(K.device());
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    constexpr int C = 32;
+    constexpr int SUPER_CHUNKS = 16;
+    constexpr int SUPER_LEN = C * SUPER_CHUNKS;
+
+    const int batch = K.size(0), heads = K.size(1), T = K.size(2), R = K.size(3), Q_dim = V.size(3);
+    const int BH = batch * heads;
+    const int n_super = (T + SUPER_LEN - 1) / SUPER_LEN;
+    auto opts = K.options();
+
+    auto Y = torch::empty({BH, T, Q_dim}, opts);
+    auto S_out = torch::empty({BH, R, Q_dim}, opts);
+    auto S_super = save_chk ? torch::empty({BH, n_super, R, Q_dim}, opts) : torch::empty({0}, opts);
+    auto P_out = return_pred ? torch::empty({BH, T, Q_dim}, opts) : torch::empty({0}, opts);
+
+    if (BH == 0 || T == 0 || Q_dim == 0 || R == 0) {
+        if (BH > 0 && R > 0 && Q_dim > 0) {
+            S_out.copy_(S0.contiguous().view({BH, R, Q_dim}));
+        }
+        auto p_ret = return_pred ? P_out.view({batch, heads, T, Q_dim}) : P_out;
+        return {Y.view({batch, heads, T, Q_dim}), S_out.view({batch, heads, R, Q_dim}), S_super, p_ret};
+    }
+
+    auto K_c = K.contiguous().view({BH, T, R});
+    auto V_c = V.contiguous().view({BH, T, Q_dim});
+    auto Q_c = Q.contiguous().view({BH, T, R});
+    auto A_c = A.contiguous().view({BH, T, R});
+    auto B_c = B.contiguous().view({BH, T});
+    auto S_cur = S0.contiguous().view({BH, R, Q_dim}).clone();
+
+    for (int sc = 0; sc < n_super; ++sc) {
+        const int t0 = sc * SUPER_LEN;
+        const int slen = std::min(SUPER_LEN, T - t0);
+        const int M = (slen + C - 1) / C;
+        const int BM = BH * M;
+
+        if (save_chk) {
+            S_super.select(1, sc).copy_(S_cur);
+        }
+
+        auto K_dec0 = torch::empty({BM, C, R}, opts);
+        auto Q_dec0 = torch::empty({BM, C, R}, opts);
+        auto K_end = torch::empty({BM, C, R}, opts);
+        auto end_dec = torch::empty({BH, M, R}, opts);
+        auto QK = torch::empty({BM, C, C}, opts);
+        auto KK = return_pred ? torch::empty({BM, C, C}, opts) : torch::empty({0}, opts);
+        auto T_inv_B = torch::empty({BM, C, C}, opts);
+
+        wy_stage1_fwd_kernel<<<BM, 256, 0, stream>>>(
+            K_c.data_ptr<float>(), Q_c.data_ptr<float>(), A_c.data_ptr<float>(), B_c.data_ptr<float>(),
+            K_dec0.data_ptr<float>(), Q_dec0.data_ptr<float>(), K_end.data_ptr<float>(),
+            end_dec.data_ptr<float>(), QK.data_ptr<float>(),
+            return_pred ? KK.data_ptr<float>() : nullptr,
+            nullptr, T_inv_B.data_ptr<float>(),
+            T, R, t0, M
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        auto V_pad = pad_time_3d(V_c, t0, slen, M * C).view({BM, C, Q_dim});
+        auto U = at::bmm(T_inv_B, V_pad).view({BH, M, C, Q_dim});
+        auto W_mat = at::bmm(T_inv_B, K_dec0).view({BH, M, C, R});
+
+        auto S_chunks = torch::empty({BH, M, R, Q_dim}, opts);
+        auto W_all = torch::empty({BH, M, C, Q_dim}, opts);
+        launch_wy_stage2_fwd(
+            U, W_mat, K_end, end_dec.data_ptr<float>(), S_cur, S_chunks, W_all,
+            BH, 1, M, R, Q_dim, true, true, stream
+        );
+
+        auto S_flat = S_chunks.view({BM, R, Q_dim});
+        auto W_flat = W_all.view({BM, C, Q_dim});
+        auto Y_pad = (at::bmm(Q_dec0, S_flat) + at::bmm(QK, W_flat)).view({BH, M * C, Q_dim});
+        Y.narrow(1, t0, slen).copy_(Y_pad.narrow(1, 0, slen));
+        if (return_pred) {
+            auto P_pad = (at::bmm(K_dec0, S_flat) + at::bmm(KK, W_flat)).view({BH, M * C, Q_dim});
+            P_out.narrow(1, t0, slen).copy_(P_pad.narrow(1, 0, slen));
+        }
+    }
+
+    S_out.copy_(S_cur);
+    auto p_ret = return_pred ? P_out.view({batch, heads, T, Q_dim}) : P_out;
+    return {Y.view({batch, heads, T, Q_dim}), S_out.view({batch, heads, R, Q_dim}), S_super, p_ret};
+}
+
+std::vector<torch::Tensor> delta_scan_wy_bwd(
+    torch::Tensor K, torch::Tensor V, torch::Tensor Q,
+    torch::Tensor A, torch::Tensor B, torch::Tensor S_super,
+    torch::Tensor dY, torch::Tensor dS_out, torch::Tensor dP_opt
+) {
+    TORCH_CHECK(K.is_cuda() && K.scalar_type() == torch::kFloat32, "delta_scan_wy_bwd requires CUDA float32");
+    c10::impl::ExcludeDispatchKeyGuard guard_no_autocast(c10::autocast_dispatch_keyset);
+    const at::cuda::CUDAGuard device_guard(K.device());
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    constexpr int C = 32;
+    constexpr int SUPER_CHUNKS = 16;
+    constexpr int SUPER_LEN = C * SUPER_CHUNKS;
+
+    const int batch = K.size(0), heads = K.size(1), T = K.size(2), R = K.size(3), Q_dim = V.size(3);
+    const int BH = batch * heads;
+    const int n_super = (T + SUPER_LEN - 1) / SUPER_LEN;
+    const bool has_dp = dP_opt.numel() > 0;
+    auto opts = K.options();
+
+    auto dK = torch::empty({BH, T, R}, opts);
+    auto dV = torch::empty({BH, T, Q_dim}, opts);
+    auto dQ = torch::empty({BH, T, R}, opts);
+    auto dA = torch::empty({BH, T, R}, opts);
+    auto dB = torch::empty({BH, T}, opts);
+    auto dS0 = torch::empty({BH, R, Q_dim}, opts);
+
+    if (BH == 0 || T == 0 || Q_dim == 0 || R == 0) {
+        if (BH > 0 && R > 0 && Q_dim > 0) {
+            dS0.copy_(dS_out.contiguous().view({BH, R, Q_dim}));
+        }
+        return {
+            dK.view({batch, heads, T, R}),
+            dV.view({batch, heads, T, Q_dim}),
+            dQ.view({batch, heads, T, R}),
+            dA.view({batch, heads, T, R}),
+            dB.view({batch, heads, T}),
+            dS0.view({batch, heads, R, Q_dim}),
+        };
+    }
+
+    auto K_c = K.contiguous().view({BH, T, R});
+    auto V_c = V.contiguous().view({BH, T, Q_dim});
+    auto Q_c = Q.contiguous().view({BH, T, R});
+    auto A_c = A.contiguous().view({BH, T, R});
+    auto B_c = B.contiguous().view({BH, T});
+    auto S_super_c = S_super.contiguous();
+    auto dY_c = dY.contiguous().view({BH, T, Q_dim});
+    auto dP_c = has_dp ? dP_opt.contiguous().view({BH, T, Q_dim}) : dP_opt;
+    auto dS_cur = dS_out.contiguous().view({BH, R, Q_dim}).clone();
+
+    for (int sc = n_super - 1; sc >= 0; --sc) {
+        const int t0 = sc * SUPER_LEN;
+        const int slen = std::min(SUPER_LEN, T - t0);
+        const int M = (slen + C - 1) / C;
+        const int BM = BH * M;
+
+        auto K_dec0 = torch::empty({BM, C, R}, opts);
+        auto Q_dec0 = torch::empty({BM, C, R}, opts);
+        auto K_end = torch::empty({BM, C, R}, opts);
+        auto end_dec = torch::empty({BH, M, R}, opts);
+        auto QK = torch::empty({BM, C, C}, opts);
+        auto KK = torch::empty({BM, C, C}, opts);
+        auto T_inv = torch::empty({BM, C, C}, opts);
+        auto T_inv_B = torch::empty({BM, C, C}, opts);
+
+        wy_stage1_fwd_kernel<<<BM, 256, 0, stream>>>(
+            K_c.data_ptr<float>(), Q_c.data_ptr<float>(), A_c.data_ptr<float>(), B_c.data_ptr<float>(),
+            K_dec0.data_ptr<float>(), Q_dec0.data_ptr<float>(), K_end.data_ptr<float>(),
+            end_dec.data_ptr<float>(), QK.data_ptr<float>(), KK.data_ptr<float>(),
+            T_inv.data_ptr<float>(), T_inv_B.data_ptr<float>(),
+            T, R, t0, M
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        auto V_pad = pad_time_3d(V_c, t0, slen, M * C).view({BM, C, Q_dim});
+        auto B_pad = pad_time_2d(B_c, t0, slen, M * C).view({BM, C, 1});
+        auto U = at::bmm(T_inv_B, V_pad).view({BH, M, C, Q_dim});
+        auto W_mat = at::bmm(T_inv_B, K_dec0).view({BH, M, C, R});
+
+        // Replay Stage 2 forward from S_super[sc] in 1 fused CUDA kernel
+        auto S_cur = S_super_c.select(1, sc).clone();
+        auto S_chunks = torch::empty({BH, M, R, Q_dim}, opts);
+        auto W_all = torch::empty({BH, M, C, Q_dim}, opts);
+        launch_wy_stage2_fwd(
+            U, W_mat, K_end, end_dec.data_ptr<float>(), S_cur, S_chunks, W_all,
+            BH, 1, M, R, Q_dim, true, false, stream
+        );
+
+        auto S_flat = S_chunks.view({BM, R, Q_dim});
+        auto W_flat = W_all.view({BM, C, Q_dim});
+        auto dY_pad = pad_time_3d(dY_c, t0, slen, M * C).view({BM, C, Q_dim});
+
+        // Stage 3 backward
+        auto dQ_dec0 = at::bmm(dY_pad, S_flat.transpose(1, 2));
+        auto dS_y = at::bmm(Q_dec0.transpose(1, 2), dY_pad).view({BH, M, R, Q_dim});
+        auto dQK = at::bmm(dY_pad, W_flat.transpose(1, 2));
+        auto dW_y = at::bmm(QK.transpose(1, 2), dY_pad);
+
+        torch::Tensor dK_dec0;
+        torch::Tensor dKK;
+        if (has_dp) {
+            auto dP_pad = pad_time_3d(dP_c, t0, slen, M * C).view({BM, C, Q_dim});
+            dK_dec0 = at::bmm(dP_pad, S_flat.transpose(1, 2));
+            dS_y = dS_y + at::bmm(K_dec0.transpose(1, 2), dP_pad).view({BH, M, R, Q_dim});
+            dKK = at::bmm(dP_pad, W_flat.transpose(1, 2));
+            dW_y = dW_y + at::bmm(KK.transpose(1, 2), dP_pad);
+        }
+
+        // Stage 2 backward in 1 fused CUDA kernel + 1 batched GEMM for dK_end!
+        auto dS_chunks = torch::empty({BH, M, R, Q_dim}, opts);
+        auto dW_all = torch::empty({BH, M, C, Q_dim}, opts);
+        launch_wy_stage2_bwd(
+            dW_y.view({BH, M, C, Q_dim}), dS_y, K_end, W_mat, end_dec.data_ptr<float>(),
+            dS_cur, dS_chunks, dW_all, BH, 1, M, R, Q_dim, true, stream
+        );
+        auto dK_end = at::bmm(W_flat, dS_chunks.view({BM, R, Q_dim}).transpose(1, 2));
+        auto dEnd_dec = (S_chunks * dS_chunks).sum(-1);
+
+        // Implicit triangular solve backward: Z = T_inv^T @ dW_all
+        auto Z = at::bmm(T_inv.transpose(1, 2), dW_all.view({BM, C, Q_dim}));
+        auto BZ = Z * B_pad;
+        dV.narrow(1, t0, slen).copy_(BZ.view({BH, M * C, Q_dim}).narrow(1, 0, slen));
+
+        auto dK_from_z = at::bmm(BZ, S_flat.transpose(1, 2));
+        auto dKK_from_z = at::bmm(BZ, W_flat.transpose(1, 2));
+        if (has_dp) {
+            dK_dec0 = dK_dec0 - dK_from_z;
+            dKK = dKK - dKK_from_z;
+        } else {
+            dK_dec0 = -dK_from_z;
+            dKK = -dKK_from_z;
+        }
+
+        auto pred_pad = at::bmm(K_dec0, S_flat) + at::bmm(KK, W_flat);
+        auto dB_pad = (Z * (V_pad - pred_pad)).sum(-1).view({BH, M * C});
+        dB.narrow(1, t0, slen).copy_(dB_pad.narrow(1, 0, slen));
+
+        wy_stage1_bwd_kernel<<<BM, 64, 0, stream>>>(
+            K_c.data_ptr<float>(), Q_c.data_ptr<float>(), A_c.data_ptr<float>(),
+            dK_dec0.data_ptr<float>(), dQ_dec0.data_ptr<float>(), dK_end.data_ptr<float>(),
+            dEnd_dec.data_ptr<float>(), dKK.data_ptr<float>(), dQK.data_ptr<float>(),
+            dK.data_ptr<float>(), dQ.data_ptr<float>(), dA.data_ptr<float>(),
+            T, R, t0, M
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    dS0.copy_(dS_cur);
+    return {
+        dK.view({batch, heads, T, R}),
+        dV.view({batch, heads, T, Q_dim}),
+        dQ.view({batch, heads, T, R}),
+        dA.view({batch, heads, T, R}),
+        dB.view({batch, heads, T}),
+        dS0.view({batch, heads, R, Q_dim}),
+    };
+}
+
+// ============================================================================
+// Broadcasted Associative Superchunked WY (Zero J-fold K/V/Q/A/Y Expansion!)
+// ============================================================================
+
+std::vector<torch::Tensor> delta_assoc_wy_fwd(
+    torch::Tensor K,       // [B, ah, T, R]
+    torch::Tensor V,       // [B, ah, T, Q]
+    torch::Tensor Q,       // [B, ah, T, R]
+    torch::Tensor A_opt,   // [B, ah, T, R] or empty
+    torch::Tensor W_beta,  // [B, ah, J, T]
+    torch::Tensor R_prob,  // [B, ah, J, T]
+    torch::Tensor S0,      // [B, ah, J, R, Q]
+    bool save_chk
+) {
+    TORCH_CHECK(K.is_cuda() && K.scalar_type() == torch::kFloat32, "delta_assoc_wy_fwd requires CUDA float32");
+    c10::impl::ExcludeDispatchKeyGuard guard_no_autocast(c10::autocast_dispatch_keyset);
+    const at::cuda::CUDAGuard device_guard(K.device());
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    constexpr int C = 32;
+    constexpr int SUPER_CHUNKS = 16;
+    constexpr int SUPER_LEN = C * SUPER_CHUNKS;
+
+    const int batch = K.size(0), ah = K.size(1), T = K.size(2), R = K.size(3), Q_dim = V.size(3);
+    const int J = W_beta.size(2);
+    const int BA = batch * ah;
+    const int BAJ = BA * J;
+    const int n_super = (T + SUPER_LEN - 1) / SUPER_LEN;
+    const bool has_alpha = A_opt.numel() > 0;
+    auto opts = K.options();
+
+    auto Y_ass = torch::empty({BA, T, Q_dim}, opts);
+    auto S_out = torch::empty({BAJ, R, Q_dim}, opts);
+    auto S_super = save_chk ? torch::empty({BAJ, n_super, R, Q_dim}, opts) : torch::empty({0}, opts);
+
+    if (BAJ == 0 || T == 0 || Q_dim == 0 || R == 0) {
+        if (BAJ > 0 && R > 0 && Q_dim > 0) {
+            S_out.copy_(S0.contiguous().view({BAJ, R, Q_dim}));
+        }
+        return {Y_ass.view({batch, ah, T, Q_dim}), S_out.view({batch, ah, J, R, Q_dim}), S_super};
+    }
+
+    auto K_c = K.contiguous().view({BA, T, R});
+    auto V_c = V.contiguous().view({BA, T, Q_dim});
+    auto Q_c = Q.contiguous().view({BA, T, R});
+    auto A_c = has_alpha ? A_opt.contiguous().view({BA, T, R}) : A_opt;
+    auto Wb_c = W_beta.contiguous().view({BA, J, T});
+    auto Rp_c = R_prob.contiguous().view({BA, J, T});
+    auto S_cur = S0.contiguous().view({BAJ, R, Q_dim}).clone();
+
+    for (int sc = 0; sc < n_super; ++sc) {
+        const int t0 = sc * SUPER_LEN;
+        const int slen = std::min(SUPER_LEN, T - t0);
+        const int M = (slen + C - 1) / C;
+        const int BM_a = BA * M;
+        const int BM_j = BM_a * J;
+
+        if (save_chk) {
+            S_super.select(1, sc).copy_(S_cur);
+        }
+
+        torch::Tensor K_dec0_a, Q_dec0_a, K_end_a, end_dec_a, QK_a, KK_a;
+        if (has_alpha) {
+            K_dec0_a = torch::empty({BM_a, C, R}, opts);
+            Q_dec0_a = torch::empty({BM_a, C, R}, opts);
+            K_end_a = torch::empty({BM_a, C, R}, opts);
+            end_dec_a = torch::empty({BA, M, R}, opts);
+            QK_a = torch::empty({BM_a, C, C}, opts);
+            KK_a = torch::empty({BM_a, C, C}, opts);
+            wy_stage1_fwd_kernel<<<BM_a, 256, 0, stream>>>(
+                K_c.data_ptr<float>(), Q_c.data_ptr<float>(), A_c.data_ptr<float>(), nullptr,
+                K_dec0_a.data_ptr<float>(), Q_dec0_a.data_ptr<float>(), K_end_a.data_ptr<float>(),
+                end_dec_a.data_ptr<float>(), QK_a.data_ptr<float>(), KK_a.data_ptr<float>(),
+                nullptr, nullptr, T, R, t0, M
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        } else {
+            auto K_pad = pad_time_3d(K_c, t0, slen, M * C).view({BM_a, C, R});
+            auto Q_pad = pad_time_3d(Q_c, t0, slen, M * C).view({BM_a, C, R});
+            K_dec0_a = K_pad;
+            Q_dec0_a = Q_pad;
+            K_end_a = K_pad;
+            KK_a = at::bmm(K_pad, K_pad.transpose(1, 2)).tril(-1);
+            QK_a = at::bmm(Q_pad, K_pad.transpose(1, 2)).tril(0);
+        }
+
+        auto T_inv_B = torch::empty({BM_a, J, C, C}, opts);
+        wy_solve_tinv_broadcast_kernel<<<BM_j, 32, 0, stream>>>(
+            KK_a.data_ptr<float>(), Wb_c.data_ptr<float>(),
+            nullptr, T_inv_B.data_ptr<float>(),
+            J, T, t0, M
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        auto V_pad = pad_time_3d(V_c, t0, slen, M * C).view({BM_a, C, Q_dim});
+        auto T_inv_B_2d = T_inv_B.view({BM_a, J * C, C});
+        // Keep chunk-major [BM_a, J, C, ...] directly — ZERO permutes!
+        auto U = at::bmm(T_inv_B_2d, V_pad).view({BM_j, C, Q_dim});
+        auto W_mat = at::bmm(T_inv_B_2d, K_dec0_a).view({BM_j, C, R});
+
+        auto S_chunks = torch::empty({BM_a, J, R, Q_dim}, opts);
+        auto W_all = torch::empty({BM_a, J, C, Q_dim}, opts);
+        launch_wy_stage2_fwd(
+            U, W_mat, K_end_a, has_alpha ? end_dec_a.data_ptr<float>() : nullptr,
+            S_cur, S_chunks, W_all, BAJ, J, M, R, Q_dim, has_alpha, true, stream
+        );
+
+        // Zero-copy shared Q_dec0_a @ S + QK_a @ W via [BM_a, C, R] @ [BM_a, R, J*Q_dim]
+        auto S_pack = S_chunks.transpose(1, 2).contiguous().view({BM_a, R, J * Q_dim});
+        auto W_pack = W_all.transpose(1, 2).contiguous().view({BM_a, C, J * Q_dim});
+        auto Y_slot = (at::bmm(Q_dec0_a, S_pack) + at::bmm(QK_a, W_pack))
+            .view({BA, M * C, J, Q_dim}).narrow(1, 0, slen);
+        auto rp_sub = Rp_c.narrow(2, t0, slen).transpose(1, 2).unsqueeze(-1);  // [BA, slen, J, 1]
+        Y_ass.narrow(1, t0, slen).copy_((Y_slot * rp_sub).sum(2));
+    }
+
+    S_out.copy_(S_cur);
+    return {Y_ass.view({batch, ah, T, Q_dim}), S_out.view({batch, ah, J, R, Q_dim}), S_super};
+}
+
+std::vector<torch::Tensor> delta_assoc_wy_bwd(
+    torch::Tensor K,       // [B, ah, T, R]
+    torch::Tensor V,       // [B, ah, T, Q]
+    torch::Tensor Q,       // [B, ah, T, R]
+    torch::Tensor A_opt,   // [B, ah, T, R] or empty
+    torch::Tensor W_beta,  // [B, ah, J, T]
+    torch::Tensor R_prob,  // [B, ah, J, T]
+    torch::Tensor S_super, // [BAJ, n_super, R, Q]
+    torch::Tensor dY_ass,  // [B, ah, T, Q]
+    torch::Tensor dS_out   // [B, ah, J, R, Q]
+) {
+    TORCH_CHECK(K.is_cuda() && K.scalar_type() == torch::kFloat32, "delta_assoc_wy_bwd requires CUDA float32");
+    c10::impl::ExcludeDispatchKeyGuard guard_no_autocast(c10::autocast_dispatch_keyset);
+    const at::cuda::CUDAGuard device_guard(K.device());
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    constexpr int C = 32;
+    constexpr int SUPER_CHUNKS = 16;
+    constexpr int SUPER_LEN = C * SUPER_CHUNKS;
+
+    const int batch = K.size(0), ah = K.size(1), T = K.size(2), R = K.size(3), Q_dim = V.size(3);
+    const int J = W_beta.size(2);
+    const int BA = batch * ah;
+    const int BAJ = BA * J;
+    const int n_super = (T + SUPER_LEN - 1) / SUPER_LEN;
+    const bool has_alpha = A_opt.numel() > 0;
+    auto opts = K.options();
+
+    auto dK = torch::empty({BA, T, R}, opts);
+    auto dV = torch::empty({BA, T, Q_dim}, opts);
+    auto dQ = torch::empty({BA, T, R}, opts);
+    auto dA = has_alpha ? torch::empty({BA, T, R}, opts) : torch::empty({0}, opts);
+    auto dW_beta = torch::empty({BA, J, T}, opts);
+    auto dR_prob = torch::empty({BA, J, T}, opts);
+    auto dS0 = torch::empty({BAJ, R, Q_dim}, opts);
+
+    if (BAJ == 0 || T == 0 || Q_dim == 0 || R == 0) {
+        if (BAJ > 0 && R > 0 && Q_dim > 0) {
+            dS0.copy_(dS_out.contiguous().view({BAJ, R, Q_dim}));
+        }
+        return {
+            dK.view({batch, ah, T, R}),
+            dV.view({batch, ah, T, Q_dim}),
+            dQ.view({batch, ah, T, R}),
+            has_alpha ? dA.view({batch, ah, T, R}) : dA,
+            dW_beta.view({batch, ah, J, T}),
+            dR_prob.view({batch, ah, J, T}),
+            dS0.view({batch, ah, J, R, Q_dim}),
+        };
+    }
+
+    auto K_c = K.contiguous().view({BA, T, R});
+    auto V_c = V.contiguous().view({BA, T, Q_dim});
+    auto Q_c = Q.contiguous().view({BA, T, R});
+    auto A_c = has_alpha ? A_opt.contiguous().view({BA, T, R}) : A_opt;
+    auto Wb_c = W_beta.contiguous().view({BA, J, T});
+    auto Rp_c = R_prob.contiguous().view({BA, J, T});
+    auto S_super_c = S_super.contiguous();
+    auto dY_c = dY_ass.contiguous().view({BA, T, Q_dim});
+    auto dS_cur = dS_out.contiguous().view({BAJ, R, Q_dim}).clone();
+
+    for (int sc = n_super - 1; sc >= 0; --sc) {
+        const int t0 = sc * SUPER_LEN;
+        const int slen = std::min(SUPER_LEN, T - t0);
+        const int M = (slen + C - 1) / C;
+        const int BM_a = BA * M;
+        const int BM_j = BM_a * J;
+
+        torch::Tensor K_dec0_a, Q_dec0_a, K_end_a, end_dec_a, QK_a, KK_a;
+        if (has_alpha) {
+            K_dec0_a = torch::empty({BM_a, C, R}, opts);
+            Q_dec0_a = torch::empty({BM_a, C, R}, opts);
+            K_end_a = torch::empty({BM_a, C, R}, opts);
+            end_dec_a = torch::empty({BA, M, R}, opts);
+            QK_a = torch::empty({BM_a, C, C}, opts);
+            KK_a = torch::empty({BM_a, C, C}, opts);
+            wy_stage1_fwd_kernel<<<BM_a, 256, 0, stream>>>(
+                K_c.data_ptr<float>(), Q_c.data_ptr<float>(), A_c.data_ptr<float>(), nullptr,
+                K_dec0_a.data_ptr<float>(), Q_dec0_a.data_ptr<float>(), K_end_a.data_ptr<float>(),
+                end_dec_a.data_ptr<float>(), QK_a.data_ptr<float>(), KK_a.data_ptr<float>(),
+                nullptr, nullptr, T, R, t0, M
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        } else {
+            auto K_pad = pad_time_3d(K_c, t0, slen, M * C).view({BM_a, C, R});
+            auto Q_pad = pad_time_3d(Q_c, t0, slen, M * C).view({BM_a, C, R});
+            K_dec0_a = K_pad;
+            Q_dec0_a = Q_pad;
+            K_end_a = K_pad;
+            KK_a = at::bmm(K_pad, K_pad.transpose(1, 2)).tril(-1);
+            QK_a = at::bmm(Q_pad, K_pad.transpose(1, 2)).tril(0);
+        }
+
+        auto T_inv = torch::empty({BM_a, J, C, C}, opts);
+        auto T_inv_B = torch::empty({BM_a, J, C, C}, opts);
+        wy_solve_tinv_broadcast_kernel<<<BM_j, 32, 0, stream>>>(
+            KK_a.data_ptr<float>(), Wb_c.data_ptr<float>(),
+            T_inv.data_ptr<float>(), T_inv_B.data_ptr<float>(),
+            J, T, t0, M
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+        auto V_pad = pad_time_3d(V_c, t0, slen, M * C).view({BM_a, C, Q_dim});
+        auto T_inv_B_2d = T_inv_B.view({BM_a, J * C, C});
+        // Keep chunk-major [BM_a, J, C, ...] directly — ZERO permutes!
+        auto U = at::bmm(T_inv_B_2d, V_pad).view({BM_j, C, Q_dim});
+        auto W_mat = at::bmm(T_inv_B_2d, K_dec0_a).view({BM_j, C, R});
+        // Replay Stage 2 forward from S_super[sc] in 1 fused CUDA kernel
+        auto S_cur = S_super_c.select(1, sc).clone();
+        auto S_chunks = torch::empty({BM_a, J, R, Q_dim}, opts);
+        auto W_all = torch::empty({BM_a, J, C, Q_dim}, opts);
+        launch_wy_stage2_fwd(
+            U, W_mat, K_end_a, has_alpha ? end_dec_a.data_ptr<float>() : nullptr,
+            S_cur, S_chunks, W_all, BAJ, J, M, R, Q_dim, has_alpha, false, stream
+        );
+
+        // Recover Y_slot for dR_prob, and build dY_slot = dY_ass * R_prob
+        auto S_pack = S_chunks.transpose(1, 2).contiguous().view({BM_a, R, J * Q_dim});
+        auto W_pack = W_all.transpose(1, 2).contiguous().view({BM_a, C, J * Q_dim});
+        auto Y_slot_full = (at::bmm(Q_dec0_a, S_pack) + at::bmm(QK_a, W_pack)).view({BA, M * C, J, Q_dim});
+        auto dY_sub = dY_c.narrow(1, t0, slen);  // [BA, slen, Q_dim]
+        auto rp_sub = Rp_c.narrow(2, t0, slen);  // [BA, J, slen]
+        dR_prob.narrow(2, t0, slen).copy_(
+            (Y_slot_full.narrow(1, 0, slen) * dY_sub.unsqueeze(2)).sum(-1).transpose(1, 2)
+        );
+
+        // dY_slot_pack: [BM_a, C, J * Q_dim] (zero padded for i >= clen!)
+        auto dY_slot_pad = torch::zeros({BA, M * C, J, Q_dim}, opts);
+        dY_slot_pad.narrow(1, 0, slen).copy_(dY_sub.unsqueeze(2) * rp_sub.transpose(1, 2).unsqueeze(-1));
+        auto dY_pack = dY_slot_pad.view({BM_a, C, J * Q_dim});
+
+        // Stage 3 backward (accumulated directly across J into [BM_a, ...]!)
+        auto dQ_dec0_a = at::bmm(dY_pack, S_pack.transpose(1, 2));  // [BM_a, C, R]
+        auto dQK_a = at::bmm(dY_pack, W_pack.transpose(1, 2));      // [BM_a, C, C]
+        auto dS_y = at::bmm(Q_dec0_a.transpose(1, 2), dY_pack)
+            .view({BM_a, R, J, Q_dim}).transpose(1, 2).contiguous();  // [BM_a, J, R, Q_dim]
+        auto dW_y = at::bmm(QK_a.transpose(1, 2), dY_pack)
+            .view({BM_a, C, J, Q_dim}).transpose(1, 2).contiguous();  // [BM_a, J, C, Q_dim]
+
+        // Stage 2 backward in 1 fused CUDA kernel + 1 batched GEMM for dK_end_a!
+        auto dS_chunks = torch::empty({BM_a, J, R, Q_dim}, opts);
+        auto dW_all = torch::empty({BM_a, J, C, Q_dim}, opts);
+        launch_wy_stage2_bwd(
+            dW_y, dS_y, K_end_a, W_mat, has_alpha ? end_dec_a.data_ptr<float>() : nullptr,
+            dS_cur, dS_chunks, dW_all, BAJ, J, M, R, Q_dim, has_alpha, stream
+        );
+        auto dS_pack = dS_chunks.transpose(1, 2).contiguous().view({BM_a, R, J * Q_dim});
+        auto dK_end_a = at::bmm(W_pack, dS_pack.transpose(1, 2));  // [BM_a, C, R]
+        auto dEnd_dec_a = has_alpha
+            ? (S_chunks * dS_chunks).sum(-1).sum(1).view({BA, M, R})
+            : torch::empty({0}, opts);
+
+        // Implicit triangular solve backward: dW_all is ALREADY chunk-major [BM_j, C, Q_dim] — ZERO permute!
+        auto Z_jm = at::bmm(T_inv.view({BM_j, C, C}).transpose(1, 2), dW_all.view({BM_j, C, Q_dim}));  // [BM_j, C, Q_dim]
+
+        auto Wb_pad = pad_time_2d(Wb_c.view({BAJ, T}), t0, slen, M * C)
+            .view({BA, J, M, C}).permute({0, 2, 1, 3}).contiguous().view({BM_j, C, 1});
+        auto BZ_jm = Z_jm * Wb_pad;  // [BM_j, C, Q_dim]
+
+        // dV summed across J directly!
+        auto dV_sub = BZ_jm.view({BA, M, J, C, Q_dim}).sum(2).view({BA, M * C, Q_dim});
+        dV.narrow(1, t0, slen).copy_(dV_sub.narrow(1, 0, slen));
+
+        // dK_dec0_a and dKK_a summed across J directly via [BM_a, C, J*Q_dim]!
+        auto BZ_pack = BZ_jm.view({BM_a, J, C, Q_dim}).transpose(1, 2).contiguous().view({BM_a, C, J * Q_dim});
+        auto dK_dec0_a = -at::bmm(BZ_pack, S_pack.transpose(1, 2));  // [BM_a, C, R]
+        auto dKK_a = -at::bmm(BZ_pack, W_pack.transpose(1, 2));      // [BM_a, C, C]
+
+        // pred_pad = K_dec0_a @ S_pack + KK_a @ W_pack -> [BM_a, C, J, Q_dim]
+        auto pred_acj = (at::bmm(K_dec0_a, S_pack) + at::bmm(KK_a, W_pack)).view({BM_a, C, J, Q_dim});
+        auto Z_acj = Z_jm.view({BM_a, J, C, Q_dim}).transpose(1, 2);  // zero-copy view!
+        auto V_exp = V_pad.unsqueeze(2).expand({BM_a, C, J, Q_dim});
+        auto dWb_pad = (Z_acj * (V_exp - pred_acj))
+            .sum(-1)  // [BM_a, C, J]
+            .view({BA, M * C, J}).transpose(1, 2).contiguous();  // [BA, J, M * C]
+        dW_beta.narrow(2, t0, slen).copy_(dWb_pad.narrow(2, 0, slen));
+
+        // Stage 1 backward ONLY on BA heads (16x smaller when J=16!)
+        if (has_alpha) {
+            wy_stage1_bwd_kernel<<<BM_a, 64, 0, stream>>>(
+                K_c.data_ptr<float>(), Q_c.data_ptr<float>(), A_c.data_ptr<float>(),
+                dK_dec0_a.data_ptr<float>(), dQ_dec0_a.data_ptr<float>(),
+                dK_end_a.view({BM_a, C, R}).data_ptr<float>(),
+                dEnd_dec_a.view({BM_a, R}).data_ptr<float>(),
+                dKK_a.data_ptr<float>(), dQK_a.data_ptr<float>(),
+                dK.data_ptr<float>(), dQ.data_ptr<float>(), dA.data_ptr<float>(),
+                T, R, t0, M
+            );
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+        } else {
+            auto dQK_l = dQK_a.tril(0);
+            auto dKK_s = dKK_a.tril(-1);
+            auto dQ_sub = (dQ_dec0_a + at::bmm(dQK_l, K_dec0_a)).view({BA, M * C, R});
+            auto dK_sub = (
+                dK_dec0_a
+                + dK_end_a.view({BM_a, C, R})
+                + at::bmm(dQK_l.transpose(1, 2), Q_dec0_a)
+                + at::bmm(dKK_s + dKK_s.transpose(1, 2), K_dec0_a)
+            ).view({BA, M * C, R});
+            dQ.narrow(1, t0, slen).copy_(dQ_sub.narrow(1, 0, slen));
+            dK.narrow(1, t0, slen).copy_(dK_sub.narrow(1, 0, slen));
+        }
+    }
+
+    dS0.copy_(dS_cur);
+    return {
+        dK.view({batch, ah, T, R}),
+        dV.view({batch, ah, T, Q_dim}),
+        dQ.view({batch, ah, T, R}),
+        has_alpha ? dA.view({batch, ah, T, R}) : dA,
+        dW_beta.view({batch, ah, J, T}),
+        dR_prob.view({batch, ah, J, T}),
+        dS0.view({batch, ah, J, R, Q_dim}),
+    };
+}
+
+// ============================================================================
+// Fused T=1 Decode Prep & Post Entry Points
+// ============================================================================
+
+std::vector<torch::Tensor> delta_t1_prep_fwd(
+    torch::Tensor proj,        // [B, proj_dim]
+    torch::Tensor conv_state,  // [B, 2*H_s*R, k_sz - 1] or empty
+    torch::Tensor conv_w,      // [2*H_s*R, k_sz] or empty
+    torch::Tensor conv_b,      // [2*H_s*R] or empty
+    torch::Tensor inv_freq,    // [R/2] float32 or empty
+    torch::Tensor count,       // [B] int64
+    int64_t H_s, int64_t ah, int64_t R, int64_t Q_dim, int64_t k_sz,
+    double beta_scale, bool has_a_alpha
+) {
+    TORCH_CHECK(proj.is_cuda(), "delta_t1_prep_fwd requires CUDA tensor");
+    TORCH_CHECK(k_sz <= 1 || conv_state.is_contiguous(), "delta_t1_prep_fwd requires contiguous conv_state");
+    const at::cuda::CUDAGuard device_guard(proj.device());
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    auto proj_c = proj.contiguous();
+    const int batch = proj_c.size(0);
+    const int proj_dim = proj_c.size(1);
+    auto f32 = proj_c.options().dtype(torch::kFloat32);
+
+    auto sq = torch::empty({batch, H_s, R}, f32);
+    auto sk = torch::empty({batch, H_s, R}, f32);
+    auto sv = torch::empty({batch, H_s, Q_dim}, f32);
+    auto sa = torch::empty({batch, H_s, R}, f32);
+    auto sb = torch::empty({batch, H_s}, f32);
+    auto ak = torch::empty({batch, ah, R}, f32);
+    auto aq = torch::empty({batch, ah, R}, f32);
+    auto av = torch::empty({batch, ah, Q_dim}, f32);
+    auto ab = torch::empty({batch, ah}, f32);
+    auto aa = has_a_alpha ? torch::empty({batch, ah, R}, f32) : torch::empty({0}, f32);
+
+    if (batch == 0) {
+        return {sq, sk, sv, sa, sb, ak, aq, av, ab, aa};
+    }
+
+    const bool has_rope = inv_freq.numel() > 0;
+    auto cw_c = (k_sz > 0) ? conv_w.contiguous() : conv_w;
+    auto cb_c = (k_sz > 0) ? conv_b.contiguous() : conv_b;
+    auto if_c = has_rope ? inv_freq.contiguous() : inv_freq;
+    auto cnt_c = count.contiguous();
+
+    const int threads = (Q_dim > 64) ? 128 : 64;
+    const dim3 grid(batch, static_cast<unsigned int>(H_s + ah));
+
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::ScalarType::Half, at::ScalarType::BFloat16, proj_c.scalar_type(), "delta_t1_prep_fwd", [&] {
+            delta_t1_prep_kernel<scalar_t><<<grid, threads, 0, stream>>>(
+                proj_c.data_ptr<scalar_t>(),
+                (k_sz > 1) ? conv_state.data_ptr<scalar_t>() : nullptr,
+                (k_sz > 0) ? cw_c.data_ptr<scalar_t>() : nullptr,
+                (k_sz > 0) ? cb_c.data_ptr<scalar_t>() : nullptr,
+                has_rope ? if_c.data_ptr<float>() : nullptr,
+                cnt_c.data_ptr<int64_t>(),
+                sq.data_ptr<float>(), sk.data_ptr<float>(), sv.data_ptr<float>(),
+                sa.data_ptr<float>(), sb.data_ptr<float>(),
+                ak.data_ptr<float>(), aq.data_ptr<float>(), av.data_ptr<float>(),
+                ab.data_ptr<float>(), has_a_alpha ? aa.data_ptr<float>() : nullptr,
+                proj_dim, static_cast<int>(H_s), static_cast<int>(ah),
+                static_cast<int>(R), static_cast<int>(Q_dim), static_cast<int>(k_sz),
+                static_cast<float>(beta_scale), has_rope, has_a_alpha
+            );
+        }
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {sq, sk, sv, sa, sb, ak, aq, av, ab, aa};
+}
+
+torch::Tensor delta_t1_post_fwd(
+    torch::Tensor y_sem,      // [B, H_s, 1, Q] float32
+    torch::Tensor y_ass,      // [B, ah, Q] float32
+    torch::Tensor o_norm,     // [H_s + ah, Q] float32 or empty
+    torch::Tensor o_gate_r,   // [B, (H_s + ah) * Q] out_dtype or empty
+    torch::Tensor ak,         // [B, ah, R] float32
+    torch::Tensor prev_key,   // [B, ah, R] float32 (mutated in-place)
+    torch::Tensor count,      // [B] int64 (mutated in-place)
+    torch::Tensor dtype_ref   // 0-elem/small tensor carrying output dtype
+) {
+    TORCH_CHECK(y_sem.is_cuda() && y_sem.scalar_type() == torch::kFloat32, "delta_t1_post_fwd requires CUDA float32");
+    const at::cuda::CUDAGuard device_guard(y_sem.device());
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    const int batch = y_sem.size(0);
+    const int H_s = y_sem.size(1);
+    const int Q_dim = y_sem.size(3);
+    const int ah = y_ass.size(1);
+    const int R = ak.size(2);
+    const int H_tot = H_s + ah;
+
+    auto y_out = torch::empty({batch, 1, H_tot * Q_dim}, y_sem.options().dtype(dtype_ref.scalar_type()));
+    if (batch == 0) {
+        return y_out;
+    }
+
+    auto ys_c = y_sem.contiguous();
+    auto ya_c = y_ass.contiguous();
+    auto ak_c = ak.contiguous();
+    const bool has_norm = o_norm.numel() > 0;
+    const bool has_gate = o_gate_r.numel() > 0;
+    auto on_c = has_norm ? o_norm.to(torch::kFloat32).contiguous() : o_norm;
+    auto og_c = has_gate ? o_gate_r.to(dtype_ref.scalar_type()).contiguous() : o_gate_r;
+    const int og_stride = has_gate ? static_cast<int>(og_c.stride(0)) : 0;
+
+    const int threads = (Q_dim > 64 || ah * R > 64) ? 128 : 64;
+    const dim3 grid(batch, static_cast<unsigned int>(H_tot + 1));
+
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::ScalarType::Half, at::ScalarType::BFloat16, dtype_ref.scalar_type(), "delta_t1_post_fwd", [&] {
+            delta_t1_post_kernel<scalar_t><<<grid, threads, 0, stream>>>(
+                ys_c.data_ptr<float>(), ya_c.data_ptr<float>(),
+                has_norm ? on_c.data_ptr<float>() : nullptr,
+                has_gate ? og_c.data_ptr<scalar_t>() : nullptr,
+                ak_c.data_ptr<float>(), prev_key.data_ptr<float>(), count.data_ptr<int64_t>(),
+                y_out.data_ptr<scalar_t>(),
+                H_s, ah, R, Q_dim, og_stride
+            );
+        }
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return y_out;
 }
 """
 
@@ -1007,6 +2676,37 @@ std::vector<torch::Tensor> delta_scan_bwd(
     torch::Tensor K, torch::Tensor V, torch::Tensor Q,
     torch::Tensor A, torch::Tensor B, torch::Tensor S_chk,
     torch::Tensor dY, torch::Tensor dS_out
+);
+std::vector<torch::Tensor> delta_scan_wy_fwd(
+    torch::Tensor K, torch::Tensor V, torch::Tensor Q,
+    torch::Tensor A, torch::Tensor B, torch::Tensor S0,
+    bool save_chk, bool return_pred
+);
+std::vector<torch::Tensor> delta_scan_wy_bwd(
+    torch::Tensor K, torch::Tensor V, torch::Tensor Q,
+    torch::Tensor A, torch::Tensor B, torch::Tensor S_super,
+    torch::Tensor dY, torch::Tensor dS_out, torch::Tensor dP_opt
+);
+std::vector<torch::Tensor> delta_assoc_wy_fwd(
+    torch::Tensor K, torch::Tensor V, torch::Tensor Q,
+    torch::Tensor A_opt, torch::Tensor W_beta, torch::Tensor R_prob,
+    torch::Tensor S0, bool save_chk
+);
+std::vector<torch::Tensor> delta_assoc_wy_bwd(
+    torch::Tensor K, torch::Tensor V, torch::Tensor Q,
+    torch::Tensor A_opt, torch::Tensor W_beta, torch::Tensor R_prob,
+    torch::Tensor S_super, torch::Tensor dY_ass, torch::Tensor dS_out
+);
+std::vector<torch::Tensor> delta_t1_prep_fwd(
+    torch::Tensor proj, torch::Tensor conv_state, torch::Tensor conv_w,
+    torch::Tensor conv_b, torch::Tensor inv_freq, torch::Tensor count,
+    int64_t H_s, int64_t ah, int64_t R, int64_t Q_dim, int64_t k_sz,
+    double beta_scale, bool has_a_alpha
+);
+torch::Tensor delta_t1_post_fwd(
+    torch::Tensor y_sem, torch::Tensor y_ass, torch::Tensor o_norm,
+    torch::Tensor o_gate_r, torch::Tensor ak, torch::Tensor prev_key,
+    torch::Tensor count, torch::Tensor dtype_ref
 );
 """
 
@@ -1061,7 +2761,7 @@ def get_delta_cuda_module():
         if os.name == "nt":
             extra_cuda.append("-allow-unsupported-compiler")
         return load_inline(
-            name="shrf_delta_cuda_v5",
+            name="shrf_delta_cuda_v5_p3",
             cpp_sources=[_CPP_DECL],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
@@ -1070,6 +2770,12 @@ def get_delta_cuda_module():
                 "delta_assoc_sparse_inplace_fwd",
                 "delta_scan_fwd",
                 "delta_scan_bwd",
+                "delta_scan_wy_fwd",
+                "delta_scan_wy_bwd",
+                "delta_assoc_wy_fwd",
+                "delta_assoc_wy_bwd",
+                "delta_t1_prep_fwd",
+                "delta_t1_post_fwd",
             ],
             extra_cuda_cflags=extra_cuda,
             verbose=False,
@@ -1079,208 +2785,602 @@ def get_delta_cuda_module():
         return None
 
 
-@torch.library.custom_op("shrf::delta_scan_op", mutates_args=())
-def _delta_scan_op(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q: torch.Tensor,
-    alpha: torch.Tensor,
-    beta: torch.Tensor,
-    state: torch.Tensor,
-    save_chk: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    mod = get_delta_cuda_module()
-    if mod is None:
-        raise RuntimeError("CUDA delta module unavailable")
-    y, s_out, s_chk = mod.delta_scan_fwd(k, v, q, alpha, beta, state, save_chk)
-    return y, s_out, s_chk
+_HAS_TORCH_LIBRARY_CUSTOM_OP = hasattr(torch, "library") and hasattr(torch.library, "custom_op")
+
+if _HAS_TORCH_LIBRARY_CUSTOM_OP:
+    @torch.library.custom_op("shrf::delta_scan_op", mutates_args=())
+    def _delta_scan_op(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        state: torch.Tensor,
+        save_chk: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mod = get_delta_cuda_module()
+        if mod is None:
+            raise RuntimeError("CUDA delta module unavailable")
+        y, s_out, s_chk = mod.delta_scan_fwd(k, v, q, alpha, beta, state, save_chk)
+        return y, s_out, s_chk
+
+    @_delta_scan_op.register_fake
+    def _(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        state: torch.Tensor,
+        save_chk: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch, heads, length, r = k.shape
+        q_dim = v.shape[-1]
+        bh = batch * heads
+        outer_chk = 16 if r <= 16 else (32 if r <= 32 else 64)
+        n_chk = (length + outer_chk - 1) // outer_chk if save_chk else 0
+        y = k.new_empty((batch, heads, length, q_dim))
+        s_out = k.new_empty((batch, heads, r, q_dim))
+        s_chk = k.new_empty((bh, n_chk, r, q_dim)) if save_chk else k.new_empty((0,))
+        return y, s_out, s_chk
+
+    @torch.library.custom_op("shrf::delta_scan_bwd_op", mutates_args=())
+    def _delta_scan_bwd_op(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        s_chk: torch.Tensor,
+        dy: torch.Tensor,
+        ds_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        mod = get_delta_cuda_module()
+        if mod is None:
+            raise RuntimeError("CUDA delta module unavailable")
+        dk, dv, dq, da, db, ds0 = mod.delta_scan_bwd(k, v, q, alpha, beta, s_chk, dy, ds_out)
+        return dk, dv, dq, da, db, ds0
+
+    @_delta_scan_bwd_op.register_fake
+    def _(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        s_chk: torch.Tensor,
+        dy: torch.Tensor,
+        ds_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        s0_shape = (k.shape[0], k.shape[1], k.shape[3], v.shape[-1])
+        return (
+            torch.empty_like(k),
+            torch.empty_like(v),
+            torch.empty_like(q),
+            torch.empty_like(alpha),
+            torch.empty_like(beta),
+            k.new_empty(s0_shape),
+        )
+
+    def _delta_scan_setup_context(ctx, inputs, output):
+        k, v, q, alpha, beta, _state, save_chk = inputs
+        _y, _s_out, s_chk = output
+        if save_chk:
+            ctx.save_for_backward(k, v, q, alpha, beta, s_chk)
+
+    def _delta_scan_backward(ctx, grad_y, grad_s, grad_chk):
+        del grad_chk
+        k, v, q, alpha, beta, s_chk = ctx.saved_tensors
+        dy = torch.zeros_like(v) if grad_y is None else grad_y.to(torch.float32)
+        ds = (
+            torch.zeros_like(k[:, :, 0, :].unsqueeze(-1).expand(-1, -1, -1, v.shape[-1]))
+            if grad_s is None else grad_s.to(torch.float32)
+        )
+        dk, dv, dq, da, db, ds0 = torch.ops.shrf.delta_scan_bwd_op(k, v, q, alpha, beta, s_chk, dy, ds)
+        return dk, dv, dq, da, db, ds0, None
+
+    _delta_scan_op.register_autograd(_delta_scan_backward, setup_context=_delta_scan_setup_context)
+
+    @torch.library.custom_op("shrf::delta_scan_wy_op", mutates_args=())
+    def _delta_scan_wy_op(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        state: torch.Tensor,
+        save_chk: bool,
+        return_pred: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        mod = get_delta_cuda_module()
+        if mod is None:
+            raise RuntimeError("CUDA delta module unavailable")
+        y, s_out, s_super, p_out = mod.delta_scan_wy_fwd(k, v, q, alpha, beta, state, save_chk, return_pred)
+        return y, s_out, s_super, p_out
+
+    @_delta_scan_wy_op.register_fake
+    def _(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        state: torch.Tensor,
+        save_chk: bool,
+        return_pred: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch, heads, length, r = k.shape
+        q_dim = v.shape[-1]
+        bh = batch * heads
+        super_len = _WY_C * _WY_SUPER_CHUNKS
+        n_super = (length + super_len - 1) // super_len if save_chk else 0
+        y = k.new_empty((batch, heads, length, q_dim))
+        s_out = k.new_empty((batch, heads, r, q_dim))
+        s_super = k.new_empty((bh, n_super, r, q_dim)) if save_chk else k.new_empty((0,))
+        p_out = k.new_empty((batch, heads, length, q_dim)) if return_pred else k.new_empty((0,))
+        return y, s_out, s_super, p_out
+
+    @torch.library.custom_op("shrf::delta_scan_wy_bwd_op", mutates_args=())
+    def _delta_scan_wy_bwd_op(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        s_super: torch.Tensor,
+        dy: torch.Tensor,
+        ds_out: torch.Tensor,
+        dp_opt: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        mod = get_delta_cuda_module()
+        if mod is None:
+            raise RuntimeError("CUDA delta module unavailable")
+        dk, dv, dq, da, db, ds0 = mod.delta_scan_wy_bwd(k, v, q, alpha, beta, s_super, dy, ds_out, dp_opt)
+        return dk, dv, dq, da, db, ds0
+
+    @_delta_scan_wy_bwd_op.register_fake
+    def _(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        s_super: torch.Tensor,
+        dy: torch.Tensor,
+        ds_out: torch.Tensor,
+        dp_opt: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        s0_shape = (k.shape[0], k.shape[1], k.shape[3], v.shape[-1])
+        return (
+            torch.empty_like(k),
+            torch.empty_like(v),
+            torch.empty_like(q),
+            torch.empty_like(alpha),
+            torch.empty_like(beta),
+            k.new_empty(s0_shape),
+        )
+
+    def _delta_scan_wy_setup_context(ctx, inputs, output):
+        k, v, q, alpha, beta, _state, save_chk, _return_pred = inputs
+        _y, _s_out, s_super, _p_out = output
+        if save_chk:
+            ctx.save_for_backward(k, v, q, alpha, beta, s_super)
+
+    def _delta_scan_wy_backward(ctx, grad_y, grad_s, grad_super, grad_p):
+        del grad_super
+        k, v, q, alpha, beta, s_super = ctx.saved_tensors
+        dy = torch.zeros_like(v) if grad_y is None else grad_y.to(torch.float32)
+        ds = (
+            torch.zeros_like(k[:, :, 0, :].unsqueeze(-1).expand(-1, -1, -1, v.shape[-1]))
+            if grad_s is None else grad_s.to(torch.float32)
+        )
+        dp = k.new_empty((0,)) if grad_p is None else grad_p.to(torch.float32)
+        dk, dv, dq, da, db, ds0 = torch.ops.shrf.delta_scan_wy_bwd_op(k, v, q, alpha, beta, s_super, dy, ds, dp)
+        return dk, dv, dq, da, db, ds0, None, None
+
+    _delta_scan_wy_op.register_autograd(_delta_scan_wy_backward, setup_context=_delta_scan_wy_setup_context)
+
+    @torch.library.custom_op("shrf::delta_assoc_wy_op", mutates_args=())
+    def _delta_assoc_wy_op(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        a_opt: torch.Tensor,
+        w_beta: torch.Tensor,
+        r_prob: torch.Tensor,
+        state: torch.Tensor,
+        save_chk: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        mod = get_delta_cuda_module()
+        if mod is None:
+            raise RuntimeError("CUDA delta module unavailable")
+        y, s_out, s_super = mod.delta_assoc_wy_fwd(k, v, q, a_opt, w_beta, r_prob, state, save_chk)
+        return y, s_out, s_super
+
+    @_delta_assoc_wy_op.register_fake
+    def _(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        a_opt: torch.Tensor,
+        w_beta: torch.Tensor,
+        r_prob: torch.Tensor,
+        state: torch.Tensor,
+        save_chk: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch, ah, length, r = k.shape
+        q_dim = v.shape[-1]
+        slots = w_beta.shape[2]
+        super_len = _WY_C * _WY_SUPER_CHUNKS
+        n_super = (length + super_len - 1) // super_len if save_chk else 0
+        y = k.new_empty((batch, ah, length, q_dim))
+        s_out = k.new_empty((batch, ah, slots, r, q_dim))
+        s_super = k.new_empty((batch * ah * slots, n_super, r, q_dim)) if save_chk else k.new_empty((0,))
+        return y, s_out, s_super
+
+    @torch.library.custom_op("shrf::delta_assoc_wy_bwd_op", mutates_args=())
+    def _delta_assoc_wy_bwd_op(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        a_opt: torch.Tensor,
+        w_beta: torch.Tensor,
+        r_prob: torch.Tensor,
+        s_super: torch.Tensor,
+        dy: torch.Tensor,
+        ds_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        mod = get_delta_cuda_module()
+        if mod is None:
+            raise RuntimeError("CUDA delta module unavailable")
+        dk, dv, dq, da, dwb, drp, ds0 = mod.delta_assoc_wy_bwd(
+            k, v, q, a_opt, w_beta, r_prob, s_super, dy, ds_out,
+        )
+        return dk, dv, dq, da, dwb, drp, ds0
+
+    @_delta_assoc_wy_bwd_op.register_fake
+    def _(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        a_opt: torch.Tensor,
+        w_beta: torch.Tensor,
+        r_prob: torch.Tensor,
+        s_super: torch.Tensor,
+        dy: torch.Tensor,
+        ds_out: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch, ah, _, r = k.shape
+        q_dim = v.shape[-1]
+        slots = w_beta.shape[2]
+        da = torch.empty_like(a_opt) if a_opt.numel() > 0 else k.new_empty((0,))
+        return (
+            torch.empty_like(k),
+            torch.empty_like(v),
+            torch.empty_like(q),
+            da,
+            torch.empty_like(w_beta),
+            torch.empty_like(r_prob),
+            k.new_empty((batch, ah, slots, r, q_dim)),
+        )
+
+    def _delta_assoc_wy_setup_context(ctx, inputs, output):
+        k, v, q, a_opt, w_beta, r_prob, _state, save_chk = inputs
+        _y, _s_out, s_super = output
+        if save_chk:
+            ctx.save_for_backward(k, v, q, a_opt, w_beta, r_prob, s_super)
+            ctx.has_alpha = a_opt.numel() > 0
+
+    def _delta_assoc_wy_backward(ctx, grad_y, grad_s, grad_super):
+        del grad_super
+        k, v, q, a_opt, w_beta, r_prob, s_super = ctx.saved_tensors
+        dy = torch.zeros_like(v) if grad_y is None else grad_y.to(torch.float32)
+        if grad_s is None:
+            ds = k.new_zeros((k.shape[0], k.shape[1], w_beta.shape[2], k.shape[3], v.shape[-1]))
+        else:
+            ds = grad_s.to(torch.float32)
+        dk, dv, dq, da, dwb, drp, ds0 = torch.ops.shrf.delta_assoc_wy_bwd_op(
+            k, v, q, a_opt, w_beta, r_prob, s_super, dy, ds,
+        )
+        return dk, dv, dq, (da if ctx.has_alpha else None), dwb, drp, ds0, None
+
+    _delta_assoc_wy_op.register_autograd(_delta_assoc_wy_backward, setup_context=_delta_assoc_wy_setup_context)
+
+    @torch.library.custom_op("shrf::delta_step_op", mutates_args=())
+    def _delta_step_op(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        state: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        mod = get_delta_cuda_module()
+        if mod is None:
+            raise RuntimeError("CUDA delta module unavailable")
+        y, s_out = mod.delta_step_fwd(k, v, q, alpha, beta, state)
+        return y, s_out
+
+    @_delta_step_op.register_fake
+    def _(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        state: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, heads, r = k.shape
+        q_dim = v.shape[-1]
+        return k.new_empty((batch, heads, 1, q_dim)), k.new_empty((batch, heads, r, q_dim))
+
+    @torch.library.custom_op("shrf::delta_step_inplace_op", mutates_args=("s_mem",))
+    def _delta_step_inplace_op(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        s_mem: torch.Tensor,
+        head_offset: int,
+    ) -> torch.Tensor:
+        mod = get_delta_cuda_module()
+        if mod is None:
+            raise RuntimeError("CUDA delta module unavailable")
+        return mod.delta_step_inplace_fwd(k, v, q, alpha, beta, s_mem, head_offset)
+
+    @_delta_step_inplace_op.register_fake
+    def _(
+        k: torch.Tensor,
+        v: torch.Tensor,
+        q: torch.Tensor,
+        alpha: torch.Tensor,
+        beta: torch.Tensor,
+        s_mem: torch.Tensor,
+        head_offset: int,
+    ) -> torch.Tensor:
+        return k.new_empty((k.shape[0], k.shape[1], 1, v.shape[-1]))
+
+    @torch.library.custom_op("shrf::delta_assoc_sparse_inplace_op", mutates_args=("s_mem",))
+    def _delta_assoc_sparse_inplace_op(
+        k_w: torch.Tensor,
+        v: torch.Tensor,
+        q_in: torch.Tensor,
+        a_opt: torch.Tensor,
+        w_idx: torch.Tensor,
+        w_beta: torch.Tensor,
+        r_idx: torch.Tensor,
+        r_probs: torch.Tensor,
+        s_mem: torch.Tensor,
+        head_offset: int,
+        slots: int,
+    ) -> torch.Tensor:
+        mod = get_delta_cuda_module()
+        if mod is None:
+            raise RuntimeError("CUDA delta module unavailable")
+        return mod.delta_assoc_sparse_inplace_fwd(
+            k_w, v, q_in, a_opt, w_idx, w_beta, r_idx, r_probs, s_mem, head_offset, slots,
+        )
+
+    @_delta_assoc_sparse_inplace_op.register_fake
+    def _(
+        k_w: torch.Tensor,
+        v: torch.Tensor,
+        q_in: torch.Tensor,
+        a_opt: torch.Tensor,
+        w_idx: torch.Tensor,
+        w_beta: torch.Tensor,
+        r_idx: torch.Tensor,
+        r_probs: torch.Tensor,
+        s_mem: torch.Tensor,
+        head_offset: int,
+        slots: int,
+    ) -> torch.Tensor:
+        return k_w.new_empty((k_w.shape[0], k_w.shape[1], v.shape[-1]))
+
+    @torch.library.custom_op("shrf::delta_t1_prep_op", mutates_args=("conv_state",))
+    def _delta_t1_prep_op(
+        proj: torch.Tensor,
+        conv_state: torch.Tensor,
+        conv_w: torch.Tensor,
+        conv_b: torch.Tensor,
+        inv_freq: torch.Tensor,
+        count: torch.Tensor,
+        h_s: int,
+        ah: int,
+        r: int,
+        q_dim: int,
+        k_sz: int,
+        beta_scale: float,
+        has_a_alpha: bool,
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+        torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
+    ]:
+        mod = get_delta_cuda_module()
+        if mod is None:
+            raise RuntimeError("CUDA delta module unavailable")
+        out = mod.delta_t1_prep_fwd(
+            proj, conv_state, conv_w, conv_b, inv_freq, count,
+            h_s, ah, r, q_dim, k_sz, beta_scale, has_a_alpha,
+        )
+        return tuple(out)
+
+    @_delta_t1_prep_op.register_fake
+    def _(
+        proj: torch.Tensor,
+        conv_state: torch.Tensor,
+        conv_w: torch.Tensor,
+        conv_b: torch.Tensor,
+        inv_freq: torch.Tensor,
+        count: torch.Tensor,
+        h_s: int,
+        ah: int,
+        r: int,
+        q_dim: int,
+        k_sz: int,
+        beta_scale: float,
+        has_a_alpha: bool,
+    ):
+        b = proj.shape[0]
+        f32 = {"dtype": torch.float32}
+        return (
+            proj.new_empty((b, h_s, r), **f32),
+            proj.new_empty((b, h_s, r), **f32),
+            proj.new_empty((b, h_s, q_dim), **f32),
+            proj.new_empty((b, h_s, r), **f32),
+            proj.new_empty((b, h_s), **f32),
+            proj.new_empty((b, ah, r), **f32),
+            proj.new_empty((b, ah, r), **f32),
+            proj.new_empty((b, ah, q_dim), **f32),
+            proj.new_empty((b, ah), **f32),
+            proj.new_empty((b, ah, r), **f32) if has_a_alpha else proj.new_empty((0,), **f32),
+        )
+
+    @torch.library.custom_op("shrf::delta_t1_post_op", mutates_args=("prev_key", "count"))
+    def _delta_t1_post_op(
+        y_sem: torch.Tensor,
+        y_ass: torch.Tensor,
+        o_norm: torch.Tensor,
+        o_gate_r: torch.Tensor,
+        ak: torch.Tensor,
+        prev_key: torch.Tensor,
+        count: torch.Tensor,
+        dtype_ref: torch.Tensor,
+    ) -> torch.Tensor:
+        mod = get_delta_cuda_module()
+        if mod is None:
+            raise RuntimeError("CUDA delta module unavailable")
+        return mod.delta_t1_post_fwd(y_sem, y_ass, o_norm, o_gate_r, ak, prev_key, count, dtype_ref)
+
+    @_delta_t1_post_op.register_fake
+    def _(
+        y_sem: torch.Tensor,
+        y_ass: torch.Tensor,
+        o_norm: torch.Tensor,
+        o_gate_r: torch.Tensor,
+        ak: torch.Tensor,
+        prev_key: torch.Tensor,
+        count: torch.Tensor,
+        dtype_ref: torch.Tensor,
+    ) -> torch.Tensor:
+        return y_sem.new_empty(
+            (y_sem.shape[0], 1, (y_sem.shape[1] + y_ass.shape[1]) * y_sem.shape[3]),
+            dtype=dtype_ref.dtype,
+        )
+else:  # pragma: no cover - fallback for PyTorch < 2.4 without torch.library.custom_op
+    class _DeltaScanFallbackFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, k, v, q, alpha, beta, state, save_chk):
+            mod = get_delta_cuda_module()
+            y, s_out, s_chk = mod.delta_scan_fwd(k, v, q, alpha, beta, state, save_chk)
+            if save_chk:
+                ctx.save_for_backward(k, v, q, alpha, beta, s_chk)
+            return y, s_out
+
+        @staticmethod
+        def backward(ctx, grad_y, grad_s):
+            k, v, q, alpha, beta, s_chk = ctx.saved_tensors
+            dy = torch.zeros_like(v) if grad_y is None else grad_y
+            ds = (
+                torch.zeros_like(k[:, :, 0, :].unsqueeze(-1).expand(-1, -1, -1, v.shape[-1]))
+                if grad_s is None else grad_s
+            )
+            mod = get_delta_cuda_module()
+            dk, dv, dq, da, db, ds0 = mod.delta_scan_bwd(k, v, q, alpha, beta, s_chk, dy, ds)
+            return dk, dv, dq, da, db, ds0, None
+
+    class _DeltaScanWYFallbackFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, k, v, q, alpha, beta, state, save_chk, return_pred):
+            mod = get_delta_cuda_module()
+            y, s_out, s_super, p_out = mod.delta_scan_wy_fwd(k, v, q, alpha, beta, state, save_chk, return_pred)
+            if save_chk:
+                ctx.save_for_backward(k, v, q, alpha, beta, s_super)
+            return y, s_out, p_out
+
+        @staticmethod
+        def backward(ctx, grad_y, grad_s, grad_p):
+            k, v, q, alpha, beta, s_super = ctx.saved_tensors
+            dy = torch.zeros_like(v) if grad_y is None else grad_y
+            ds = (
+                torch.zeros_like(k[:, :, 0, :].unsqueeze(-1).expand(-1, -1, -1, v.shape[-1]))
+                if grad_s is None else grad_s
+            )
+            dp = k.new_empty((0,)) if grad_p is None else grad_p
+            mod = get_delta_cuda_module()
+            dk, dv, dq, da, db, ds0 = mod.delta_scan_wy_bwd(k, v, q, alpha, beta, s_super, dy, ds, dp)
+            return dk, dv, dq, da, db, ds0, None, None
+
+    class _DeltaAssocWYFallbackFn(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, k, v, q, a_opt, w_beta, r_prob, state, save_chk):
+            mod = get_delta_cuda_module()
+            y, s_out, s_super = mod.delta_assoc_wy_fwd(k, v, q, a_opt, w_beta, r_prob, state, save_chk)
+            if save_chk:
+                ctx.save_for_backward(k, v, q, a_opt, w_beta, r_prob, s_super)
+                ctx.has_alpha = a_opt.numel() > 0
+            return y, s_out
+
+        @staticmethod
+        def backward(ctx, grad_y, grad_s):
+            k, v, q, a_opt, w_beta, r_prob, s_super = ctx.saved_tensors
+            dy = torch.zeros_like(v) if grad_y is None else grad_y
+            ds = (
+                k.new_zeros((k.shape[0], k.shape[1], w_beta.shape[2], k.shape[3], v.shape[-1]))
+                if grad_s is None else grad_s
+            )
+            mod = get_delta_cuda_module()
+            dk, dv, dq, da, dwb, drp, ds0 = mod.delta_assoc_wy_bwd(
+                k, v, q, a_opt, w_beta, r_prob, s_super, dy, ds,
+            )
+            return dk, dv, dq, (da if ctx.has_alpha else None), dwb, drp, ds0, None
 
 
-@_delta_scan_op.register_fake
-def _(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q: torch.Tensor,
-    alpha: torch.Tensor,
-    beta: torch.Tensor,
-    state: torch.Tensor,
-    save_chk: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    batch, heads, length, r = k.shape
+_assume_constant = (
+    torch._dynamo.assume_constant_result
+    if hasattr(torch, "_dynamo") and hasattr(torch._dynamo, "assume_constant_result")
+    else (lambda fn: fn)
+)
+
+
+@_assume_constant
+def _cuda_module_available() -> bool:
+    return get_delta_cuda_module() is not None
+
+
+def _should_use_wy_scan(k: torch.Tensor, v: torch.Tensor, *, return_pred: bool = False) -> bool:
+    """Dispatch large-state long-sequence scans to Chunkwise WY GEMMs where strictly faster & lower VRAM."""
+    length = k.shape[2]
+    r = k.shape[3]
     q_dim = v.shape[-1]
-    bh = batch * heads
-    outer_chk = 16 if r <= 16 else 32
-    n_chk = (length + outer_chk - 1) // outer_chk if save_chk else 0
-    y = k.new_empty((batch, heads, length, q_dim))
-    s_out = k.new_empty((batch, heads, r, q_dim))
-    s_chk = k.new_empty((bh, n_chk, r, q_dim)) if save_chk else k.new_empty((0,))
-    return y, s_out, s_chk
-
-
-@torch.library.custom_op("shrf::delta_scan_bwd_op", mutates_args=())
-def _delta_scan_bwd_op(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q: torch.Tensor,
-    alpha: torch.Tensor,
-    beta: torch.Tensor,
-    s_chk: torch.Tensor,
-    dy: torch.Tensor,
-    ds_out: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    mod = get_delta_cuda_module()
-    if mod is None:
-        raise RuntimeError("CUDA delta module unavailable")
-    dk, dv, dq, da, db, ds0 = mod.delta_scan_bwd(k, v, q, alpha, beta, s_chk, dy, ds_out)
-    return dk, dv, dq, da, db, ds0
-
-
-@_delta_scan_bwd_op.register_fake
-def _(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q: torch.Tensor,
-    alpha: torch.Tensor,
-    beta: torch.Tensor,
-    s_chk: torch.Tensor,
-    dy: torch.Tensor,
-    ds_out: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    s0_shape = (k.shape[0], k.shape[1], k.shape[3], v.shape[-1])
-    return (
-        torch.empty_like(k),
-        torch.empty_like(v),
-        torch.empty_like(q),
-        torch.empty_like(alpha),
-        torch.empty_like(beta),
-        k.new_empty(s0_shape),
-    )
-
-
-def _delta_scan_setup_context(ctx, inputs, output):
-    k, v, q, alpha, beta, _state, save_chk = inputs
-    _y, _s_out, s_chk = output
-    if save_chk:
-        ctx.save_for_backward(k, v, q, alpha, beta, s_chk)
-
-
-def _delta_scan_backward(ctx, grad_y, grad_s, grad_chk):
-    del grad_chk
-    k, v, q, alpha, beta, s_chk = ctx.saved_tensors
-    dy = torch.zeros_like(v) if grad_y is None else grad_y
-    ds = torch.zeros_like(k[:, :, 0, :].unsqueeze(-1).expand(-1, -1, -1, v.shape[-1])) if grad_s is None else grad_s
-    dk, dv, dq, da, db, ds0 = torch.ops.shrf.delta_scan_bwd_op(k, v, q, alpha, beta, s_chk, dy, ds)
-    return dk, dv, dq, da, db, ds0, None
-
-
-_delta_scan_op.register_autograd(_delta_scan_backward, setup_context=_delta_scan_setup_context)
-
-
-@torch.library.custom_op("shrf::delta_step_op", mutates_args=())
-def _delta_step_op(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q: torch.Tensor,
-    alpha: torch.Tensor,
-    beta: torch.Tensor,
-    state: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    mod = get_delta_cuda_module()
-    if mod is None:
-        raise RuntimeError("CUDA delta module unavailable")
-    y, s_out = mod.delta_step_fwd(k, v, q, alpha, beta, state)
-    return y, s_out
-
-
-@_delta_step_op.register_fake
-def _(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q: torch.Tensor,
-    alpha: torch.Tensor,
-    beta: torch.Tensor,
-    state: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    batch, heads, r = k.shape
-    q_dim = v.shape[-1]
-    return k.new_empty((batch, heads, 1, q_dim)), k.new_empty((batch, heads, r, q_dim))
-
-
-@torch.library.custom_op("shrf::delta_step_inplace_op", mutates_args=("s_mem",))
-def _delta_step_inplace_op(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q: torch.Tensor,
-    alpha: torch.Tensor,
-    beta: torch.Tensor,
-    s_mem: torch.Tensor,
-    head_offset: int,
-) -> torch.Tensor:
-    mod = get_delta_cuda_module()
-    if mod is None:
-        raise RuntimeError("CUDA delta module unavailable")
-    return mod.delta_step_inplace_fwd(k, v, q, alpha, beta, s_mem, head_offset)
-
-
-@_delta_step_inplace_op.register_fake
-def _(
-    k: torch.Tensor,
-    v: torch.Tensor,
-    q: torch.Tensor,
-    alpha: torch.Tensor,
-    beta: torch.Tensor,
-    s_mem: torch.Tensor,
-    head_offset: int,
-) -> torch.Tensor:
-    return k.new_empty((k.shape[0], k.shape[1], 1, v.shape[-1]))
-
-
-@torch.library.custom_op("shrf::delta_assoc_sparse_inplace_op", mutates_args=("s_mem",))
-def _delta_assoc_sparse_inplace_op(
-    k_w: torch.Tensor,
-    v: torch.Tensor,
-    q_in: torch.Tensor,
-    a_opt: torch.Tensor,
-    w_idx: torch.Tensor,
-    w_beta: torch.Tensor,
-    r_idx: torch.Tensor,
-    r_probs: torch.Tensor,
-    s_mem: torch.Tensor,
-    head_offset: int,
-    slots: int,
-) -> torch.Tensor:
-    mod = get_delta_cuda_module()
-    if mod is None:
-        raise RuntimeError("CUDA delta module unavailable")
-    return mod.delta_assoc_sparse_inplace_fwd(
-        k_w, v, q_in, a_opt, w_idx, w_beta, r_idx, r_probs, s_mem, head_offset, slots,
-    )
-
-
-@_delta_assoc_sparse_inplace_op.register_fake
-def _(
-    k_w: torch.Tensor,
-    v: torch.Tensor,
-    q_in: torch.Tensor,
-    a_opt: torch.Tensor,
-    w_idx: torch.Tensor,
-    w_beta: torch.Tensor,
-    r_idx: torch.Tensor,
-    r_probs: torch.Tensor,
-    s_mem: torch.Tensor,
-    head_offset: int,
-    slots: int,
-) -> torch.Tensor:
-    return k_w.new_empty((k_w.shape[0], k_w.shape[1], v.shape[-1]))
+    if return_pred:
+        return length >= 2 and r <= 64
+    if q_dim > 128:
+        return length >= 2 and r <= 64
+    return r >= 32 and length >= 64
 
 
 def cuda_delta_scan_available(k: torch.Tensor, v: torch.Tensor, state: torch.Tensor | None = None) -> bool:
-    """Return True if shapes, dtype, and device qualify for the fused float32 CUDA kernel."""
-    if not k.is_cuda or k.shape[-1] > 64 or v.shape[-1] > 128 or k.shape[2] <= 1:
+    """Return True if shapes, dtype, and device qualify for the fused float32 CUDA scan."""
+    if not k.is_cuda or k.shape[-1] > 64 or k.shape[2] <= 1:
+        return False
+    if v.shape[-1] > 128 and k.shape[2] < 2:
         return False
     if k.dtype != torch.float32 or v.dtype != torch.float32 or (state is not None and state.dtype != torch.float32):
         return False
-    return get_delta_cuda_module() is not None
+    return _cuda_module_available()
+
+
+def cuda_delta_assoc_wy_available(
+    k: torch.Tensor, v: torch.Tensor, state: torch.Tensor | None = None
+) -> bool:
+    """Return True if shapes, dtype, and device qualify for broadcasted associative WY CUDA scan."""
+    if not k.is_cuda or k.shape[-1] > 64 or k.shape[2] <= 1:
+        return False
+    if k.dtype != torch.float32 or v.dtype != torch.float32 or (state is not None and state.dtype != torch.float32):
+        return False
+    return _cuda_module_available()
 
 
 def cuda_delta_step_available(k: torch.Tensor, v: torch.Tensor, state: torch.Tensor | None = None) -> bool:
@@ -1289,7 +3389,7 @@ def cuda_delta_step_available(k: torch.Tensor, v: torch.Tensor, state: torch.Ten
         return False
     if k.dtype != torch.float32 or v.dtype != torch.float32 or (state is not None and state.dtype != torch.float32):
         return False
-    return get_delta_cuda_module() is not None
+    return _cuda_module_available()
 
 
 def cuda_delta_step(
@@ -1301,7 +3401,10 @@ def cuda_delta_step(
     state: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run fused single-step CUDA forward kernel for float32 [B, H, r/q] inputs."""
-    return torch.ops.shrf.delta_step_op(k, v, q, alpha, beta, state)
+    if _HAS_TORCH_LIBRARY_CUSTOM_OP:
+        return torch.ops.shrf.delta_step_op(k, v, q, alpha, beta, state)
+    y, s_out = get_delta_cuda_module().delta_step_fwd(k, v, q, alpha, beta, state)
+    return y, s_out
 
 
 def cuda_delta_step_inplace(
@@ -1314,7 +3417,9 @@ def cuda_delta_step_inplace(
     head_offset: int = 0,
 ) -> torch.Tensor:
     """Run in-place single-step CUDA forward kernel mutating s_mem[:, head_offset:head_offset+H]."""
-    return torch.ops.shrf.delta_step_inplace_op(k, v, q, alpha, beta, s_mem, head_offset)
+    if _HAS_TORCH_LIBRARY_CUSTOM_OP:
+        return torch.ops.shrf.delta_step_inplace_op(k, v, q, alpha, beta, s_mem, head_offset)
+    return get_delta_cuda_module().delta_step_inplace_fwd(k, v, q, alpha, beta, s_mem, head_offset)
 
 
 def cuda_delta_assoc_sparse_inplace(
@@ -1332,9 +3437,112 @@ def cuda_delta_assoc_sparse_inplace(
 ) -> torch.Tensor:
     """Run fused sparse top-k associative step mutating s_mem[:, head_offset:head_offset+ah*slots]."""
     a_arg = k_w.new_empty((0,)) if a_opt is None else a_opt
-    return torch.ops.shrf.delta_assoc_sparse_inplace_op(
+    if _HAS_TORCH_LIBRARY_CUSTOM_OP:
+        return torch.ops.shrf.delta_assoc_sparse_inplace_op(
+            k_w, v, q_in, a_arg, w_idx, w_beta, r_idx, r_probs, s_mem, head_offset, slots,
+        )
+    return get_delta_cuda_module().delta_assoc_sparse_inplace_fwd(
         k_w, v, q_in, a_arg, w_idx, w_beta, r_idx, r_probs, s_mem, head_offset, slots,
     )
+
+
+def cuda_delta_t1_prep(
+    proj: torch.Tensor,
+    conv_state: torch.Tensor | None,
+    conv_w: torch.Tensor | None,
+    conv_b: torch.Tensor | None,
+    inv_freq: torch.Tensor | None,
+    count: torch.Tensor,
+    h_s: int,
+    ah: int,
+    r: int,
+    q_dim: int,
+    k_sz: int,
+    beta_scale: float,
+    has_a_alpha: bool,
+):
+    """Run fused T=1 projection prep (short_conv + SiLU + L2 norm + RoPE + sigmoid + conv shift)."""
+    empty_p = proj.new_empty((0,))
+    empty_f = proj.new_empty((0,), dtype=torch.float32)
+    cs = empty_p if conv_state is None else conv_state
+    cw = empty_p if conv_w is None else conv_w
+    cb = empty_p if conv_b is None else conv_b
+    inf = empty_f if inv_freq is None else inv_freq
+    if _HAS_TORCH_LIBRARY_CUSTOM_OP:
+        return torch.ops.shrf.delta_t1_prep_op(
+            proj, cs, cw, cb, inf, count, h_s, ah, r, q_dim, k_sz, float(beta_scale), bool(has_a_alpha),
+        )
+    return tuple(
+        get_delta_cuda_module().delta_t1_prep_fwd(
+            proj, cs, cw, cb, inf, count, h_s, ah, r, q_dim, k_sz, float(beta_scale), bool(has_a_alpha),
+        )
+    )
+
+
+def cuda_delta_t1_post(
+    y_sem: torch.Tensor,
+    y_ass: torch.Tensor,
+    o_norm: torch.Tensor | None,
+    o_gate_r: torch.Tensor | None,
+    ak: torch.Tensor,
+    prev_key: torch.Tensor,
+    count: torch.Tensor,
+    dtype_ref: torch.Tensor,
+) -> torch.Tensor:
+    """Run fused T=1 output concat + per-head RMSNorm + output gate + in-place prev_key & count update."""
+    on = y_sem.new_empty((0,)) if o_norm is None else o_norm
+    og = dtype_ref.new_empty((0,)) if o_gate_r is None else o_gate_r
+    if _HAS_TORCH_LIBRARY_CUSTOM_OP:
+        return torch.ops.shrf.delta_t1_post_op(y_sem, y_ass, on, og, ak, prev_key, count, dtype_ref)
+    return get_delta_cuda_module().delta_t1_post_fwd(y_sem, y_ass, on, og, ak, prev_key, count, dtype_ref)
+
+
+def cuda_delta_scan_wy(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q: torch.Tensor,
+    alpha: torch.Tensor,
+    beta: torch.Tensor,
+    state: torch.Tensor,
+    *,
+    return_pred: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Run superchunked Chunkwise WY CUDA forward/backward for float32 inputs [B, H, T, r/q]."""
+    save_chk = torch.is_grad_enabled() and any(
+        t.requires_grad for t in (k, v, q, alpha, beta, state)
+    )
+    if _HAS_TORCH_LIBRARY_CUSTOM_OP:
+        y, s_out, _, p_out = torch.ops.shrf.delta_scan_wy_op(
+            k, v, q, alpha, beta, state, save_chk, return_pred,
+        )
+    else:
+        y, s_out, p_out = _DeltaScanWYFallbackFn.apply(
+            k, v, q, alpha, beta, state, save_chk, return_pred,
+        )
+    if return_pred:
+        return y, s_out, p_out
+    return y, s_out
+
+
+def cuda_delta_assoc_wy(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    q: torch.Tensor,
+    a_opt: torch.Tensor | None,
+    w_beta: torch.Tensor,
+    r_prob: torch.Tensor,
+    state: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run broadcasted superchunked WY associative scan without J-fold K/V/Q/A/Y expansion."""
+    save_chk = torch.is_grad_enabled() and any(
+        t is not None and t.requires_grad for t in (k, v, q, a_opt, w_beta, r_prob, state)
+    )
+    a_arg = k.new_empty((0,)) if a_opt is None else a_opt
+    if _HAS_TORCH_LIBRARY_CUSTOM_OP:
+        y_ass, s_out, _ = torch.ops.shrf.delta_assoc_wy_op(k, v, q, a_arg, w_beta, r_prob, state, save_chk)
+    else:
+        y_ass, s_out = _DeltaAssocWYFallbackFn.apply(k, v, q, a_arg, w_beta, r_prob, state, save_chk)
+    return y_ass, s_out
 
 
 def cuda_delta_scan(
@@ -1344,10 +3552,17 @@ def cuda_delta_scan(
     alpha: torch.Tensor,
     beta: torch.Tensor,
     state: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    *,
+    return_pred: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor] | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Run fused CUDA forward/backward for float32 inputs [B, H, T, r/q]."""
+    if _should_use_wy_scan(k, v, return_pred=return_pred):
+        return cuda_delta_scan_wy(k, v, q, alpha, beta, state, return_pred=return_pred)
     save_chk = torch.is_grad_enabled() and any(
         t.requires_grad for t in (k, v, q, alpha, beta, state)
     )
-    y, s_out, _ = torch.ops.shrf.delta_scan_op(k, v, q, alpha, beta, state, save_chk)
+    if _HAS_TORCH_LIBRARY_CUSTOM_OP:
+        y, s_out, _ = torch.ops.shrf.delta_scan_op(k, v, q, alpha, beta, state, save_chk)
+    else:
+        y, s_out = _DeltaScanFallbackFn.apply(k, v, q, alpha, beta, state, save_chk)
     return y, s_out

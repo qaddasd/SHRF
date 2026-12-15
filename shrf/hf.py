@@ -11,9 +11,17 @@ from typing import Any
 
 import torch
 from torch import Tensor, nn
+from torch.nn import functional as F
 
 from ._stream import fast_mode
-from .attention import AttentionConfig, LocalConfig
+from .attention import (
+    AttentionConfig,
+    AttentionLayer,
+    AttentionState,
+    LocalConfig,
+    LocalLayer,
+    LocalState,
+)
 from .cache import RecurrentCache
 from .config import SHRFConfig
 from .decoder import (
@@ -23,13 +31,415 @@ from .decoder import (
     omega_v3_defaults,
     resolve_layer_types,
 )
-from .delta import SHRFDeltaConfig
+from .delta import SHRFDeltaConfig, SHRFDeltaLayer, SHRFDeltaState
+from .integration import SwiGLUMoE
 
 _WEIGHT_FILES = (
     "model.safetensors",
     "pytorch_model.bin",
     "model.pt",
 )
+
+
+def _prewarm_rope_module(rope: nn.Module | None, max_len: int, device: torch.device) -> None:
+    if rope is None:
+        return
+    if hasattr(rope, "prewarm_cache"):
+        rope.prewarm_cache(max_len, device)
+    elif hasattr(rope, "_ensure_cache"):
+        rope._ensure_cache(max_len, device)
+
+
+class _StaticAttentionSlot:
+    """Fixed-address KV buffer / ring buffer for CUDA-Graph-captured GQA/SWA T=1 decode."""
+
+    def __init__(self, layer: AttentionLayer, ref_state: AttentionState, batch: int, kv_cap: int, device: torch.device):
+        self.layer = layer
+        self.window_size = layer.cfg.window_size
+        self.groups = layer.cfg.num_heads // layer.cfg.num_kv_heads
+        self.cap = (self.window_size if self.window_size is not None else kv_cap)
+        kv_dtype = ref_state.k_cache.dtype
+        with torch.inference_mode(False), torch.no_grad():
+            self.pos = torch.zeros(batch, device=device, dtype=torch.long)
+            self.write_pos = torch.zeros(1, device=device, dtype=torch.long)
+            if self.window_size == 1:
+                self.k_buf = None
+                self.v_buf = None
+                self.k_indices = None
+                self.slot_pos = None
+            else:
+                self.k_buf = torch.zeros(
+                    (batch, layer.cfg.num_kv_heads, self.cap, layer.cfg.head_dim),
+                    device=device,
+                    dtype=kv_dtype,
+                )
+                self.v_buf = torch.zeros_like(self.k_buf)
+                if self.window_size is None:
+                    self.k_indices = torch.arange(self.cap, device=device, dtype=torch.long)
+                    self.slot_pos = None
+                else:
+                    self.k_indices = None
+                    self.slot_pos = torch.full((self.cap,), -1, device=device, dtype=torch.long)
+
+    def reset_for_warmup(self) -> None:
+        self.pos.zero_()
+        self.write_pos.zero_()
+        if self.slot_pos is not None:
+            self.slot_pos.fill_(-1)
+        if self.k_buf is not None:
+            self.k_buf.zero_()
+            self.v_buf.zero_()
+
+    def load_from_state(self, state: AttentionState) -> None:
+        total_past = int(state.count[0].item())
+        self.pos.copy_(state.count)
+        self.write_pos.fill_(total_past)
+        if self.window_size == 1:
+            return
+        past_len = state.k_cache.shape[2]
+        if self.window_size is None:
+            if past_len > 0:
+                self.k_buf[:, :, :past_len].copy_(state.k_cache)
+                self.v_buf[:, :, :past_len].copy_(state.v_cache)
+        else:
+            self.slot_pos.fill_(-1)
+            if past_len > 0:
+                w = self.window_size
+                p_start = total_past - past_len
+                abs_pos = torch.arange(p_start, total_past, device=self.pos.device, dtype=torch.long)
+                ring_idx = abs_pos.remainder(w)
+                self.k_buf.index_copy_(2, ring_idx, state.k_cache.to(self.k_buf.dtype))
+                self.v_buf.index_copy_(2, ring_idx, state.v_cache.to(self.v_buf.dtype))
+                self.slot_pos.index_copy_(0, ring_idx, abs_pos)
+
+    def export_to_state(self, state: AttentionState) -> None:
+        total_now = int(self.pos[0].item())
+        state.count = self.pos.clone()
+        state._uniform_pos = total_now
+        state._k_buf = None
+        state._v_buf = None
+        if self.window_size == 1:
+            state.k_cache = state.k_cache[:, :, :0]
+            state.v_cache = state.v_cache[:, :, :0]
+            return
+        if self.window_size is None:
+            state.k_cache = self.k_buf[:, :, :total_now].clone().to(state.k_cache.dtype)
+            state.v_cache = self.v_buf[:, :, :total_now].clone().to(state.v_cache.dtype)
+        else:
+            keep = min(total_now, self.window_size - 1)
+            if keep == 0:
+                state.k_cache = state.k_cache[:, :, :0]
+                state.v_cache = state.v_cache[:, :, :0]
+            else:
+                p_start = total_now - keep
+                gather_idx = torch.arange(p_start, total_now, device=self.pos.device, dtype=torch.long).remainder(
+                    self.window_size
+                )
+                state.k_cache = self.k_buf.index_select(2, gather_idx).to(state.k_cache.dtype)
+                state.v_cache = self.v_buf.index_select(2, gather_idx).to(state.v_cache.dtype)
+
+    def step(self, normalized: Tensor) -> Tensor:
+        layer = self.layer
+        q, k, v = layer._qkv_proj(normalized)
+        q = layer._rms_head(q, layer.q_norm)
+        k = layer._rms_head(k, layer.k_norm)
+        q, k = layer.rope.apply(q, k, self.pos.unsqueeze(1))
+        if self.window_size == 1:
+            _, attn = layer._expand_kv(k, v, self.groups)
+        else:
+            if self.window_size is None:
+                write_idx = self.write_pos
+                self.k_buf.index_copy_(2, write_idx, k.to(self.k_buf.dtype))
+                self.v_buf.index_copy_(2, write_idx, v.to(self.v_buf.dtype))
+                mask = (self.k_indices <= write_idx).view(1, 1, 1, self.cap)
+            else:
+                write_idx = self.write_pos.remainder(self.window_size)
+                self.k_buf.index_copy_(2, write_idx, k.to(self.k_buf.dtype))
+                self.v_buf.index_copy_(2, write_idx, v.to(self.v_buf.dtype))
+                self.slot_pos.index_copy_(0, write_idx, self.write_pos)
+                mask = ((self.slot_pos >= 0) & ((self.write_pos - self.slot_pos) < self.window_size)).view(
+                    1, 1, 1, self.cap
+                )
+            k_all = self.k_buf if self.k_buf.dtype == k.dtype else self.k_buf.to(k.dtype)
+            v_all = self.v_buf if self.v_buf.dtype == v.dtype else self.v_buf.to(v.dtype)
+            attn = layer._sdpa(q, k_all, v_all, self.groups, attn_mask=mask, is_causal=False)
+        if layer.gate_proj is not None:
+            attn = attn * layer.gate_proj(normalized).sigmoid().transpose(1, 2).unsqueeze(-1)
+        out = layer.o_proj(attn.transpose(1, 2).flatten(-2))
+        self.pos.add_(1)
+        self.write_pos.add_(1)
+        return out
+
+
+class _StaticStateSlot:
+    """Fixed-address recurrent buffers for SHRFDeltaState / LocalState (+ optional CausalLocalMixer)."""
+
+    def __init__(self, ref_block_state, device: torch.device):
+        has_local = isinstance(ref_block_state, tuple)
+        mem = ref_block_state[0] if has_local else ref_block_state
+        loc = ref_block_state[1] if has_local else None
+        self.has_local = has_local
+        with torch.inference_mode(False), torch.no_grad():
+            self.local_buf = torch.zeros_like(loc, device=device) if loc is not None else None
+            if isinstance(mem, SHRFDeltaState):
+                self.kind = "delta"
+                self.mem_buf = torch.zeros_like(mem.memory, device=device)
+                self.prev_buf = torch.zeros_like(mem.previous_key, device=device)
+                self.count_buf = torch.zeros_like(mem.count, device=device)
+                self.conv_buf = torch.zeros_like(mem.conv_state, device=device) if mem.conv_state is not None else None
+                self.state_obj = SHRFDeltaState(
+                    memory=self.mem_buf,
+                    previous_key=self.prev_buf,
+                    count=self.count_buf,
+                    conv_state=self.conv_buf,
+                )
+                self.state_obj._cow_shared = False
+            elif isinstance(mem, LocalState):
+                self.kind = "local"
+                self.hist_buf = torch.zeros_like(mem.history, device=device)
+                self.count_buf = torch.zeros_like(mem.count, device=device)
+                self.state_obj = LocalState(history=self.hist_buf, count=self.count_buf)
+                self.state_obj._cow_shared = False
+            else:
+                raise TypeError(f"Unsupported static CUDA graph state {type(mem)!r}")
+
+    def as_block_state(self):
+        return (self.state_obj, self.local_buf) if self.has_local else self.state_obj
+
+    def reset_for_warmup(self) -> None:
+        if self.kind == "delta":
+            self.mem_buf.zero_()
+            self.prev_buf.zero_()
+            self.count_buf.zero_()
+            if self.conv_buf is not None:
+                self.conv_buf.zero_()
+            self.state_obj.memory = self.mem_buf
+            self.state_obj.previous_key = self.prev_buf
+            self.state_obj.count = self.count_buf
+            self.state_obj.conv_state = self.conv_buf
+            self.state_obj._cow_shared = False
+        else:
+            self.hist_buf.zero_()
+            self.count_buf.zero_()
+            self.state_obj.history = self.hist_buf
+            self.state_obj.count = self.count_buf
+        if self.local_buf is not None:
+            self.local_buf.zero_()
+
+    def load_from_block_state(self, block_state) -> None:
+        mem = block_state[0] if self.has_local else block_state
+        if self.kind == "delta":
+            self.mem_buf.copy_(mem.memory)
+            self.prev_buf.copy_(mem.previous_key)
+            self.count_buf.copy_(mem.count)
+            if self.conv_buf is not None:
+                self.conv_buf.copy_(mem.conv_state)
+            self.state_obj.memory = self.mem_buf
+            self.state_obj.previous_key = self.prev_buf
+            self.state_obj.count = self.count_buf
+            self.state_obj.conv_state = self.conv_buf
+            self.state_obj._cow_shared = False
+        else:
+            self.hist_buf.copy_(mem.history)
+            self.count_buf.copy_(mem.count)
+            self.state_obj.history = self.hist_buf
+            self.state_obj.count = self.count_buf
+        if self.has_local:
+            self.local_buf.copy_(block_state[1])
+
+    def export_to_block_state(self, block_states: list, idx: int) -> None:
+        target = block_states[idx]
+        mem = target[0] if self.has_local else target
+        if self.kind == "delta":
+            mem.memory = self.mem_buf.clone()
+            mem.previous_key = self.prev_buf.clone()
+            mem.count = self.count_buf.clone()
+            if self.conv_buf is not None:
+                mem.conv_state = self.conv_buf.clone()
+        else:
+            mem.history = self.hist_buf.clone()
+            mem.count = self.count_buf.clone()
+        if self.has_local:
+            block_states[idx] = (mem, self.local_buf.clone())
+
+    def sync_inplace(self, next_block_state) -> None:
+        mem = next_block_state[0] if self.has_local else next_block_state
+        if self.kind == "delta":
+            if mem.memory is not self.mem_buf:
+                self.mem_buf.copy_(mem.memory)
+                self.state_obj.memory = self.mem_buf
+            if mem.previous_key is not self.prev_buf:
+                self.prev_buf.copy_(mem.previous_key)
+                self.state_obj.previous_key = self.prev_buf
+            if mem.count is not self.count_buf:
+                self.count_buf.copy_(mem.count)
+                self.state_obj.count = self.count_buf
+            if self.conv_buf is not None and mem.conv_state is not self.conv_buf:
+                self.conv_buf.copy_(mem.conv_state)
+                self.state_obj.conv_state = self.conv_buf
+        else:
+            if mem.history is not self.hist_buf:
+                self.hist_buf.copy_(mem.history)
+                self.state_obj.history = self.hist_buf
+            if mem.count is not self.count_buf:
+                self.count_buf.copy_(mem.count)
+                self.state_obj.count = self.count_buf
+        if self.has_local and next_block_state[1] is not self.local_buf:
+            self.local_buf.copy_(next_block_state[1])
+
+
+class _CUDAGraphDecodeRunner:
+    """Captured single-token CUDA Graph runner with static recurrent & KV cache buffers."""
+
+    def __init__(
+        self,
+        decoder: SHRFDecoder,
+        ref_cache: RecurrentCache,
+        batch: int,
+        kv_cap: int,
+        rope_cap: int,
+        device: torch.device,
+    ):
+        self.decoder = decoder
+        self.device = device
+        self.kv_cap = kv_cap
+        self.rope_cap = rope_cap
+        self.has_attention = any(isinstance(b.mem, AttentionLayer) for b in decoder.blocks)
+
+        # Prewarm fused weights and RoPE caches before stream capture.
+        for block in decoder.blocks:
+            if isinstance(block.mem, SHRFDeltaLayer):
+                block.mem._prewarm_fused_projections()
+                _prewarm_rope_module(block.mem.sem_rope, rope_cap, device)
+            elif isinstance(block.mem, AttentionLayer):
+                _prewarm_rope_module(block.mem.rope, rope_cap, device)
+
+        self.slots: list[_StaticStateSlot | _StaticAttentionSlot] = []
+        self.attn_local_bufs: list[Tensor | None] = []
+        static_states: list[Any] = []
+        for idx, block in enumerate(decoder.blocks):
+            st = ref_cache.states[idx]
+            if isinstance(block.mem, AttentionLayer):
+                mem_st = st[0] if isinstance(st, tuple) else st
+                self.slots.append(_StaticAttentionSlot(block.mem, mem_st, batch, kv_cap, device))
+                if isinstance(st, tuple):
+                    with torch.inference_mode(False), torch.no_grad():
+                        self.attn_local_bufs.append(torch.zeros_like(st[1], device=device))
+                else:
+                    self.attn_local_bufs.append(None)
+                static_states.append(None)
+            else:
+                slot = _StaticStateSlot(st, device)
+                self.slots.append(slot)
+                self.attn_local_bufs.append(None)
+                static_states.append(slot.as_block_state())
+
+        self.static_cache = None if self.has_attention else RecurrentCache(static_states)
+        self.static_states = static_states
+
+        with torch.inference_mode(False), torch.no_grad():
+            self.static_input = torch.zeros((batch, 1), device=device, dtype=torch.long)
+
+        # Run 2 warmup steps on a side stream to initialize cuBLAS/SDPA/allocator handles.
+        self._reset_for_warmup()
+        capture_stream = torch.cuda.Stream(device=device)
+        capture_stream.wait_stream(torch.cuda.current_stream(device=device))
+        with torch.cuda.stream(capture_stream):
+            out_logits = self._run_step()
+            with torch.inference_mode(False), torch.no_grad():
+                self.static_logits = torch.empty_like(out_logits)
+            self.static_logits.copy_(out_logits)
+            out_logits = self._run_step()
+            self.static_logits.copy_(out_logits)
+        torch.cuda.current_stream(device=device).wait_stream(capture_stream)
+
+        # Reset static buffers to safe initial positions and capture graph.
+        self._reset_for_warmup()
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph, stream=capture_stream):
+            out_logits = self._run_step()
+            self.static_logits.copy_(out_logits)
+        torch.cuda.current_stream(device=device).wait_stream(capture_stream)
+
+    def _reset_for_warmup(self) -> None:
+        self.static_input.zero_()
+        for idx, slot in enumerate(self.slots):
+            slot.reset_for_warmup()
+            if isinstance(slot, _StaticStateSlot):
+                self.static_states[idx] = slot.as_block_state()
+            elif self.attn_local_bufs[idx] is not None:
+                self.attn_local_bufs[idx].zero_()
+        if self.static_cache is not None:
+            self.static_cache.states[:] = self.static_states
+
+    def _run_step(self) -> Tensor:
+        if not self.has_attention:
+            out_logits, _, _ = self.decoder(self.static_input, self.static_cache, return_last_logits=True)
+            for idx, slot in enumerate(self.slots):
+                slot.sync_inplace(self.static_cache.states[idx])
+                self.static_cache.states[idx] = slot.as_block_state()
+            return out_logits
+
+        decoder = self.decoder
+        hidden = decoder.embed(self.static_input)
+        if decoder.modality is not None:
+            hidden = decoder.modality._tag_modality(hidden, 0)
+        for idx, block in enumerate(decoder.blocks):
+            slot = self.slots[idx]
+            if isinstance(slot, _StaticAttentionSlot):
+                normalized = block.ln1(hidden)
+                h = slot.step(normalized)
+                if block.memory_gate is not None:
+                    h = h * block.memory_gate(normalized).sigmoid()
+                if block.local is not None:
+                    loc_buf = self.attn_local_bufs[idx]
+                    local, next_loc = block.local(normalized, loc_buf, valid_mask=None)
+                    loc_buf.copy_(next_loc)
+                    h = h + local
+                if block.post_ln1 is not None:
+                    h = block.post_ln1(h)
+                hidden = hidden + h
+                ffn_out = block.mlp(block.ln2(hidden))
+                if block.post_ln2 is not None:
+                    ffn_out = block.post_ln2(ffn_out)
+                hidden = hidden + ffn_out
+            else:
+                hidden, next_st = block(hidden, self.static_states[idx], write_weight=None, valid_mask=None)
+                slot.sync_inplace(next_st)
+                self.static_states[idx] = slot.as_block_state()
+        if decoder.ponder_halt is not None:
+            hidden, _ = decoder._apply_ponder(hidden, valid_mask=None)
+        return F.linear(decoder.final(hidden), decoder._output_weight())
+
+    def load_from_cache(self, cache: RecurrentCache) -> None:
+        for idx, slot in enumerate(self.slots):
+            st = cache.states[idx]
+            if isinstance(slot, _StaticAttentionSlot):
+                mem_st = st[0] if isinstance(st, tuple) else st
+                slot.load_from_state(mem_st)
+                if self.attn_local_bufs[idx] is not None:
+                    self.attn_local_bufs[idx].copy_(st[1])
+            else:
+                slot.load_from_block_state(st)
+                self.static_states[idx] = slot.as_block_state()
+        if self.static_cache is not None:
+            self.static_cache.states[:] = self.static_states
+
+    def export_to_cache(self, cache: RecurrentCache) -> None:
+        for idx, slot in enumerate(self.slots):
+            if isinstance(slot, _StaticAttentionSlot):
+                st = cache.states[idx]
+                mem_st = st[0] if isinstance(st, tuple) else st
+                slot.export_to_state(mem_st)
+                if self.attn_local_bufs[idx] is not None:
+                    cache.states[idx] = (mem_st, self.attn_local_bufs[idx].clone())
+            else:
+                slot.export_to_block_state(cache.states, idx)
+
+    def replay(self, next_tok: Tensor) -> Tensor:
+        self.static_input.copy_(next_tok)
+        self.graph.replay()
+        return self.static_logits
 
 
 @dataclass
@@ -144,7 +554,7 @@ class SHRFUniversalConfig:
         )
         lt_lower = self.layer_types.lower() if isinstance(self.layer_types, str) else ""
         is_v2_preset = lt_lower in ("omega_v2", "foundation", "universal")
-        is_v3_preset = lt_lower == "omega_v3"
+        is_v3_preset = lt_lower in ("omega_v3", "hybrid_v3")
         preset_defaults = (
             omega_v3_defaults(self.hidden_size)
             if is_v3_preset
@@ -220,8 +630,12 @@ class SHRFUniversalConfig:
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
         lt_lower = self.layer_types.lower() if isinstance(self.layer_types, str) else ""
-        if lt_lower in ("omega_v2", "foundation", "universal", "omega_v3"):
-            defs = omega_v3_defaults(self.hidden_size) if lt_lower == "omega_v3" else omega_v2_defaults(self.hidden_size)
+        if lt_lower in ("omega_v2", "foundation", "universal", "omega_v3", "hybrid_v3"):
+            defs = (
+                omega_v3_defaults(self.hidden_size)
+                if lt_lower in ("omega_v3", "hybrid_v3")
+                else omega_v2_defaults(self.hidden_size)
+            )
             defs["decay_bias_range"] = list(defs["decay_bias_range"])
             data["delta_config"] = {
                 **defs,
@@ -256,6 +670,9 @@ class SHRFForCausalLM(nn.Module):
         super().__init__()
         self.config = config
         self.model = config.build_decoder(dtype=dtype)
+        self._cuda_graph_cache: dict[tuple[Any, ...], _CUDAGraphDecodeRunner] = {}
+        self._cuda_graph_param_stamp: tuple[Any, ...] | None = None
+        self._last_generate_used_cuda_graph: bool = False
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.embed
@@ -279,8 +696,10 @@ class SHRFForCausalLM(nn.Module):
         chunk_loss_tokens: int | None = 512,
         write_weight: Tensor | None = None,
         checkpoint_blocks: bool = False,
+        reset_mask: Tensor | None = None,
     ) -> CausalLMOutput:
         valid_mask = None if attention_mask is None else attention_mask.bool()
+        reset_kwargs = {"reset_mask": reset_mask} if reset_mask is not None else {}
         if labels is not None and logits_to_keep is None:
             # Memory-efficient path for huge vocabularies: skip full [B, T, V] materialization unless requested.
             hidden, next_states, aux = self.model(
@@ -290,11 +709,17 @@ class SHRFForCausalLM(nn.Module):
                 valid_mask=valid_mask,
                 checkpoint_blocks=checkpoint_blocks,
                 return_hidden=True,
+                **reset_kwargs,
             )
             shift_h = hidden[:, :-1]
             shift_labels = labels[:, 1:]
             if valid_mask is not None:
                 shift_labels = shift_labels.masked_fill(~(valid_mask[:, :-1] & valid_mask[:, 1:]), -100)
+            if reset_mask is not None:
+                shift_labels = shift_labels.masked_fill(
+                    reset_mask.to(device=shift_labels.device, dtype=torch.bool)[:, 1:],
+                    -100,
+                )
             loss = chunked_cross_entropy(
                 self.model.final(shift_h),
                 self.model._output_weight(),
@@ -313,6 +738,7 @@ class SHRFForCausalLM(nn.Module):
             valid_mask=valid_mask,
             checkpoint_blocks=checkpoint_blocks,
             logits_to_keep=logits_to_keep,
+            **reset_kwargs,
         )
         loss = None
         if labels is not None:
@@ -321,12 +747,98 @@ class SHRFForCausalLM(nn.Module):
             if valid_mask is not None and not bool(valid_mask.all()):
                 raise ValueError("Use logits_to_keep=None when computing loss with padded attention_mask")
             shift_logits = logits[:, :-1].reshape(-1, logits.shape[-1])
-            shift_labels = labels[:, -(logits.shape[1] - 1) :].reshape(-1)
-            loss = nn.functional.cross_entropy(shift_logits.float(), shift_labels)
+            shift_labels = labels[:, -(logits.shape[1] - 1) :]
+            if reset_mask is not None:
+                shift_labels = shift_labels.masked_fill(
+                    reset_mask.to(device=shift_labels.device, dtype=torch.bool)[:, -(logits.shape[1] - 1) :],
+                    -100,
+                )
+            loss = nn.functional.cross_entropy(shift_logits.float(), shift_labels.reshape(-1))
         cache = past_key_values if isinstance(past_key_values, RecurrentCache) else (
             RecurrentCache(next_states) if (use_cache and next_states is not None) else None
         )
         return CausalLMOutput(loss=loss, logits=logits, past_key_values=cache, aux_loss=aux)
+
+    def _cuda_graph_eligible(
+        self,
+        input_ids: Tensor,
+        max_new_tokens: int,
+        valid_mask: Tensor | None,
+        fast: bool,
+        use_cuda_graph: bool | None,
+    ) -> bool:
+        if use_cuda_graph is False:
+            return False
+        if not fast or valid_mask is not None:
+            return False
+        if not input_ids.is_cuda or not torch.cuda.is_available():
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        min_tokens = 2 if use_cuda_graph is True else 8
+        if max_new_tokens < min_tokens:
+            return False
+        if self.model.episodic_bridge is not None:
+            return False
+        for block in self.model.blocks:
+            if isinstance(block.mlp, SwiGLUMoE):
+                return False
+            mem = block.mem
+            if isinstance(mem, SHRFDeltaLayer):
+                if mem.cfg.r_key > 64 or mem.cfg.d_value > 128:
+                    return False
+                if mem.ak.weight.dtype == torch.float64:
+                    return False
+            elif not isinstance(mem, (LocalLayer, AttentionLayer)):
+                return False
+        return True
+
+    def _model_param_stamp(self) -> tuple[Any, ...] | None:
+        items: list[Any] = []
+        for t in (*self.model.parameters(), *self.model.buffers()):
+            if t.is_inference():
+                return None
+            items.append((t.data_ptr(), t._version, t.dtype, t.device))
+        return tuple(items)
+
+    def _get_or_capture_cuda_graph_runner(
+        self,
+        cache: RecurrentCache,
+        batch: int,
+        prompt_len: int,
+        max_new_tokens: int,
+        device: torch.device,
+    ) -> _CUDAGraphDecodeRunner:
+        device = self.model.embed.weight.device
+        total_seq = prompt_len + max_new_tokens
+        has_full_gqa = any(
+            isinstance(b.mem, AttentionLayer) and b.mem.cfg.window_size is None
+            for b in self.model.blocks
+        )
+        kv_cap = (1 << max(7, (total_seq - 1).bit_length())) if has_full_gqa else 0
+        rope_cap = max(self.config.max_position_embeddings, total_seq + 16)
+        amp_key = (torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda"))
+        stamp = None if self.training else self._model_param_stamp()
+
+        if stamp is None:
+            self._cuda_graph_cache.clear()
+            self._cuda_graph_param_stamp = None
+            return _CUDAGraphDecodeRunner(self.model, cache, batch, kv_cap, rope_cap, device)
+
+        if stamp != self._cuda_graph_param_stamp:
+            self._cuda_graph_cache.clear()
+            self._cuda_graph_param_stamp = stamp
+
+        cache_key = (batch, device, self.model.embed.weight.dtype, kv_cap, amp_key)
+        runner = self._cuda_graph_cache.get(cache_key)
+        if runner is not None and runner.rope_cap >= total_seq:
+            return runner
+
+        if len(self._cuda_graph_cache) >= 2:
+            self._cuda_graph_cache.clear()
+        runner = _CUDAGraphDecodeRunner(self.model, cache, batch, kv_cap, rope_cap, device)
+        self._cuda_graph_cache[cache_key] = runner
+        return runner
 
     @torch.inference_mode()
     def generate(
@@ -339,6 +851,7 @@ class SHRFForCausalLM(nn.Module):
         top_k: int | None = None,
         eos_token_id: int | Sequence[int] | None = None,
         fast: bool = True,
+        use_cuda_graph: bool | None = None,
     ) -> Tensor:
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
@@ -350,6 +863,9 @@ class SHRFForCausalLM(nn.Module):
             eos_set = {int(t) for t in eos_token_id}
 
         valid_mask = None if attention_mask is None else attention_mask.bool()
+        self._last_generate_used_cuda_graph = False
+        can_graph = self._cuda_graph_eligible(input_ids, max_new_tokens, valid_mask, fast, use_cuda_graph)
+
         with fast_mode(fast):
             logits, cache = self.model.prefill(input_ids, valid_mask=valid_mask)
             batch, prompt_len = input_ids.shape
@@ -358,7 +874,14 @@ class SHRFForCausalLM(nn.Module):
             written = 0
             finished = torch.zeros(batch, dtype=torch.bool, device=input_ids.device)
             any_finished = False
-            pad_id = 0 if self.config.pad_token_id is None else int(self.config.pad_token_id)
+            pad_id = (
+                0
+                if (self.config.pad_token_id is None or int(self.config.pad_token_id) >= self.config.vocab_size)
+                else int(self.config.pad_token_id)
+            )
+
+            runner: _CUDAGraphDecodeRunner | None = None
+            graph_active = False
 
             for step_idx in range(max_new_tokens):
                 step_logits = logits[:, -1]
@@ -376,7 +899,17 @@ class SHRFForCausalLM(nn.Module):
                     if eos_set and int(next_tok.item()) in eos_set:
                         break
                     if step_idx + 1 < max_new_tokens:
-                        logits, _, _ = self.model(next_tok, cache, return_last_logits=True)
+                        if can_graph and runner is None:
+                            runner = self._get_or_capture_cuda_graph_runner(
+                                cache, batch, prompt_len, max_new_tokens, input_ids.device,
+                            )
+                            runner.load_from_cache(cache)
+                            graph_active = True
+                            self._last_generate_used_cuda_graph = True
+                        if graph_active:
+                            logits = runner.replay(next_tok)
+                        else:
+                            logits, _, _ = self.model(next_tok, cache, return_last_logits=True)
                 else:
                     if any_finished:
                         next_tok = torch.where(finished[:, None], torch.full_like(next_tok, pad_id), next_tok)
@@ -393,10 +926,23 @@ class SHRFForCausalLM(nn.Module):
                                 break
                     if step_idx + 1 < max_new_tokens:
                         if any_finished:
+                            if graph_active:
+                                runner.export_to_cache(cache)
+                                graph_active = False
                             step_mask = (~finished)[:, None]
                             logits, _, _ = self.model(next_tok, cache, valid_mask=step_mask, return_last_logits=True)
                         else:
-                            logits, _, _ = self.model(next_tok, cache, return_last_logits=True)
+                            if can_graph and runner is None:
+                                runner = self._get_or_capture_cuda_graph_runner(
+                                    cache, batch, prompt_len, max_new_tokens, input_ids.device,
+                                )
+                                runner.load_from_cache(cache)
+                                graph_active = True
+                                self._last_generate_used_cuda_graph = True
+                            if graph_active:
+                                logits = runner.replay(next_tok)
+                            else:
+                                logits, _, _ = self.model(next_tok, cache, return_last_logits=True)
         return out[:, : prompt_len + written]
 
     def save_pretrained(self, save_directory: str | Path, *, use_safetensors: bool = True) -> Path:
