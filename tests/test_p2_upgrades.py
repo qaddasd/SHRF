@@ -1,8 +1,7 @@
-import torch
 import pytest
+import torch
 
 from shrf import fast_mode
-from shrf.cache import RecurrentCache
 from shrf.decoder import SHRFDecoder, chunked_cross_entropy
 from shrf.delta import SHRFDeltaConfig, SHRFDeltaLayer
 

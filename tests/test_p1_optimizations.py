@@ -1,9 +1,14 @@
+import pytest
 import torch
 import torch.nn.functional as F
-import pytest
 
 from shrf import SHRFConfig, SHRFLayer, fast_mode
-from shrf._cuda_ops import cuda_delta_scan, cuda_delta_scan_available, cuda_delta_step, get_delta_cuda_module
+from shrf._cuda_ops import (
+    cuda_delta_scan,
+    cuda_delta_scan_available,
+    cuda_delta_step,
+    get_delta_cuda_module,
+)
 from shrf._stream import tensor_stamp
 from shrf.delta import SHRFDeltaConfig, SHRFDeltaLayer, delta_scan
 from shrf.hf import SHRFForCausalLM, SHRFUniversalConfig
@@ -58,7 +63,7 @@ def test_p1_moe_sorted_dispatch_matches_exact_loop():
 
     torch.testing.assert_close(out, out_ref, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(grad_x_fast, x_ref.grad, atol=1e-5, rtol=1e-5)
-    for g1, p2 in zip(grad_w_fast, moe.parameters()):
+    for g1, p2 in zip(grad_w_fast, moe.parameters(), strict=True):
         torch.testing.assert_close(g1, p2.grad, atol=1e-5, rtol=1e-5)
 
 
@@ -201,7 +206,7 @@ def test_p1_cuda_delta_kernels_and_inference_stamp():
 
         torch.testing.assert_close(y_cu, y_ref.float(), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(s_cu, s_ref.float(), atol=1e-5, rtol=1e-5)
-        for gc, gr in zip(grads_cu, grads_ref):
+        for gc, gr in zip(grads_cu, grads_ref, strict=True):
             torch.testing.assert_close(gc, gr.float(), atol=2e-5, rtol=2e-5)
         torch.testing.assert_close(ys_cu, ys_ref.float(), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(ss_cu, ss_ref.float(), atol=1e-5, rtol=1e-5)
