@@ -43,6 +43,10 @@ class RMSNorm(nn.Module):
         return w * (scaled * inverse_rms).to(x.dtype)
 
 
+_NO_DECAY_EXACT = frozenset(("bias", "a_route", "short_conv.weight", "taps"))
+_NO_DECAY_SUFFIXES = (".bias", ".a_route", ".short_conv.weight", ".taps")
+
+
 def optimizer_param_groups(
     module: nn.Module,
     weight_decay: float,
@@ -64,7 +68,12 @@ def optimizer_param_groups(
             continue
         if allowed_ids is not None and id(param) not in allowed_ids:
             continue
-        if param.ndim < 2 or name.endswith(".bias") or id(param) in norm_params:
+        if (
+            param.ndim < 2
+            or id(param) in norm_params
+            or name in _NO_DECAY_EXACT
+            or name.endswith(_NO_DECAY_SUFFIXES)
+        ):
             no_decay.append(param)
         else:
             decay.append(param)
@@ -103,8 +112,7 @@ class SwiGLUMoE(nn.Module):
         self.last_aux = 0.0
 
     def forward(self, x: torch.Tensor, *, valid_mask: torch.Tensor | None = None) -> torch.Tensor:
-        orig_shape = x.shape
-        flat = x.reshape(-1, orig_shape[-1])
+        flat = x.reshape(-1, x.shape[-1])
         logits = self.router(flat).float()
         probs = logits.softmax(dim=-1)
         top_w, top_idx = probs.topk(self.top_k, dim=-1)
@@ -115,8 +123,9 @@ class SwiGLUMoE(nn.Module):
             w_tok = flat_valid.to(probs.dtype).unsqueeze(-1)
             top_w = top_w * w_tok.to(top_w.dtype)
 
+        tracing = torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
         # Load-balancing loss: N * sum_e(f_e * P_e), excluding padding tokens when valid_mask is given.
-        if self.aux_weight != 0.0 and (torch.is_grad_enabled() or flat.requires_grad):
+        if self.aux_weight != 0.0 and not tracing and flat.shape[0] > 0:
             one_hot = F.one_hot(top_idx, self.num_experts).to(probs.dtype).mean(dim=1)
             if flat_valid is not None:
                 w_tok = flat_valid.to(probs.dtype).unsqueeze(-1)
@@ -132,12 +141,22 @@ class SwiGLUMoE(nn.Module):
         else:
             self.last_aux = x.new_zeros(())
 
+        if tracing:
+            # Static trace/ONNX-safe dispatch: no bincount/tolist, works for any dynamic (B, T) and routing.
+            expert_w = (
+                F.one_hot(top_idx, self.num_experts).to(top_w.dtype) * top_w.unsqueeze(-1)
+            ).sum(dim=1)
+            out = self.experts[0](flat) * expert_w[:, 0:1]
+            for e_id in range(1, self.num_experts):
+                out = out + self.experts[e_id](flat) * expert_w[:, e_id : e_id + 1]
+            return out.reshape_as(x)
+
         if flat.shape[0] == 1 and not torch.is_grad_enabled():
             chosen = top_idx[0].tolist()
             out_acc = self.experts[chosen[0]](flat) * top_w[0, 0]
             for k_slot in range(1, self.top_k):
                 out_acc = out_acc + self.experts[chosen[k_slot]](flat) * top_w[0, k_slot]
-            return out_acc.reshape(orig_shape)
+            return out_acc.reshape_as(x)
 
         out = torch.zeros_like(flat)
         flat_idx = top_idx.reshape(-1)
@@ -163,7 +182,7 @@ class SwiGLUMoE(nn.Module):
                     offset += count
             if expert_outs:
                 out.index_add_(0, sorted_tok, torch.cat(expert_outs, dim=0))
-        return out.reshape(orig_shape)
+        return out.reshape_as(x)
 
 
 class CausalLocalMixer(nn.Module):

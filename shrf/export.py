@@ -283,7 +283,7 @@ class _StatelessPrefillWrapper(nn.Module):
         return logits
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def export_torchscript(
     model: nn.Module,
     path: str | Path,
@@ -304,7 +304,7 @@ def export_torchscript(
     return out_path
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def export_onnx(
     model: nn.Module,
     path: str | Path,
