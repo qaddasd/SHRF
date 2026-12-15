@@ -63,6 +63,33 @@ def omega_v2_defaults(width: int) -> dict[str, Any]:
     }
 
 
+def omega_v3_defaults(width: int) -> dict[str, Any]:
+    """Return scalable SHRFDeltaConfig overrides for omega_v3 large-state presets."""
+    if width >= 256:
+        r_k, d_v = 64, 64
+    elif width >= 64:
+        r_k = 32 if width >= 128 else 16
+        d_v = 32 if width >= 128 else 16
+    else:
+        r_k = 12 if width >= 32 else max(4, width - (width % 2))
+        d_v = 16 if width >= 32 else max(4, width)
+    return {
+        "sem_heads": max(2, width // 128),
+        "assoc_heads": 2,
+        "assoc_slots": 4,
+        "assoc_top_k": 2,
+        "r_key": r_k,
+        "d_value": d_v,
+        "use_rope": True,
+        "surprise_gate": True,
+        "use_short_conv": True,
+        "use_output_norm": True,
+        "use_output_gate": True,
+        "assoc_decay": False,
+        "decay_bias_range": (-2.0, 5.5),
+    }
+
+
 def resolve_layer_types(layer_types: Sequence[str] | str | None, layers: int,
                         memory_mode: str = "shrf") -> tuple[str, ...]:
     """Resolve a preset string or per-layer list into normalized block types."""
@@ -74,7 +101,7 @@ def resolve_layer_types(layer_types: Sequence[str] | str | None, layers: int,
         key = layer_types.lower()
         if key in _LAYER_ALIASES:
             return (_LAYER_ALIASES[key],) * layers
-        if key == "omega_v2":
+        if key in ("omega_v2", "omega_v3"):
             return ("omega",) * layers
         if key in ("hybrid", "hybrid_4_1"):
             if layers == 1:
@@ -112,11 +139,151 @@ def resolve_layer_types(layer_types: Sequence[str] | str | None, layers: int,
     return tuple(resolved)
 
 
+def _resolve_gemm_dtype(a: Tensor, b: Tensor) -> torch.dtype:
+    device_type = a.device.type
+    if torch.is_autocast_enabled(device_type):
+        return torch.get_autocast_dtype(device_type)
+    if a.dtype != b.dtype:
+        return torch.promote_types(a.dtype, b.dtype)
+    return a.dtype
+
+
+def _effective_chunk_tokens(chunk_tokens: int, vocab_size: int, max_elems: int = 8 * 1024 * 1024) -> int:
+    """Cap per-chunk [C, V] float32 logits buffer to ~32 MiB even for 128k+ vocabularies."""
+    return min(chunk_tokens, max(64, max_elems // max(1, vocab_size)))
+
+
+class _ChunkedCrossEntropyFn(torch.autograd.Function):
+    """O(chunk_tokens * V) exact cross-entropy forward & backward with zero [N, V] retention."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        flat_h: Tensor,
+        weight: Tensor,
+        flat_t: Tensor,
+        flat_w: Tensor | None,
+        ignore_index: int,
+        chunk_tokens: int,
+        reduction: str,
+    ) -> Tensor:
+        gemm_dtype = _resolve_gemm_dtype(flat_h, weight)
+        n_tok = flat_h.shape[0]
+        eff_chunk = _effective_chunk_tokens(chunk_tokens, weight.shape[0])
+        with torch.no_grad():
+            w_mm = weight if weight.dtype == gemm_dtype else weight.to(gemm_dtype)
+            valid = flat_t != ignore_index
+            total_loss = torch.zeros((), device=flat_h.device, dtype=torch.float32)
+            for start in range(0, n_tok, eff_chunk):
+                end = min(start + eff_chunk, n_tok)
+                h_c = flat_h[start:end]
+                h_mm = h_c if h_c.dtype == gemm_dtype else h_c.to(gemm_dtype)
+                logits = F.linear(h_mm, w_mm).float()
+                t_c = flat_t[start:end]
+                if flat_w is None:
+                    total_loss = total_loss + F.cross_entropy(
+                        logits, t_c, ignore_index=ignore_index, reduction="sum",
+                    )
+                else:
+                    v_c = valid[start:end]
+                    safe_t = t_c.masked_fill(~v_c, 0)
+                    ce = F.cross_entropy(logits, safe_t, reduction="none") * v_c.float()
+                    total_loss = total_loss + (ce * flat_w[start:end].float()).sum()
+                del logits
+
+            if reduction == "sum":
+                inv_denom = torch.ones((), device=flat_h.device, dtype=torch.float32)
+                loss = total_loss
+            elif flat_w is not None:
+                w_sum = (flat_w.float() * valid.float()).sum()
+                inv_denom = valid.any().float() / w_sum.clamp_min(1e-8)
+                loss = total_loss * inv_denom
+            else:
+                v_sum = valid.float().sum()
+                inv_denom = (v_sum > 0).float() / v_sum.clamp_min(1.0)
+                loss = total_loss * inv_denom
+
+        ctx.save_for_backward(flat_h, weight, flat_t, flat_w, inv_denom, loss)
+        ctx.ignore_index = ignore_index
+        ctx.chunk_tokens = eff_chunk
+        ctx.reduction = reduction
+        ctx.gemm_dtype = gemm_dtype
+        return loss
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor):
+        flat_h, weight, flat_t, flat_w, inv_denom, loss_val = ctx.saved_tensors
+        need_h, need_w, _, need_tw = ctx.needs_input_grad[:4]
+        if not (need_h or need_w or need_tw):
+            return None, None, None, None, None, None, None
+
+        gemm_dtype = ctx.gemm_dtype
+        n_tok = flat_h.shape[0]
+        w_mm = weight if weight.dtype == gemm_dtype else weight.to(gemm_dtype)
+        grad_h = torch.empty_like(flat_h) if need_h else None
+        grad_w = torch.zeros_like(weight) if need_w else None
+        grad_tw = torch.zeros_like(flat_w) if (need_tw and flat_w is not None) else None
+
+        valid = flat_t != ctx.ignore_index
+        g_out = grad_output.float()
+        g_scale = g_out * inv_denom
+        w_clamped = (
+            (flat_w.float() * valid.float()).sum() <= 1e-8
+            if (need_tw and flat_w is not None and ctx.reduction == "mean")
+            else None
+        )
+
+        for start in range(0, n_tok, ctx.chunk_tokens):
+            end = min(start + ctx.chunk_tokens, n_tok)
+            c_len = end - start
+            h_c = flat_h[start:end]
+            h_mm = h_c if h_c.dtype == gemm_dtype else h_c.to(gemm_dtype)
+            logits = F.linear(h_mm, w_mm).float()
+            t_c = flat_t[start:end]
+            v_c = valid[start:end]
+            safe_t = t_c.masked_fill(~v_c, 0)
+            row_idx = torch.arange(c_len, device=logits.device)
+
+            logits.sub_(logits.amax(dim=-1, keepdim=True))
+            if grad_tw is not None:
+                target_shifted = logits[row_idx, safe_t]
+            logits.exp_()
+            sum_exp = logits.sum(dim=-1, keepdim=True)
+            if grad_tw is not None:
+                ce_c = sum_exp.squeeze(-1).log() - target_shifted
+                if ctx.reduction == "sum":
+                    grad_tw[start:end] = (g_out * ce_c * v_c.float()).to(flat_w.dtype)
+                else:
+                    eff_ce = torch.where(w_clamped, ce_c, ce_c - loss_val)
+                    grad_tw[start:end] = (g_scale * eff_ce * v_c.float()).to(flat_w.dtype)
+            logits.div_(sum_exp)
+            logits[row_idx, safe_t] -= 1.0
+            if flat_w is None:
+                tok_scale = v_c.float().unsqueeze(-1) * g_scale
+            else:
+                tok_scale = (v_c.float() * flat_w[start:end].float()).unsqueeze(-1) * g_scale
+            logits.mul_(tok_scale)
+
+            dlogits_mm = logits if logits.dtype == gemm_dtype else logits.to(gemm_dtype)
+            del logits
+            if grad_h is not None:
+                gh_c = torch.mm(dlogits_mm, w_mm)
+                grad_h[start:end] = gh_c if gh_c.dtype == flat_h.dtype else gh_c.to(flat_h.dtype)
+            if grad_w is not None:
+                if grad_w.dtype == gemm_dtype:
+                    grad_w.addmm_(dlogits_mm.T, h_mm)
+                else:
+                    grad_w.add_(torch.mm(dlogits_mm.T, h_mm))
+            del dlogits_mm
+
+        return grad_h, grad_w, None, grad_tw, None, None, None
+
+
 def chunked_cross_entropy(hidden: Tensor, weight: Tensor, targets: Tensor, *,
                           ignore_index: int = -100, chunk_tokens: int = 512,
                           token_weights: Tensor | None = None,
                           reduction: str = "mean") -> Tensor:
-    """Memory-bounded exact cross-entropy over large vocabularies without [N, V] full materialization."""
+    """Memory-bounded O(chunk_tokens * V) exact cross-entropy over large vocabularies."""
     if chunk_tokens < 1:
         raise ValueError("chunk_tokens must be a positive integer")
     if reduction not in ("mean", "sum"):
@@ -125,47 +292,126 @@ def chunked_cross_entropy(hidden: Tensor, weight: Tensor, targets: Tensor, *,
     flat_t = targets.reshape(-1)
     if flat_h.shape[0] != flat_t.shape[0]:
         raise ValueError("Hidden states and targets must have matching batch*time length")
-    valid = flat_t != ignore_index
-    flat_w = None if token_weights is None else token_weights.reshape(-1).float()
-    total_loss = (flat_h * 0.0).sum() + (weight * 0.0).sum()
-    n_tok = flat_h.shape[0]
-    if is_fast_mode() and reduction == "mean" and n_tok > 0:
-        for start in range(0, n_tok, chunk_tokens):
-            h_chunk = flat_h[start:start + chunk_tokens]
-            t_chunk = flat_t[start:start + chunk_tokens]
-            logits = F.linear(h_chunk, weight).float()
-            if flat_w is None:
-                total_loss = total_loss + F.cross_entropy(logits, t_chunk, ignore_index=ignore_index, reduction="sum")
-            else:
-                v_chunk = valid[start:start + chunk_tokens].float()
-                safe_t = t_chunk.masked_fill(~valid[start:start + chunk_tokens], 0)
-                ce = F.cross_entropy(logits, safe_t, reduction="none") * v_chunk
-                total_loss = total_loss + (ce * flat_w[start:start + chunk_tokens]).sum()
+    flat_w = None if token_weights is None else token_weights.reshape(-1)
+    if flat_h.shape[0] == 0:
+        zero = (flat_h * 0.0).sum().float() + (weight * 0.0).sum().float()
         if flat_w is not None:
-            w_masked = flat_w * valid.float()
-            return total_loss / w_masked.sum().clamp_min(1e-8)
-        v_sum = valid.float().sum()
-        return (total_loss / v_sum.clamp_min(1.0)) * (v_sum > 0).float()
+            zero = zero + (flat_w * 0.0).sum().float()
+        return zero
+    return _ChunkedCrossEntropyFn.apply(
+        flat_h, weight, flat_t, flat_w, ignore_index, chunk_tokens, reduction,
+    )
 
-    if not bool(valid.any()):
-        return total_loss
-    active_h = flat_h[valid]
-    active_t = flat_t[valid]
-    active_w = None if flat_w is None else flat_w[valid]
-    for start in range(0, active_h.shape[0], chunk_tokens):
-        h_chunk = active_h[start:start + chunk_tokens]
-        t_chunk = active_t[start:start + chunk_tokens]
-        logits = F.linear(h_chunk, weight).float()
-        if active_w is None:
-            total_loss = total_loss + F.cross_entropy(logits, t_chunk, reduction="sum")
-        else:
-            ce = F.cross_entropy(logits, t_chunk, reduction="none")
-            total_loss = total_loss + (ce * active_w[start:start + chunk_tokens]).sum()
-    if reduction == "sum":
-        return total_loss
-    if active_w is not None:
-        return total_loss / active_w.sum().clamp_min(1e-8)
-    return total_loss / active_t.numel()
+
+class _ChunkedKLDivergenceFn(torch.autograd.Function):
+    """O(chunk_tokens * V) exact forward KL(teacher || student) with zero [N, V] retention."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        flat_s: Tensor,
+        student_weight: Tensor,
+        flat_t: Tensor,
+        teacher_weight: Tensor,
+        flat_m: Tensor | None,
+        temperature: float,
+        chunk_tokens: int,
+    ) -> Tensor:
+        s_gemm = _resolve_gemm_dtype(flat_s, student_weight)
+        t_gemm = _resolve_gemm_dtype(flat_t, teacher_weight)
+        inv_temp = 1.0 / temperature
+        n_tok = flat_s.shape[0]
+        eff_chunk = _effective_chunk_tokens(chunk_tokens, student_weight.shape[0], max_elems=4 * 1024 * 1024)
+        with torch.no_grad():
+            sw_mm = student_weight if student_weight.dtype == s_gemm else student_weight.to(s_gemm)
+            tw_mm = teacher_weight if teacher_weight.dtype == t_gemm else teacher_weight.to(t_gemm)
+            total_kl = torch.zeros((), device=flat_s.device, dtype=torch.float32)
+            for start in range(0, n_tok, eff_chunk):
+                end = min(start + eff_chunk, n_tok)
+                s_c = flat_s[start:end]
+                t_c = flat_t[start:end]
+                s_mm = s_c if s_c.dtype == s_gemm else s_c.to(s_gemm)
+                t_mm = t_c if t_c.dtype == t_gemm else t_c.to(t_gemm)
+                s_logp = F.log_softmax(F.linear(s_mm, sw_mm).float() * inv_temp, dim=-1)
+                t_logp = F.log_softmax(F.linear(t_mm, tw_mm).float() * inv_temp, dim=-1)
+                if flat_m is None:
+                    total_kl = total_kl + F.kl_div(s_logp, t_logp, reduction="sum", log_target=True)
+                else:
+                    m_c = flat_m[start:end].float().unsqueeze(-1)
+                    total_kl = total_kl + (F.kl_div(s_logp, t_logp, reduction="none", log_target=True) * m_c).sum()
+                del s_logp, t_logp
+
+            if flat_m is None:
+                inv_denom = torch.full((), 1.0 / n_tok, device=flat_s.device, dtype=torch.float32)
+            else:
+                m_sum = flat_m.float().sum()
+                inv_denom = (m_sum > 0).float() / m_sum.clamp_min(1.0)
+            loss = total_kl * inv_denom * (temperature * temperature)
+
+        ctx.save_for_backward(flat_s, student_weight, flat_t, teacher_weight, flat_m, inv_denom)
+        ctx.temperature = temperature
+        ctx.chunk_tokens = eff_chunk
+        ctx.s_gemm = s_gemm
+        ctx.t_gemm = t_gemm
+        return loss
+
+    @staticmethod
+    def backward(ctx, grad_output: Tensor):
+        flat_s, student_weight, flat_t, teacher_weight, flat_m, inv_denom = ctx.saved_tensors
+        need_sh, need_sw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if not (need_sh or need_sw):
+            return None, None, None, None, None, None, None
+
+        s_gemm = ctx.s_gemm
+        t_gemm = ctx.t_gemm
+        inv_temp = 1.0 / ctx.temperature
+        n_tok = flat_s.shape[0]
+        sw_mm = student_weight if student_weight.dtype == s_gemm else student_weight.to(s_gemm)
+        tw_mm = teacher_weight if teacher_weight.dtype == t_gemm else teacher_weight.to(t_gemm)
+        grad_sh = torch.empty_like(flat_s) if need_sh else None
+        grad_sw = torch.zeros_like(student_weight) if need_sw else None
+        # d(T^2 * KL(p_t || p_s)) / d(z_s) = T * (p_s - p_t)
+        g_scale = grad_output.float() * ctx.temperature * inv_denom
+
+        for start in range(0, n_tok, ctx.chunk_tokens):
+            end = min(start + ctx.chunk_tokens, n_tok)
+            s_c = flat_s[start:end]
+            t_c = flat_t[start:end]
+            s_mm = s_c if s_c.dtype == s_gemm else s_c.to(s_gemm)
+            t_mm = t_c if t_c.dtype == t_gemm else t_c.to(t_gemm)
+
+            s_buf = F.linear(s_mm, sw_mm).float()
+            s_buf.mul_(inv_temp)
+            s_buf.sub_(s_buf.amax(dim=-1, keepdim=True))
+            s_buf.exp_()
+            s_buf.div_(s_buf.sum(dim=-1, keepdim=True))
+
+            t_buf = F.linear(t_mm, tw_mm).float()
+            t_buf.mul_(inv_temp)
+            t_buf.sub_(t_buf.amax(dim=-1, keepdim=True))
+            t_buf.exp_()
+            t_buf.div_(t_buf.sum(dim=-1, keepdim=True))
+
+            s_buf.sub_(t_buf)
+            del t_buf
+            if flat_m is None:
+                s_buf.mul_(g_scale)
+            else:
+                s_buf.mul_(flat_m[start:end].float().unsqueeze(-1) * g_scale)
+
+            dlogits_mm = s_buf if s_buf.dtype == s_gemm else s_buf.to(s_gemm)
+            del s_buf
+            if grad_sh is not None:
+                gsh_c = torch.mm(dlogits_mm, sw_mm)
+                grad_sh[start:end] = gsh_c if gsh_c.dtype == flat_s.dtype else gsh_c.to(flat_s.dtype)
+            if grad_sw is not None:
+                if grad_sw.dtype == s_gemm:
+                    grad_sw.addmm_(dlogits_mm.T, s_mm)
+                else:
+                    grad_sw.add_(torch.mm(dlogits_mm.T, s_mm))
+            del dlogits_mm
+
+        return grad_sh, grad_sw, None, None, None, None, None
 
 
 def chunked_kl_divergence(
@@ -178,7 +424,7 @@ def chunked_kl_divergence(
     temperature: float = 1.0,
     chunk_tokens: int = 256,
 ) -> Tensor:
-    """Memory-bounded exact forward KL(teacher || student) over 128k+ vocabularies."""
+    """Memory-bounded O(chunk_tokens * V) exact forward KL(teacher || student) over 128k+ vocabularies."""
     if chunk_tokens < 1:
         raise ValueError("chunk_tokens must be a positive integer")
     if temperature <= 0:
@@ -189,31 +435,11 @@ def chunked_kl_divergence(
         raise ValueError("Student and teacher hidden states must have matching token counts")
     flat_m = None if mask is None else mask.reshape(-1).bool()
     if flat_s.shape[0] == 0:
-        return (flat_s * 0.0).sum() + (student_weight * 0.0).sum()
-    if flat_m is not None and not is_fast_mode():
-        if not bool(flat_m.any()):
-            return (flat_s * 0.0).sum() + (student_weight * 0.0).sum()
-        flat_s = flat_s[flat_m]
-        flat_t = flat_t[flat_m]
-        flat_m = None
-    total_kl = (flat_s * 0.0).sum() + (student_weight * 0.0).sum()
-    inv_temp = 1.0 / temperature
-    for start in range(0, flat_s.shape[0], chunk_tokens):
-        s_chunk = flat_s[start:start + chunk_tokens]
-        t_chunk = flat_t[start:start + chunk_tokens]
-        s_logp = F.log_softmax(F.linear(s_chunk, student_weight).float() * inv_temp, dim=-1)
-        with torch.no_grad():
-            t_logp = F.log_softmax(F.linear(t_chunk, teacher_weight).float() * inv_temp, dim=-1)
-        if flat_m is None:
-            total_kl = total_kl + F.kl_div(s_logp, t_logp, reduction="sum", log_target=True)
-        else:
-            m_chunk = flat_m[start:start + chunk_tokens].float().unsqueeze(-1)
-            kl_tok = F.kl_div(s_logp, t_logp, reduction="none", log_target=True) * m_chunk
-            total_kl = total_kl + kl_tok.sum()
-    if flat_m is None:
-        return (total_kl / flat_s.shape[0]) * (temperature * temperature)
-    m_sum = flat_m.float().sum()
-    return (total_kl / m_sum.clamp_min(1.0)) * (m_sum > 0).float() * (temperature * temperature)
+        return (flat_s * 0.0).sum().float() + (student_weight * 0.0).sum().float()
+    return _ChunkedKLDivergenceFn.apply(
+        flat_s, student_weight, flat_t.detach(), teacher_weight.detach(),
+        flat_m, float(temperature), chunk_tokens,
+    )
 
 
 class EpisodicBridge(nn.Module):
@@ -314,8 +540,7 @@ class EpisodicBridge(nn.Module):
                 key_ok = causal_mask.unsqueeze(0) & mask_c.unsqueeze(1)
             else:
                 key_ok = causal_mask.unsqueeze(0).expand(B, -1, -1)
-            if not torch.is_grad_enabled():
-                key_ok = key_ok & (w_f[..., 0] >= self.write_threshold).unsqueeze(1)
+            key_ok = key_ok & (w_f[..., 0] >= self.write_threshold).unsqueeze(1)
 
             scores_parts = []
             vals_parts = []
@@ -333,10 +558,6 @@ class EpisodicBridge(nn.Module):
                 vals_parts.append(carry_v.float())
 
             scores_seq = torch.matmul(q_f, k_f.transpose(-1, -2)) / self.tau
-            if torch.is_grad_enabled():
-                gate_val = w_f[..., 0]
-                ste_keep = ((gate_val >= self.write_threshold).float() + (gate_val - gate_val.detach())).clamp(0.0, 1.0)
-                scores_seq = scores_seq - 30.0 * (1.0 - ste_keep).unsqueeze(1)
             scores_seq = scores_seq.masked_fill(~key_ok, -1e9)
             vals_seq = v_f * w_f
             scores_parts.append(scores_seq)
@@ -347,14 +568,17 @@ class EpisodicBridge(nn.Module):
 
             k_sel = min(self.top_k, all_scores.shape[-1])
             top_scores, top_idx = all_scores.topk(k_sel, dim=-1)
-            has_any = (top_scores > -1e8).any(dim=-1, keepdim=True)
-            weights = top_scores.softmax(dim=-1).masked_fill(~has_any, 0.0)
+            valid_top = top_scores > -1e8
+            weights = top_scores.softmax(dim=-1).masked_fill(~valid_top, 0.0)
             gathered = torch.gather(
                 all_vals.unsqueeze(1).expand(-1, C, -1, -1),
                 2,
                 top_idx.unsqueeze(-1).expand(-1, -1, -1, self.ep_dim),
             )
-            return (weights.unsqueeze(-1) * gathered).sum(dim=2)
+            recalled = (weights.unsqueeze(-1) * gathered).sum(dim=2)
+            if mask_c is not None:
+                recalled = recalled.masked_fill(~mask_c.unsqueeze(-1), 0.0)
+            return recalled
 
     def forward(
         self,
@@ -397,42 +621,36 @@ class EpisodicBridge(nn.Module):
                 )
                 recalled_chunks.append(rec_c.to(hidden.dtype))
                 if end < T:
-                    if not torch.is_grad_enabled():
-                        cap = episodic.capacity if episodic is not None else episodic_capacity
-                        gate_scores = w_gate[:, start:end, 0]
-                        eligible = gate_scores >= self.write_threshold
-                        if mask_c is not None:
-                            eligible = eligible & mask_c
-                        max_elig = int(eligible.sum(dim=1).max().item())
-                        if max_elig > 0:
-                            order_e = (~eligible).to(torch.long).argsort(dim=1, stable=True)[:, :max_elig]
-                            pos_exp = order_e.unsqueeze(-1).expand(-1, -1, self.ep_dim)
-                            new_k = k[:, start:end].gather(1, pos_exp)
-                            new_v = (v[:, start:end] * w_gate[:, start:end]).gather(1, pos_exp)
-                            new_ok = eligible.gather(1, order_e)
-                            if carry_k is None:
-                                carry_k, carry_v, carry_valid = new_k[:, -cap:], new_v[:, -cap:], new_ok[:, -cap:]
-                            else:
-                                carry_k = torch.cat((carry_k, new_k), dim=1)[:, -cap:]
-                                carry_v = torch.cat((carry_v, new_v), dim=1)[:, -cap:]
-                                carry_valid = torch.cat((carry_valid, new_ok), dim=1)[:, -cap:]
+                    # Unified train/eval per-row chronological FIFO carry bounded by `cap`.
+                    # Compacts valid entries per row independently so padding in one row never
+                    # evicts valid entries of another row.
+                    cap = episodic.capacity if episodic is not None else episodic_capacity
+                    eligible = w_gate[:, start:end, 0] >= self.write_threshold
+                    if mask_c is not None:
+                        eligible = eligible & mask_c
+                    chunk_k = k[:, start:end]
+                    chunk_v = v[:, start:end] * w_gate[:, start:end]
+                    if carry_k is None:
+                        comb_k, comb_v, comb_ok = chunk_k, chunk_v, eligible
                     else:
-                        c_len = end - start
-                        k_keep = min(self.carry_top_k, c_len)
-                        gate_scores = w_gate[:, start:end, 0]
-                        if mask_c is not None:
-                            gate_scores = gate_scores.masked_fill(~mask_c, -1.0)
-                        top_vals, top_pos = gate_scores.topk(k_keep, dim=-1)
-                        pos_exp = top_pos.unsqueeze(-1).expand(-1, -1, self.ep_dim)
-                        new_k = k[:, start:end].gather(1, pos_exp)
-                        new_v = (v[:, start:end] * w_gate[:, start:end]).gather(1, pos_exp)
-                        new_ok = top_vals >= self.write_threshold
-                        if carry_k is None:
-                            carry_k, carry_v, carry_valid = new_k, new_v, new_ok
-                        else:
-                            carry_k = torch.cat((carry_k, new_k), dim=1)[:, -self.max_carry:]
-                            carry_v = torch.cat((carry_v, new_v), dim=1)[:, -self.max_carry:]
-                            carry_valid = torch.cat((carry_valid, new_ok), dim=1)[:, -self.max_carry:]
+                        comb_k = torch.cat((carry_k, chunk_k), dim=1)
+                        comb_v = torch.cat((carry_v, chunk_v), dim=1)
+                        comb_ok = torch.cat((carry_valid, eligible), dim=1)
+                    counts = comb_ok.sum(dim=1)
+                    tracing = torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
+                    max_count = comb_ok.shape[1] if tracing else int(counts.max().item())
+                    if max_count == 0:
+                        carry_k = carry_v = carry_valid = None
+                    else:
+                        cs = comb_ok.to(torch.long).cumsum(dim=1)
+                        drop = (counts - cap).clamp_min(0).unsqueeze(1)
+                        keep_mask = comb_ok & (cs > drop)
+                        keep_len = min(max_count, cap)
+                        order_e = (~keep_mask).to(torch.long).argsort(dim=1, stable=True)[:, :keep_len]
+                        pos_exp = order_e.unsqueeze(-1).expand(-1, -1, self.ep_dim)
+                        carry_k = comb_k.gather(1, pos_exp)
+                        carry_v = comb_v.gather(1, pos_exp)
+                        carry_valid = keep_mask.gather(1, order_e)
             recalled = torch.cat(recalled_chunks, dim=1)
 
         out = hidden + r_gate * self.ep_out(recalled)
@@ -497,6 +715,7 @@ class SHRFDecoder(nn.Module):
         if memory_mode not in ("shrf", "omega"):
             raise ValueError("memory_mode must be 'shrf' or 'omega'")
         is_v2_preset = isinstance(layer_types, str) and layer_types.lower() in ("omega_v2", "foundation", "universal")
+        is_v3_preset = isinstance(layer_types, str) and layer_types.lower() == "omega_v3"
         inferred_mode = "omega" if isinstance(cfg, SHRFDeltaConfig) else memory_mode
         self.layer_types = resolve_layer_types(layer_types, layers, memory_mode=inferred_mode)
         if memory_gate_bias is _UNSET:
@@ -543,7 +762,7 @@ class SHRFDecoder(nn.Module):
             base_local = LocalConfig(d_model=width, lags=max(1, local_lags), rank=local_rank, gated=False, strict_checks=strict_checks)
 
         self.blocks = nn.ModuleList()
-        delta_base = omega_v2_defaults(width) if is_v2_preset else {}
+        delta_base = omega_v3_defaults(width) if is_v3_preset else (omega_v2_defaults(width) if is_v2_preset else {})
         delta_user = (
             {k: v for k, v in delta_cfg.items() if k not in ("d_model", "chunk_size")}
             if isinstance(delta_cfg, dict)
@@ -560,13 +779,14 @@ class SHRFDecoder(nn.Module):
             block_gate = memory_gate_bias
             if block_kind == "omega":
                 if delta_user is not None:
-                    merged = {**delta_base, "seed": index, **delta_user}
+                    base_seed = int(delta_user.get("seed", 0))
+                    merged = {**delta_base, **delta_user, "seed": base_seed + index}
                     memory = SHRFDeltaConfig(d_model=width, chunk_size=context, **merged, strict_checks=strict_checks)
                 elif resolved_delta_cfg is not None:
-                    memory = replace(resolved_delta_cfg, strict_checks=strict_checks)
+                    memory = replace(resolved_delta_cfg, seed=resolved_delta_cfg.seed + index, strict_checks=strict_checks)
                 elif isinstance(cfg, SHRFDeltaConfig):
-                    memory = replace(cfg, strict_checks=strict_checks)
-                elif is_v2_preset:
+                    memory = replace(cfg, seed=cfg.seed + index, strict_checks=strict_checks)
+                elif is_v2_preset or is_v3_preset:
                     memory = SHRFDeltaConfig(
                         d_model=width, chunk_size=context, seed=index,
                         strict_checks=strict_checks, **delta_base,
@@ -577,9 +797,9 @@ class SHRFDecoder(nn.Module):
                     memory = SHRFDeltaConfig(d_model=width, r_key=r_k, d_value=d_v, chunk_size=context, seed=index, strict_checks=strict_checks)
             elif block_kind == "shrf":
                 if resolved_shrf_cfg is not None:
-                    memory = replace(resolved_shrf_cfg)
+                    memory = replace(resolved_shrf_cfg, seed=resolved_shrf_cfg.seed + index)
                 elif isinstance(cfg, SHRFConfig):
-                    memory = replace(cfg)
+                    memory = replace(cfg, seed=cfg.seed + index)
                 else:
                     memory = SHRFConfig(d_model=width, n_trees=2, depth=3, r_key=8, d_value=48,
                                         sketch_rank=8, beam=2, chunk_size=context, context_lags=2,
@@ -632,6 +852,7 @@ class SHRFDecoder(nn.Module):
         if ponder_steps > 1:
             self.ponder_norm = RMSNorm(width, eps=rms_norm_eps)
             self.ponder_proj = nn.Linear(width, width, bias=False)
+            nn.init.normal_(self.ponder_proj.weight, std=0.02 / math.sqrt(2 * layers))
             self.ponder_halt = nn.Linear(width, 1)
             nn.init.zeros_(self.ponder_halt.weight)
             nn.init.constant_(self.ponder_halt.bias, 1.0)
@@ -897,9 +1118,9 @@ class SHRFDecoder(nn.Module):
             self.lm_head = new_head
 
     def _apply_ponder(self, hidden: Tensor, valid_mask: Tensor | None = None) -> tuple[Tensor, Tensor]:
-        """Adaptive test-time latent reasoning loop before LM readout with masked ponder cost."""
+        """Exact fixed-step PonderNet latent reasoning loop with full train/eval/fast/Rust parity."""
         acc = torch.zeros_like(hidden)
-        remaining = torch.ones((*hidden.shape[:2], 1), device=hidden.device, dtype=hidden.dtype)
+        remaining = torch.ones_like(hidden[..., :1])
         ponder_cost = hidden.new_zeros((), dtype=torch.float32)
         if valid_mask is not None:
             v_mask = valid_mask.unsqueeze(-1).to(torch.float32)
@@ -921,16 +1142,6 @@ class SHRFDecoder(nn.Module):
             cur = cur + F.silu(self.ponder_proj(self.ponder_norm(cur)))
             acc = acc + weight * cur
             remaining = remaining * (1.0 - halt_p)
-            if not torch.is_grad_enabled() and not is_fast_mode() and self.ponder_threshold < 1.0:
-                rem_check = remaining.squeeze(-1)
-                if valid_mask is not None:
-                    done = bool(((rem_check < (1.0 - self.ponder_threshold)) | (~valid_mask)).all())
-                else:
-                    done = bool((rem_check < (1.0 - self.ponder_threshold)).all())
-                if done:
-                    if step < self.ponder_steps - 1:
-                        acc = acc + remaining * cur
-                    break
         if valid_mask is not None:
             acc = acc.masked_fill(~valid_mask.unsqueeze(-1), 0)
         return acc, ponder_cost

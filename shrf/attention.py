@@ -62,8 +62,10 @@ class AttentionConfig:
             raise ValueError("rope_theta must be finite and positive")
         if not math.isfinite(self.partial_rotary_factor) or not 0.0 <= self.partial_rotary_factor <= 1.0:
             raise ValueError("partial_rotary_factor must be in [0, 1]")
-        if self.rope_layout not in ("interleaved", "half"):
-            raise ValueError("rope_layout must be 'interleaved' or 'half'")
+        if self.partial_rotary_factor > 0.0 and self.head_dim % 2 != 0:
+            raise ValueError("head_dim must be even when partial_rotary_factor > 0")
+        if self.rope_layout not in ("interleaved", "half", "half_zerotail"):
+            raise ValueError("rope_layout must be 'interleaved', 'half', or 'half_zerotail'")
         if not math.isfinite(self.norm_eps) or self.norm_eps <= 0:
             raise ValueError("norm_eps must be finite and positive")
 
@@ -103,22 +105,28 @@ class LocalState:
 
 
 class RotaryEmbedding(nn.Module):
-    """Cached real-arithmetic Rotary Position Embedding supporting interleaved & HF split-half zero-tail layouts."""
+    """Cached real-arithmetic RoPE supporting interleaved, HF split-half, and LFM3 zero-tail layouts."""
 
     def __init__(self, head_dim: int, theta: float = 10000.0, partial_factor: float = 1.0,
                  layout: str = "interleaved"):
         super().__init__()
+        if layout not in ("interleaved", "half", "half_zerotail"):
+            raise ValueError("rope_layout must be 'interleaved', 'half', or 'half_zerotail'")
+        if partial_factor > 0.0 and head_dim % 2 != 0:
+            raise ValueError("head_dim must be even when partial_rotary_factor > 0")
         self.layout = layout
         self.head_dim = head_dim
         self.theta = theta
-        if layout == "half":
+        self.partial_factor = partial_factor
+        if layout == "half_zerotail":
             rope_angles = int(partial_factor * head_dim) // 2
             if rope_angles > 0:
                 freqs = 1.0 / (theta ** (torch.arange(0, 2 * rope_angles, 2, dtype=torch.float32) / head_dim))
                 inv_freq = torch.cat((freqs, torch.zeros(head_dim // 2 - rope_angles, dtype=torch.float32)))
+                self.rotary_dim = head_dim
             else:
-                inv_freq = torch.zeros(head_dim // 2, dtype=torch.float32)
-            self.rotary_dim = head_dim
+                inv_freq = torch.empty(0, dtype=torch.float32)
+                self.rotary_dim = 0
         else:
             raw_dim = int(head_dim * partial_factor)
             self.rotary_dim = raw_dim - (raw_dim % 2)
@@ -127,40 +135,85 @@ class RotaryEmbedding(nn.Module):
             else:
                 inv_freq = torch.empty(0, dtype=torch.float32)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
+        # Plain attributes (not registered buffers) so dynamic growth never invalidates decoder cache bindings.
+        self._cos_cache: Tensor | None = None
+        self._sin_cache: Tensor | None = None
+        self._cache_len: int = 0
 
-    def apply(self, q: Tensor, k: Tensor, positions: Tensor) -> tuple[Tensor, Tensor]:
-        """Apply RoPE to q, k of shape [B, H, T, D] at integer positions [B, T]."""
-        if self.inv_freq.numel() == 0 or positions.numel() == 0:
-            return q, k
-        inv_freq = self.inv_freq if self.inv_freq.device == q.device else self.inv_freq.to(q.device)
+    def _ensure_cache(self, needed_len: int, device: torch.device) -> tuple[Tensor, Tensor]:
+        if (
+            self._cos_cache is None
+            or self._sin_cache is None
+            or self._cos_cache.device != device
+            or self._cache_len < needed_len
+        ):
+            cap = max(256, 1 << (max(1, needed_len) - 1).bit_length())
+            with torch.inference_mode(False), torch.no_grad():
+                inv_freq = self.inv_freq if self.inv_freq.device == device else self.inv_freq.to(device)
+                if inv_freq.is_inference():
+                    inv_freq = inv_freq.clone()
+                pos = torch.arange(cap, device=device, dtype=torch.float32)
+                freqs = torch.outer(pos, inv_freq)
+                self._cos_cache = freqs.cos()
+                self._sin_cache = freqs.sin()
+                self._cache_len = cap
+        return self._cos_cache, self._sin_cache
+
+    def _cos_sin(self, positions: Tensor | None, q_len: int, device: torch.device,
+                 offset: int | None) -> tuple[Tensor, Tensor]:
+        tracing = torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
+        if not tracing and offset is not None and offset >= 0:
+            cos_tbl, sin_tbl = self._ensure_cache(offset + q_len, device)
+            return (
+                cos_tbl[offset : offset + q_len].unsqueeze(0).unsqueeze(0),
+                sin_tbl[offset : offset + q_len].unsqueeze(0).unsqueeze(0),
+            )
+        if not tracing and positions is not None and (positions.device.type == "cpu" or not is_fast_mode()):
+            min_p, max_p = (int(v) for v in torch.stack((positions.min(), positions.max())).tolist())
+            if 0 <= min_p and max_p < 131072:
+                cos_tbl, sin_tbl = self._ensure_cache(max_p + 1, device)
+                return cos_tbl[positions].unsqueeze(1), sin_tbl[positions].unsqueeze(1)
+        if positions is None:
+            start = 0 if offset is None else offset
+            positions = torch.arange(start, start + q_len, device=device, dtype=torch.long).unsqueeze(0)
+        inv_freq = self.inv_freq if self.inv_freq.device == device else self.inv_freq.to(device)
         freqs = positions.to(dtype=torch.float32).unsqueeze(-1) * inv_freq
-        if self.layout == "half":
-            emb = torch.cat((freqs, freqs), dim=-1)
-            cos = emb.cos().unsqueeze(1)
-            sin = emb.sin().unsqueeze(1)
+        return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
 
-            def _rotate_half(x: Tensor) -> Tensor:
-                x1, x2 = x[..., : x.shape[-1] // 2], x[..., x.shape[-1] // 2 :]
-                return torch.cat((-x2, x1), dim=-1)
+    def apply(self, q: Tensor, k: Tensor, positions: Tensor | None = None,
+              *, offset: int | None = None) -> tuple[Tensor, Tensor]:
+        """Apply RoPE to q, k of shape [B, H, T, D] at integer positions [B, T] or sequential offset."""
+        if self.inv_freq.numel() == 0 or q.shape[2] == 0 or (positions is not None and positions.numel() == 0):
+            return q, k
+        cos, sin = self._cos_sin(positions, q.shape[2], q.device, offset)
+        rdim = self.rotary_dim
 
-            qf, kf = q.float(), k.float()
-            q_out = (qf * cos) + (_rotate_half(qf) * sin)
-            k_out = (kf * cos) + (_rotate_half(kf) * sin)
-            return q_out.to(q.dtype), k_out.to(k.dtype)
+        if self.layout in ("half", "half_zerotail"):
+            half = rdim // 2
 
-        qf, kf = q.float(), k.float()
-        cos = freqs.cos().unsqueeze(1)
-        sin = freqs.sin().unsqueeze(1)
+            def _rotate_half_part(x: Tensor) -> Tensor:
+                if rdim < self.head_dim:
+                    x_rot = x[..., :rdim].float()
+                    x1, x2 = x_rot[..., :half], x_rot[..., half:]
+                    rotated = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).to(x.dtype)
+                    return torch.cat((rotated, x[..., rdim:]), dim=-1)
+                xf = x.float()
+                x1, x2 = xf[..., :half], xf[..., half:]
+                return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).to(x.dtype)
 
-        def _rotate_interleaved(x: Tensor, out_dtype: torch.dtype) -> Tensor:
-            x_rot = x[..., : self.rotary_dim]
-            x_pass = x[..., self.rotary_dim :]
-            x1, x2 = x_rot[..., 0::2], x_rot[..., 1::2]
-            rotated = torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2)
-            res = torch.cat((rotated, x_pass), dim=-1) if x_pass.shape[-1] else rotated
-            return res.to(out_dtype)
+            return _rotate_half_part(q), _rotate_half_part(k)
 
-        return _rotate_interleaved(qf, q.dtype), _rotate_interleaved(kf, k.dtype)
+        def _rotate_interleaved(x: Tensor) -> Tensor:
+            if rdim < self.head_dim:
+                x_rot = x[..., :rdim].float()
+                x1, x2 = x_rot[..., 0::2], x_rot[..., 1::2]
+                rotated = torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2).to(x.dtype)
+                return torch.cat((rotated, x[..., rdim:]), dim=-1)
+            xf = x.float()
+            x1, x2 = xf[..., 0::2], xf[..., 1::2]
+            return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2).to(x.dtype)
+
+        return _rotate_interleaved(q), _rotate_interleaved(k)
 
 
 class AttentionLayer(nn.Module):
@@ -178,14 +231,20 @@ class AttentionLayer(nn.Module):
         self.gate_proj = nn.Linear(cfg.d_model, cfg.num_heads, bias=cfg.bias) if cfg.head_gate else None
         self.rope = RotaryEmbedding(cfg.head_dim, cfg.rope_theta, cfg.partial_rotary_factor, cfg.rope_layout)
         self._stream_owner = uuid4().hex
+        self._qkv_cache: tuple | None = None
         self.last_aux = 0.0
 
     def _stream_stamp(self):
         tensors = [self.q_proj.weight, self.k_proj.weight, self.v_proj.weight, self.o_proj.weight]
+        for proj in (self.q_proj, self.k_proj, self.v_proj, self.o_proj):
+            if proj.bias is not None:
+                tensors.append(proj.bias)
         if self.q_norm is not None:
             tensors.extend((self.q_norm, self.k_norm))
         if self.gate_proj is not None:
             tensors.append(self.gate_proj.weight)
+            if self.gate_proj.bias is not None:
+                tensors.append(self.gate_proj.bias)
         versions = tuple(tensor_stamp(t) for t in tensors)
         config = tuple(sorted(vars(self.cfg).items()))
         return config, versions
@@ -218,6 +277,7 @@ class AttentionLayer(nn.Module):
         count = torch.zeros(batch, device=device, dtype=torch.long)
         state = AttentionState(k_cache=k_cache, v_cache=v_cache, count=count)
         state._has_left_pad = False
+        state._uniform_pos = 0
         self._bind_state(state)
         return state
 
@@ -228,37 +288,156 @@ class AttentionLayer(nn.Module):
         normed = f * torch.rsqrt(f.square().mean(-1, keepdim=True) + self.cfg.norm_eps)
         return normed.to(x.dtype) * weight.to(x.dtype)
 
+    def _qkv_proj(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+        c = self.cfg
+        q_dim = c.num_heads * c.head_dim
+        kv_dim = c.num_kv_heads * c.head_dim
+        if (
+            not torch.is_grad_enabled()
+            and not torch.jit.is_tracing()
+            and not torch.onnx.is_in_onnx_export()
+        ):
+            weights = (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight)
+            biases = (self.q_proj.bias, self.k_proj.bias, self.v_proj.bias)
+            has_bias = biases[0] is not None
+            tensors = (*weights, *biases) if has_bias else weights
+            if not any(t.is_inference() for t in tensors):
+                key = tuple((t.data_ptr(), t._version, t.dtype, t.device) for t in tensors)
+                cached = self._qkv_cache
+                if cached is not None and cached[0] == key:
+                    w_qkv, b_qkv = cached[1], cached[2]
+                else:
+                    with torch.inference_mode(False), torch.no_grad():
+                        w_qkv = torch.cat(weights, dim=0)
+                        b_qkv = torch.cat(biases, dim=0) if has_bias else None
+                    self._qkv_cache = (key, w_qkv, b_qkv)
+                qkv = F.linear(x, w_qkv, b_qkv)
+                q, k, v = qkv.split((q_dim, kv_dim, kv_dim), dim=-1)
+                return (
+                    q.unflatten(-1, (c.num_heads, c.head_dim)).transpose(1, 2),
+                    k.unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2),
+                    v.unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2),
+                )
+        q = self.q_proj(x).unflatten(-1, (c.num_heads, c.head_dim)).transpose(1, 2)
+        k = self.k_proj(x).unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2)
+        v = self.v_proj(x).unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2)
+        return q, k, v
+
     @staticmethod
     def _expand_kv(k: Tensor, v: Tensor, groups: int) -> tuple[Tensor, Tensor]:
         if groups == 1:
             return k, v
-        b, nkv, length, head_dim = k.shape
         return (
-            k.unsqueeze(2).expand(b, nkv, groups, length, head_dim).reshape(b, nkv * groups, length, head_dim),
-            v.unsqueeze(2).expand(b, nkv, groups, length, head_dim).reshape(b, nkv * groups, length, head_dim),
+            k.unsqueeze(2).expand(-1, -1, groups, -1, -1).flatten(1, 2),
+            v.unsqueeze(2).expand(-1, -1, groups, -1, -1).flatten(1, 2),
         )
 
-    def _span(self, x: Tensor, state: AttentionState, valid_batch: Tensor | None) -> Tensor:
+    @staticmethod
+    def _sdpa(
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        groups: int,
+        *,
+        attn_mask: Tensor | None = None,
+        is_causal: bool = False,
+    ) -> Tensor:
+        if groups == 1:
+            return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=is_causal)
+        if torch.jit.is_tracing() or torch.onnx.is_in_onnx_export():
+            k_exp, v_exp = AttentionLayer._expand_kv(k, v, groups)
+            return F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=attn_mask, is_causal=is_causal)
+        # Zero-copy 4D GQA broadcast: keeps Memory-Efficient & Flash SDPA active without groups-x KV copy.
+        B, H, Tq, D = q.shape
+        KV = k.shape[1]
+        Tk = k.shape[2]
+        qv = q.reshape(B * KV, groups, Tq, D)
+        kv = k.reshape(B * KV, 1, Tk, D).expand(B * KV, groups, Tk, D)
+        vv = v.reshape(B * KV, 1, Tk, D).expand(B * KV, groups, Tk, D)
+        if attn_mask is not None and attn_mask.ndim == 4 and attn_mask.shape[0] > 1:
+            attn_mask = attn_mask.repeat_interleave(KV, dim=0)
+        out = F.scaled_dot_product_attention(qv, kv, vv, attn_mask=attn_mask, is_causal=is_causal)
+        return out.reshape(B, H, Tq, D)
+
+    @classmethod
+    def _swa_batched(cls, q: Tensor, k_all: Tensor, v_all: Tensor, w: int, past_len: int, groups: int) -> Tensor:
+        """O(T * W) batched sliding-window SDPA using unfold views and a single shared band mask."""
+        B, H, T, D = q.shape
+        KV = k_all.shape[1]
+        C = max(w, 64)
+        chunks: list[Tensor] = []
+        if past_len < w - 1:
+            c0 = min(T, C)
+            k_hi0 = past_len + c0
+            if past_len == 0 and c0 <= w:
+                o0 = cls._sdpa(q[:, :, :c0], k_all[:, :, :k_hi0], v_all[:, :, :k_hi0], groups, is_causal=True)
+            else:
+                qp = torch.arange(past_len, past_len + c0, device=q.device).unsqueeze(1)
+                kp = torch.arange(0, k_hi0, device=q.device).unsqueeze(0)
+                m0 = ((kp <= qp) & ((qp - kp) < w)).unsqueeze(0).unsqueeze(0)
+                o0 = cls._sdpa(q[:, :, :c0], k_all[:, :, :k_hi0], v_all[:, :, :k_hi0], groups, attn_mask=m0)
+            chunks.append(o0)
+            rem_start = c0
+        else:
+            rem_start = 0
+
+        rem_len = T - rem_start
+        n_full = rem_len // C
+        if n_full > 0:
+            win_len = C + w - 1
+            qp = torch.arange(w - 1, w - 1 + C, device=q.device).unsqueeze(1)
+            kp = torch.arange(win_len, device=q.device).unsqueeze(0)
+            mb = ((kp <= qp) & ((qp - kp) < w)).unsqueeze(0).unsqueeze(0)
+            max_batch_chunks = max(1, 256 // max(1, B))
+            for chunk_off in range(0, n_full, max_batch_chunks):
+                nc = min(max_batch_chunks, n_full - chunk_off)
+                seg_start = rem_start + chunk_off * C
+                seg_end = seg_start + nc * C
+                k_lo = past_len + seg_start - (w - 1)
+                k_hi = past_len + seg_end
+                k_sub = k_all[:, :, k_lo:k_hi]
+                v_sub = v_all[:, :, k_lo:k_hi]
+                k_w = k_sub.unfold(2, win_len, C).permute(0, 2, 1, 4, 3).reshape(B * nc, KV, win_len, D)
+                v_w = v_sub.unfold(2, win_len, C).permute(0, 2, 1, 4, 3).reshape(B * nc, KV, win_len, D)
+                q_w = q[:, :, seg_start:seg_end].reshape(B, H, nc, C, D).permute(0, 2, 1, 3, 4).reshape(B * nc, H, C, D)
+                o_w = cls._sdpa(q_w, k_w, v_w, groups, attn_mask=mb)
+                chunks.append(o_w.reshape(B, nc, H, C, D).permute(0, 2, 1, 3, 4).reshape(B, H, nc * C, D))
+            rem_start += n_full * C
+
+        if rem_start < T:
+            k_lo = max(0, past_len + rem_start - (w - 1))
+            k_hi = past_len + T
+            qp = torch.arange(past_len + rem_start, past_len + T, device=q.device).unsqueeze(1)
+            kp = torch.arange(k_lo, k_hi, device=q.device).unsqueeze(0)
+            mt = ((kp <= qp) & ((qp - kp) < w)).unsqueeze(0).unsqueeze(0)
+            chunks.append(cls._sdpa(q[:, :, rem_start:T], k_all[:, :, k_lo:k_hi], v_all[:, :, k_lo:k_hi], groups, attn_mask=mt))
+
+        return chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=2)
+
+    def _span(self, x: Tensor, state: AttentionState, valid_batch: Tensor | None, *, fresh_state: bool = False) -> Tensor:
         c = self.cfg
         B, T, _ = x.shape
-        q = self.q_proj(x).unflatten(-1, (c.num_heads, c.head_dim)).transpose(1, 2)
-        k = self.k_proj(x).unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2)
-        v = self.v_proj(x).unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2)
+        q, k, v = self._qkv_proj(x)
         q = self._rms_head(q, self.q_norm)
         k = self._rms_head(k, self.k_norm)
 
-        rel = torch.arange(T, device=x.device, dtype=torch.long).unsqueeze(0)
-        positions = state.count.unsqueeze(1) + rel
-        q, k = self.rope.apply(q, k, positions)
-
         past_len = state.k_cache.shape[2]
         left_padded = getattr(state, "_has_left_pad", True) and past_len > 0
+        tracing = torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
+        u_pos = getattr(state, "_uniform_pos", None)
+        if not tracing and valid_batch is None and not left_padded and (fresh_state or (is_fast_mode() and u_pos is not None)):
+            q, k = self.rope.apply(q, k, offset=0 if fresh_state else u_pos)
+        else:
+            rel = torch.arange(T, device=x.device, dtype=torch.long).unsqueeze(0)
+            positions = state.count.unsqueeze(1) + rel
+            q, k = self.rope.apply(q, k, positions)
+
         strict = c.strict_checks and not is_fast_mode()
         use_static_buf = (
             not strict
             and valid_batch is None
             and not left_padded
-            and not torch.jit.is_tracing()
+            and not tracing
             and not torch.is_grad_enabled()
         )
         used_static_buf = False
@@ -318,49 +497,40 @@ class AttentionLayer(nn.Module):
             k_all = k_view if k_view.dtype == k.dtype else k_view.to(k.dtype)
             v_all = v_view if v_view.dtype == v.dtype else v_view.to(v.dtype)
             used_static_buf = True
+        elif past_len == 0:
+            k_all, v_all = k, v
         else:
             k_all = torch.cat((state.k_cache.to(k.dtype), k), dim=2)
             v_all = torch.cat((state.v_cache.to(v.dtype), v), dim=2)
         total_len = k_all.shape[2]
 
         groups = c.num_heads // c.num_kv_heads
-        k_exp, v_exp = self._expand_kv(k_all, v_all, groups)
 
         if c.window_size is None and past_len == 0 and valid_batch is None:
-            attn = F.scaled_dot_product_attention(
-                q, k_exp, v_exp, attn_mask=None, is_causal=True,
-            )
+            attn = self._sdpa(q, k_all, v_all, groups, attn_mask=None, is_causal=True)
         elif (
             T == 1
-            and not torch.jit.is_tracing()
+            and not tracing
             and valid_batch is None
             and not left_padded
             and (c.window_size is None or total_len <= c.window_size)
         ):
-            attn = F.scaled_dot_product_attention(
-                q, k_exp, v_exp, attn_mask=None, is_causal=False,
-            )
+            attn = self._sdpa(q, k_all, v_all, groups, attn_mask=None, is_causal=False)
         elif c.window_size == 1 and valid_batch is None:
-            _, v_cur = self._expand_kv(k, v, groups)
-            attn = v_cur
-        elif c.window_size is not None and valid_batch is None and not left_padded and not torch.jit.is_tracing() and T > max(c.window_size, 256):
-            # O(T * W) chunked sliding-window attention without materializing [1, 1, T, total_len].
-            w = c.window_size
-            q_chunk = max(w, 256)
+            _, attn = self._expand_kv(k, v, groups)
+        elif c.window_size is not None and valid_batch is None and not left_padded and not tracing and T > max(c.window_size, 128):
+            attn = self._swa_batched(q, k_all, v_all, c.window_size, past_len, groups)
+        elif c.window_size is None and past_len > 0 and valid_batch is None and not left_padded and not tracing and T > 1 and T * total_len > 2_000_000:
+            # Chunked GQA prefill when past_len > 0 to avoid huge [1, 1, T, total_len] bool masks.
+            q_chunk = 1024
             attn_chunks: list[Tensor] = []
             for start in range(0, T, q_chunk):
                 end = min(start + q_chunk, T)
-                k_lo = max(0, past_len + start - (w - 1))
                 k_hi = past_len + end
                 q_pos = torch.arange(past_len + start, past_len + end, device=x.device).unsqueeze(1)
-                k_pos = torch.arange(k_lo, k_hi, device=x.device).unsqueeze(0)
-                local_mask = ((k_pos <= q_pos) & ((q_pos - k_pos) < w)).unsqueeze(0).unsqueeze(0)
-                attn_chunks.append(
-                    F.scaled_dot_product_attention(
-                        q[:, :, start:end], k_exp[:, :, k_lo:k_hi], v_exp[:, :, k_lo:k_hi],
-                        attn_mask=local_mask,
-                    )
-                )
+                k_pos = torch.arange(k_hi, device=x.device).unsqueeze(0)
+                local_mask = (k_pos <= q_pos).unsqueeze(0).unsqueeze(0)
+                attn_chunks.append(self._sdpa(q[:, :, start:end], k_all[:, :, :k_hi], v_all[:, :, :k_hi], groups, attn_mask=local_mask))
             attn = torch.cat(attn_chunks, dim=2)
         else:
             q_pos = torch.arange(past_len, past_len + T, device=x.device).unsqueeze(1)
@@ -375,9 +545,7 @@ class AttentionLayer(nn.Module):
                 if valid_batch is not None:
                     diag = (k_pos == q_pos).view(1, T, total_len) & (~valid_batch.view(B, 1, 1))
                     allowed = allowed | diag
-            attn = F.scaled_dot_product_attention(
-                q, k_exp, v_exp, attn_mask=allowed.unsqueeze(1),
-            )
+            attn = self._sdpa(q, k_all, v_all, groups, attn_mask=allowed.unsqueeze(1))
         if self.gate_proj is not None:
             attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
         out = self.o_proj(attn.transpose(1, 2).flatten(-2))
@@ -391,6 +559,7 @@ class AttentionLayer(nn.Module):
             next_k = buf_k[:, :, next_s:end_all]
             next_v = buf_v[:, :, next_s:end_all]
             state.count = state.count + T
+            state._uniform_pos = (u_pos + T) if u_pos is not None else None
             state.k_cache = next_k
             state.v_cache = next_v
             state._k_buf = buf_k
@@ -430,8 +599,10 @@ class AttentionLayer(nn.Module):
                 next_v = torch.where(valid_batch[:, None, None, None], next_v, old_v)
                 state._has_left_pad = True
             state.count = state.count + T * valid_batch.to(state.count.dtype)
+            state._uniform_pos = None
         else:
             state.count = state.count + T
+            state._uniform_pos = (u_pos + T) if (u_pos is not None and not left_padded) else None
 
         state.k_cache = next_k.to(state.k_cache.dtype)
         state.v_cache = next_v.to(state.v_cache.dtype)
@@ -488,11 +659,13 @@ class AttentionLayer(nn.Module):
                 out = self._masked_full_forward(x, state, valid_mask)
                 outputs.append(out)
             else:
+                fresh = not supplied
                 for left, right, valid_batch, any_valid in mask_spans(valid_mask, T):
                     if not any_valid:
                         outputs.append(x.new_zeros((B, right - left, c.d_model)))
                         continue
-                    outputs.append(self._span(x[:, left:right], state, valid_batch))
+                    outputs.append(self._span(x[:, left:right], state, valid_batch, fresh_state=fresh))
+                    fresh = False
             y = torch.cat(outputs, dim=1) if len(outputs) > 1 else outputs[0]
             if order is not None:
                 y = gather_time(y, order.argsort(dim=1))
@@ -507,9 +680,7 @@ class AttentionLayer(nn.Module):
         """Exact heterogeneous-length masked full GQA step preserving per-row invariance."""
         c = self.cfg
         B, T, _ = x.shape
-        q = self.q_proj(x).unflatten(-1, (c.num_heads, c.head_dim)).transpose(1, 2)
-        k = self.k_proj(x).unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2)
-        v = self.v_proj(x).unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2)
+        q, k, v = self._qkv_proj(x)
         q = self._rms_head(q, self.q_norm)
         k = self._rms_head(k, self.k_norm)
 
@@ -538,8 +709,7 @@ class AttentionLayer(nn.Module):
         diag_fallback = (k_pos == q_pos).unsqueeze(0) & (~valid_mask.unsqueeze(-1))
         mask = ((causal & key_valid) | diag_fallback).unsqueeze(1)  # [B, 1, T, total_len]
 
-        k_exp, v_exp = self._expand_kv(k_all, v_all, groups)
-        attn = F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=mask)
+        attn = self._sdpa(q, k_all, v_all, groups, attn_mask=mask)
         if self.gate_proj is not None:
             attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
         out = self.o_proj(attn.transpose(1, 2).flatten(-2))
@@ -581,6 +751,9 @@ class AttentionLayer(nn.Module):
             state.v_cache = packed_v[:, :, :max_len].to(state.v_cache.dtype)
             state._has_left_pad = min_len < max_len
         state.count = new_counts
+        state._uniform_pos = None
+        state._k_buf = None
+        state._v_buf = None
         return out
 
 
@@ -611,11 +784,14 @@ class LocalLayer(nn.Module):
         return (self.cfg.lags - 1) if self.cfg.include_current else self.cfg.lags
 
     def _stream_stamp(self):
-        tensors = (
-            (self.in_proj.weight, self.taps, self.out_proj.weight)
-            if self.cfg.gated
-            else (self.reduce.weight, self.taps, self.expand.weight)
-        )
+        if self.cfg.gated:
+            mods = (self.in_proj, self.out_proj)
+        else:
+            mods = (self.reduce, self.expand)
+        tensors = [mods[0].weight, self.taps, mods[1].weight]
+        for m in mods:
+            if m.bias is not None:
+                tensors.append(m.bias)
         return tuple(sorted(vars(self.cfg).items())), tuple(tensor_stamp(t) for t in tensors)
 
     def _bind_state(self, state: LocalState):

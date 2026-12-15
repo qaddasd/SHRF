@@ -20,6 +20,7 @@ from .decoder import (
     SHRFDecoder,
     chunked_cross_entropy,
     omega_v2_defaults,
+    omega_v3_defaults,
     resolve_layer_types,
 )
 from .delta import SHRFDeltaConfig
@@ -70,6 +71,7 @@ class SHRFUniversalConfig:
     sliding_partial_rotary_factor: float | None = None
     qk_norm: bool = False
     head_gate: bool = False
+    attention_bias: bool = False
     sandwich_norm: bool = False
     local_lags: int = 3
     local_rank: int = 32
@@ -113,6 +115,7 @@ class SHRFUniversalConfig:
             rope_layout=self.rope_layout,
             qk_norm=self.qk_norm,
             head_gate=self.head_gate,
+            bias=self.attention_bias,
             norm_eps=self.rms_norm_eps,
         )
         swa_cfg = AttentionConfig(
@@ -130,6 +133,7 @@ class SHRFUniversalConfig:
             rope_layout=self.rope_layout,
             qk_norm=self.qk_norm,
             head_gate=self.head_gate,
+            bias=self.attention_bias,
             norm_eps=self.rms_norm_eps,
         )
         local_cfg = LocalConfig(
@@ -138,12 +142,16 @@ class SHRFUniversalConfig:
             rank=self.local_rank,
             include_current=self.conv_include_current,
         )
-        is_v2_preset = (
-            isinstance(self.layer_types, str)
-            and self.layer_types.lower() in ("omega_v2", "foundation", "universal")
+        lt_lower = self.layer_types.lower() if isinstance(self.layer_types, str) else ""
+        is_v2_preset = lt_lower in ("omega_v2", "foundation", "universal")
+        is_v3_preset = lt_lower == "omega_v3"
+        preset_defaults = (
+            omega_v3_defaults(self.hidden_size)
+            if is_v3_preset
+            else (omega_v2_defaults(self.hidden_size) if is_v2_preset else {})
         )
         merged_delta_dict = {
-            **(omega_v2_defaults(self.hidden_size) if is_v2_preset else {}),
+            **preset_defaults,
             **{k: v for k, v in self.delta_config.items() if k not in ("d_model", "chunk_size")},
         }
         delta_cfg = (
@@ -187,8 +195,7 @@ class SHRFUniversalConfig:
                 episodic_revisions=self.episodic_revisions,
                 layer_types=(
                     self.layer_types
-                    if isinstance(self.layer_types, str)
-                    and self.layer_types.lower() in ("omega_v2", "foundation", "universal")
+                    if (is_v2_preset or is_v3_preset)
                     else layers_resolved
                 ),
                 tie_word_embeddings=self.tie_word_embeddings,
@@ -212,15 +219,12 @@ class SHRFUniversalConfig:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
-        is_v2_preset = (
-            isinstance(self.layer_types, str)
-            and self.layer_types.lower() in ("omega_v2", "foundation", "universal")
-        )
-        if is_v2_preset:
-            v2_defs = omega_v2_defaults(self.hidden_size)
-            v2_defs["decay_bias_range"] = list(v2_defs["decay_bias_range"])
+        lt_lower = self.layer_types.lower() if isinstance(self.layer_types, str) else ""
+        if lt_lower in ("omega_v2", "foundation", "universal", "omega_v3"):
+            defs = omega_v3_defaults(self.hidden_size) if lt_lower == "omega_v3" else omega_v2_defaults(self.hidden_size)
+            defs["decay_bias_range"] = list(defs["decay_bias_range"])
             data["delta_config"] = {
-                **v2_defs,
+                **defs,
                 **{k: v for k, v in self.delta_config.items() if k not in ("d_model", "chunk_size")},
             }
         data["layer_types"] = list(self.resolved_layer_types())
@@ -290,7 +294,7 @@ class SHRFForCausalLM(nn.Module):
             shift_h = hidden[:, :-1]
             shift_labels = labels[:, 1:]
             if valid_mask is not None:
-                shift_labels = shift_labels.masked_fill(~valid_mask[:, 1:], -100)
+                shift_labels = shift_labels.masked_fill(~(valid_mask[:, :-1] & valid_mask[:, 1:]), -100)
             loss = chunked_cross_entropy(
                 self.model.final(shift_h),
                 self.model._output_weight(),
@@ -353,6 +357,7 @@ class SHRFForCausalLM(nn.Module):
             out[:, :prompt_len] = input_ids
             written = 0
             finished = torch.zeros(batch, dtype=torch.bool, device=input_ids.device)
+            any_finished = False
             pad_id = 0 if self.config.pad_token_id is None else int(self.config.pad_token_id)
 
             for step_idx in range(max_new_tokens):
@@ -373,17 +378,25 @@ class SHRFForCausalLM(nn.Module):
                     if step_idx + 1 < max_new_tokens:
                         logits, _, _ = self.model(next_tok, cache, return_last_logits=True)
                 else:
-                    next_tok = torch.where(finished[:, None], torch.full_like(next_tok, pad_id), next_tok)
+                    if any_finished:
+                        next_tok = torch.where(finished[:, None], torch.full_like(next_tok, pad_id), next_tok)
                     out[:, prompt_len + step_idx] = next_tok[:, 0]
                     written += 1
                     if eos_set:
+                        hit = torch.zeros_like(finished)
                         for eid in eos_set:
-                            finished = finished | (next_tok[:, 0] == eid)
-                    if eos_set and bool(finished.all()):
-                        break
+                            hit = hit | (next_tok[:, 0] == eid)
+                        if bool(hit.any()):
+                            finished = finished | hit
+                            any_finished = True
+                            if bool(finished.all()):
+                                break
                     if step_idx + 1 < max_new_tokens:
-                        step_mask = (~finished)[:, None]
-                        logits, _, _ = self.model(next_tok, cache, valid_mask=step_mask, return_last_logits=True)
+                        if any_finished:
+                            step_mask = (~finished)[:, None]
+                            logits, _, _ = self.model(next_tok, cache, valid_mask=step_mask, return_last_logits=True)
+                        else:
+                            logits, _, _ = self.model(next_tok, cache, return_last_logits=True)
         return out[:, : prompt_len + written]
 
     def save_pretrained(self, save_directory: str | Path, *, use_safetensors: bool = True) -> Path:
