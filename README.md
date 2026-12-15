@@ -73,9 +73,9 @@ With `dual_hash_routing = True`, slots are partitioned into two independently sa
 
 ### 2.4 Hybrid-v3 Layer Schedule
 
-$$
+```math
 \mathrm{layer\_types}(\texttt{"hybrid\_v3"}, L) = \bigl(\texttt{omega\_v3},\; \texttt{omega\_v3},\; \texttt{omega\_v3},\; \texttt{gqa}\bigr)^{\times \lceil L/4 \rceil}_{1:L}
-$$
+```
 
 ---
 
