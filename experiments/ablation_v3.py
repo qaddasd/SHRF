@@ -33,6 +33,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from shrf._stream import fast_mode  # noqa: E402
+from shrf.decoder import omega_v3_defaults, resolve_layer_types  # noqa: E402
 from shrf.delta import SHRFDeltaLayer, _topk_softmax  # noqa: E402
 from shrf.hf import SHRFForCausalLM, SHRFUniversalConfig  # noqa: E402
 from shrf.integration import optimizer_param_groups  # noqa: E402
@@ -111,48 +112,19 @@ def omega_v2_delta_config(width: int) -> dict[str, Any]:
 
 
 def omega_v3_delta_config(width: int) -> dict[str, Any]:
-    """Explicit upgraded SHRF-Omega v3 configuration (beta_scale=2.0, write_lag=0, prior_surprise)."""
-    if width >= 256:
-        r_k, d_v = 64, 64
-    elif width >= 128:
-        r_k, d_v = 32, 32
-    elif width >= 64:
-        r_k, d_v = 16, 16
-    else:
-        r_k = max(4, (width // 2) - ((width // 2) % 2))
-        d_v = max(4, width // 2)
+    """Upgraded SHRF-Omega v3 configuration backed by merged ``omega_v3_defaults``."""
     return {
-        "sem_heads": max(2, width // 128),
-        "assoc_heads": 2,
-        "assoc_slots": 4,
-        "assoc_top_k": 2,
-        "r_key": r_k,
-        "d_value": d_v,
-        "write_lag": 0,
-        "beta_scale": 2.0,
-        "prior_surprise": True,
-        "use_rope": True,
-        "surprise_gate": True,
-        "use_short_conv": True,
-        "use_output_norm": True,
-        "use_output_gate": True,
-        "assoc_decay": False,
-        "decay_bias_range": (-2.0, 5.5),
+        **omega_v3_defaults(width),
         "load_balance_weight": 0.01,
         "route_tau": 0.1,
     }
 
 
 def hybrid_layer_types(num_layers: int) -> list[str]:
-    """Return 3:1 hybrid layout (3 Omega blocks per 1 GQA block; last layer GQA if < 4)."""
+    """Return 3:1 hybrid layout via merged ``resolve_layer_types('hybrid_v3', ...)``."""
     if num_layers < 1:
         raise ValueError("num_layers must be positive")
-    if num_layers == 1:
-        return ["omega"]
-    return [
-        "gqa" if (i + 1) % 4 == 0 or (num_layers < 4 and i == num_layers - 1) else "omega"
-        for i in range(num_layers)
-    ]
+    return list(resolve_layer_types("hybrid_v3", num_layers))
 
 
 def _attention_heads_for_width(width: int) -> tuple[int, int]:
@@ -208,14 +180,14 @@ def build_model_config(
         )
     if arch == "omega_v3":
         return SHRFUniversalConfig(
-            layer_types="omega",
-            delta_config=omega_v3_delta_config(width),
+            layer_types="omega_v3",
+            delta_config={"load_balance_weight": 0.01, "route_tau": 0.1},
             **common,
         )
     if arch == "hybrid_v3":
         return SHRFUniversalConfig(
-            layer_types=hybrid_layer_types(layers),
-            delta_config=omega_v3_delta_config(width),
+            layer_types="hybrid_v3",
+            delta_config={"load_balance_weight": 0.01, "route_tau": 0.1},
             **common,
         )
     raise ValueError(f"Unknown architecture {arch!r}; expected one of {ARCHITECTURES}")
