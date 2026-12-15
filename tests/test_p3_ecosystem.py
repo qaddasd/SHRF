@@ -11,8 +11,13 @@ import numpy as np
 import pytest
 import torch
 
-from shrf import SHRFDeltaConfig, SHRFDeltaLayer, SHRFForCausalLM, SHRFUniversalConfig, export_gguf, read_gguf
-from shrf.export import dequantize_q8_0_gguf, quantize_q8_0_gguf
+from shrf import (
+    SHRFDeltaConfig,
+    SHRFDeltaLayer,
+    SHRFForCausalLM,
+    SHRFUniversalConfig,
+    read_gguf,
+)
 
 
 class _OmegaConfigCTypes(ctypes.Structure):
@@ -282,43 +287,43 @@ def test_p3_train_100m_streaming_shards_and_resume(tmp_path):
             fh.write(json.dumps(r) + "\n")
 
     out_dir = tmp_path / "run_out"
-    base_args = dict(
-        corpus=corpus_dir,
-        output=out_dir,
-        steps=2,
-        microbatch=2,
-        accumulate=1,
-        seed=7,
-        width=16,
-        layers=1,
-        mlp_hidden=32,
-        eval_examples=1,
-        save_every=2,
-        log_every=1,
-        gsm_generation_examples=0,
-        train_last_blocks=0,
-        parameter_budget=10_000_000,
-        chart_generation_examples=1,
-        lr=1e-3,
-        lr_schedule="constant",
-        warmup_steps=0,
-        min_lr_scale=0.0,
-        gsm_sampling_weight=None,
-        direct_eval=False,
-        vision=False,
-        benchmark_external=False,
-        smoke=False,
-        memory_mode="omega",
-        export_fp32=True,
-        fp32=True,
-        bf16=False,
-        resume=False,
-        parent=None,
-        widen_ffn=False,
-        device="cpu",
-        streaming=True,
-        stream_buffer=4,
-    )
+    base_args = {
+        "corpus": corpus_dir,
+        "output": out_dir,
+        "steps": 2,
+        "microbatch": 2,
+        "accumulate": 1,
+        "seed": 7,
+        "width": 16,
+        "layers": 1,
+        "mlp_hidden": 32,
+        "eval_examples": 1,
+        "save_every": 2,
+        "log_every": 1,
+        "gsm_generation_examples": 0,
+        "train_last_blocks": 0,
+        "parameter_budget": 10_000_000,
+        "chart_generation_examples": 1,
+        "lr": 1e-3,
+        "lr_schedule": "constant",
+        "warmup_steps": 0,
+        "min_lr_scale": 0.0,
+        "gsm_sampling_weight": None,
+        "direct_eval": False,
+        "vision": False,
+        "benchmark_external": False,
+        "smoke": False,
+        "memory_mode": "omega",
+        "export_fp32": True,
+        "fp32": True,
+        "bf16": False,
+        "resume": False,
+        "parent": None,
+        "widen_ffn": False,
+        "device": "cpu",
+        "streaming": True,
+        "stream_buffer": 4,
+    }
     train_100m.train(Namespace(**base_args))
     assert (out_dir / "model.pt").is_file()
     assert (out_dir / "training.pt").is_file()
@@ -333,6 +338,7 @@ def test_p3_train_100m_streaming_shards_and_resume(tmp_path):
 
 def _ddp_worker(rank: int, world_size: int, port: int, corpus_dir_str: str, out_dir_str: str):
     import os
+
     import experiments.train_100m as train_100m
 
     os.environ["MASTER_ADDR"] = "127.0.0.1"

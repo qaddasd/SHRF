@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from experiments.ablation_v3 import (
+    ADVERSARIAL_VARIANTS,
     ARCHITECTURES,
     BENCHMARKS,
     CODE_EOS,
@@ -20,6 +21,7 @@ from experiments.ablation_v3 import (
     COPY_QUERY,
     COPY_VAL_OFFSET,
     COPY_VAL_VOCAB,
+    CORE_BENCHMARKS,
     NIAH_KEY_OFFSET,
     NIAH_KEY_VOCAB,
     NIAH_NOISE_OFFSET,
@@ -34,7 +36,13 @@ from experiments.ablation_v3 import (
     ST_TASK_MOD2,
     ST_TASK_MOD4,
     StdlibCodeCorpus,
+    _build_adversarial_layer_config,
+    _encode_kv_inputs,
+    _layer_route_probs,
     build_model_config,
+    compute_slot_load_balance_metrics,
+    detect_randomized_routing_support,
+    format_adversarial_collision_table,
     format_comparison_table,
     generate_multi_niah_batch,
     generate_phonebook_copy_batch,
@@ -43,7 +51,9 @@ from experiments.ablation_v3 import (
     main,
     match_intermediate_sizes,
     measure_router_entropy,
+    probe_adversarial_keys,
     run_ablation_suite,
+    run_adversarial_collision,
 )
 from shrf.delta import SHRFDeltaLayer
 from shrf.hf import SHRFForCausalLM
@@ -297,6 +307,232 @@ def test_router_entropy_diagnostic_uniform_collapsed_and_gqa():
     assert stats_hyb is not None and len(stats_hyb["per_layer"]) == 1
 
 
+def test_adversarial_key_probing_hot1_and_hot2_clusters():
+    torch.manual_seed(71)
+    for ah, anchors_shape in ((1, (8, 16)), (2, (2, 8, 16))):
+        anchors = torch.nn.functional.normalize(torch.randn(anchors_shape), dim=-1)
+        bias = torch.zeros(anchors_shape[:-1])
+        for hot_slots in (1, 2):
+            rng1 = torch.Generator().manual_seed(2026 + hot_slots)
+            rng2 = torch.Generator().manual_seed(2026 + hot_slots)
+            keys1, meta1 = probe_adversarial_keys(
+                anchors, num_keys=24, hot_slots=hot_slots, route_bias=bias, rng=rng1,
+            )
+            keys2, _ = probe_adversarial_keys(
+                anchors, num_keys=24, hot_slots=hot_slots, route_bias=bias, rng=rng2,
+            )
+            # Exact determinism given rng
+            assert torch.equal(keys1, keys2)
+            assert keys1.shape == (24, ah, 16)
+            # Unit-norm distinct keys
+            norms = keys1.norm(dim=-1)
+            torch.testing.assert_close(norms, torch.ones_like(norms), atol=1e-5, rtol=1e-5)
+            assert meta1["det_target_hit_rate"] == pytest.approx(1.0)
+            assert meta1["max_abs_key_cos"] <= 0.95 + 1e-6
+            assert meta1["mean_abs_key_cos"] < 0.75
+
+            # Verify every probed key actually maps into the deterministic hot slot(s)
+            anc_3d = anchors.unsqueeze(0) if anchors.ndim == 2 else anchors
+            for a in range(ah):
+                sc = keys1[:, a] @ anc_3d[a].T
+                if hot_slots == 1:
+                    assert (sc.argmax(dim=-1) == 0).all()
+                else:
+                    t2 = sc.topk(2, dim=-1).indices
+                    assert ((t2[:, 0] < 2) & (t2[:, 1] < 2)).all()
+
+
+def test_slot_load_balance_metrics_extremes():
+    B, K, ah, J = 3, 32, 2, 8
+
+    # 1. Total collapse onto slot 0
+    collapsed = torch.zeros((B, K, ah, J), dtype=torch.float32)
+    collapsed[..., 0] = 1.0
+    m_col = compute_slot_load_balance_metrics(collapsed)
+    assert m_col["imbalance_ratio"] == pytest.approx(float(J), abs=1e-5)
+    assert m_col["primary_imbalance_ratio"] == pytest.approx(float(J), abs=1e-5)
+    assert m_col["routing_entropy"] == pytest.approx(0.0, abs=1e-5)
+    assert m_col["collision_rate"] == pytest.approx(1.0, abs=1e-5)
+    assert m_col["active_slots"] == pytest.approx(1.0, abs=1e-5)
+    assert m_col["dead_slot_frac"] == pytest.approx((J - 1) / J, abs=1e-5)
+    assert m_col["max_slot_share"] == pytest.approx(1.0, abs=1e-5)
+
+    # 2. Perfectly uniform slot assignment (4 keys per slot, 1/J soft mass)
+    uniform = torch.full((B, K, ah, J), 1.0 / J, dtype=torch.float32)
+    # Break argmax ties cleanly so each slot gets exactly K // J primary keys
+    for k_idx in range(K):
+        slot = k_idx % J
+        uniform[:, k_idx, :, :] = 0.05 / (J - 1)
+        uniform[:, k_idx, :, slot] = 0.95
+    m_uni = compute_slot_load_balance_metrics(uniform)
+    assert m_uni["imbalance_ratio"] == pytest.approx(1.0, abs=1e-4)
+    assert m_uni["primary_imbalance_ratio"] == pytest.approx(1.0, abs=1e-5)
+    assert m_uni["routing_entropy"] == pytest.approx(1.0, abs=1e-4)
+    assert m_uni["dead_slot_frac"] == pytest.approx(0.0, abs=1e-5)
+    assert m_uni["active_slots"] == pytest.approx(float(J), abs=1e-5)
+    # Exact pairwise collision for 4 keys in each of 8 slots: 8 * 4 * 3 / (32 * 31) = 3 / 31
+    assert m_uni["collision_rate"] == pytest.approx(3.0 / 31.0, abs=1e-5)
+
+    # 3. 2-hot-slot top-2 collapse (only slots {0, 1} used with 50/50 split)
+    hot2 = torch.zeros((B, K, ah, J), dtype=torch.float32)
+    hot2[:, 0::2, :, 0] = 0.7
+    hot2[:, 0::2, :, 1] = 0.3
+    hot2[:, 1::2, :, 0] = 0.3
+    hot2[:, 1::2, :, 1] = 0.7
+    m_h2 = compute_slot_load_balance_metrics(hot2)
+    assert m_h2["imbalance_ratio"] == pytest.approx(J / 2.0, abs=1e-5)
+    assert m_h2["routing_entropy"] == pytest.approx(math.log(2.0) / math.log(J), abs=1e-5)
+    assert m_h2["top2_pair_collision_rate"] == pytest.approx(1.0, abs=1e-5)
+    assert m_h2["active_slots"] == pytest.approx(2.0, abs=1e-5)
+
+
+def test_adversarial_collision_kv_projection_and_benchmark_e():
+    torch.manual_seed(83)
+    cfg = _build_adversarial_layer_config(
+        "omega_v3",
+        width=64,
+        d_model=64,
+        assoc_slots=8,
+        assoc_top_k=2,
+        assoc_gate_bias=0.4,
+        chunk_size=128,
+        seed=83,
+    )
+    layer = SHRFDeltaLayer(cfg).eval()
+    keys = torch.nn.functional.normalize(torch.randn(16, cfg.assoc_heads, cfg.r_key), dim=-1)
+    vals = torch.nn.functional.normalize(torch.randn(16, cfg.assoc_heads, cfg.d_value), dim=-1)
+    x, _, diag = _encode_kv_inputs(layer, keys, vals)
+    assert x.shape == (16, cfg.d_model)
+    assert diag["max_key_proj_err"] < 1e-5
+    assert diag["max_val_proj_err"] < 1e-5
+
+    res = run_adversarial_collision(
+        ADVERSARIAL_VARIANTS,
+        width=64,
+        assoc_slots=8,
+        assoc_top_k=2,
+        num_keys=48,
+        num_overwrites=16,
+        n_streams=8,
+        n_trials=2,
+        seed=42,
+        device="cpu",
+    )
+    assert "adversarial_collision" in BENCHMARKS
+    assert set(res["models"].keys()) == set(ADVERSARIAL_VARIANTS)
+    assert res["probe_diagnostics"]["hot1_cluster"]["det_target_hit_rate"] == pytest.approx(1.0)
+    assert res["probe_diagnostics"]["hot2_cluster"]["det_target_hit_rate"] == pytest.approx(1.0)
+    assert res["probe_diagnostics"]["hot1_cluster"]["max_key_proj_err"] < 1e-5
+    assert res["probe_diagnostics"]["hot1_cluster"]["max_val_proj_err"] < 1e-5
+
+    det = res["models"]["omega_v3"]
+    assert det["status"] == "ok"
+    assert det["collision_rate"] == pytest.approx(1.0, abs=1e-5)
+    assert det["primary_imbalance_ratio"] == pytest.approx(8.0, abs=1e-5)
+    assert det["regimes"]["hot2_cluster"]["top2_pair_collision_rate"] == pytest.approx(1.0, abs=1e-5)
+    assert 0.0 <= det["recall_acc"] <= 1.0
+    assert 0.0 <= det["overwrite_acc"] <= 1.0
+    assert 0.0 <= det["retention_acc"] <= 1.0
+
+    support = detect_randomized_routing_support()
+    if support["randomized_routing"] and support["dual_hash_routing"]:
+        assert res["status"] == "complete"
+        rnd = res["models"]["omega_v3_rand"]
+        dual = res["models"]["omega_v3_dual_rand"]
+        assert rnd["status"] == "ok" and dual["status"] == "ok"
+        # arXiv:2612.15100: salted routing breaks deterministic adversary collision collapse
+        assert rnd["imbalance_ratio"] < det["imbalance_ratio"]
+        assert dual["imbalance_ratio"] < det["imbalance_ratio"]
+        assert rnd["routing_entropy"] > det["routing_entropy"]
+        assert dual["routing_entropy"] > det["routing_entropy"]
+        assert rnd["collision_rate"] < det["collision_rate"]
+        assert dual["collision_rate"] < det["collision_rate"]
+        assert rnd["recall_acc"] > det["recall_acc"]
+        assert dual["recall_acc"] > det["recall_acc"]
+    else:
+        assert res["status"] == "partial"
+        assert res["models"]["omega_v3_rand"]["status"] == "unavailable"
+        assert res["models"]["omega_v3_dual_rand"]["status"] == "unavailable"
+        with pytest.raises(RuntimeError, match="randomized_routing"):
+            build_model_config(
+                "omega_v3_rand", vocab_size=64, width=64, layers=2, intermediate_size=96,
+            )
+
+    tbl = format_adversarial_collision_table({"benchmarks": {"adversarial_collision": res}})
+    for v in ADVERSARIAL_VARIANTS:
+        assert f"`{v}`" in tbl
+
+
+def test_adversarial_collision_postmerge_route_helper_and_table():
+    """Verify _layer_route_probs and table rendering against the #54 compute_route_probs contract."""
+    torch.manual_seed(91)
+    cfg = _build_adversarial_layer_config(
+        "omega_v3",
+        width=64,
+        d_model=64,
+        assoc_slots=8,
+        assoc_top_k=2,
+        assoc_gate_bias=0.4,
+        chunk_size=128,
+        seed=91,
+    )
+    layer = SHRFDeltaLayer(cfg).eval()
+    keys = torch.nn.functional.normalize(torch.randn(2, 12, cfg.assoc_heads, cfg.r_key), dim=-1)
+    det_logits, det_probs = _layer_route_probs(layer, keys, route_salt=None)
+    assert det_logits.shape == (2, 12, cfg.assoc_heads, cfg.assoc_slots)
+    assert det_probs.shape == (2, 12, cfg.assoc_heads, cfg.assoc_slots)
+    torch.testing.assert_close(det_probs.sum(dim=-1), torch.ones((2, 12, cfg.assoc_heads)), atol=1e-5, rtol=1e-5)
+
+    # Verify delegation to layer.compute_route_probs(keys, route_salt=...) when present (post-merge API)
+    captured: dict[str, object] = {}
+
+    def _fake_compute_route_probs(k_in: torch.Tensor, route_salt: torch.Tensor | None = None):
+        captured["shape"] = tuple(k_in.shape)
+        captured["salt"] = route_salt
+        uniform_logits = torch.zeros((*k_in.shape[:-1], cfg.assoc_slots), dtype=torch.float32, device=k_in.device)
+        uniform_probs = torch.full_like(uniform_logits, 1.0 / cfg.assoc_slots)
+        return uniform_logits, uniform_probs
+
+    layer.compute_route_probs = _fake_compute_route_probs  # type: ignore[attr-defined]
+    salt = torch.tensor([111, 222], dtype=torch.int64)
+    logits_r, probs_r = _layer_route_probs(layer, keys, route_salt=salt)
+    assert captured["shape"] == (2, 12, cfg.assoc_heads, cfg.r_key)
+    assert torch.equal(captured["salt"], salt)
+    assert logits_r.shape == (2, 12, cfg.assoc_heads, cfg.assoc_slots)
+    torch.testing.assert_close(probs_r, torch.full_like(probs_r, 1.0 / cfg.assoc_slots))
+
+    # Verify table formatting with all 3 complete variants
+    sample_metrics = {
+        "imbalance_ratio": 1.65,
+        "primary_imbalance_ratio": 1.80,
+        "routing_entropy": 0.96,
+        "collision_rate": 0.14,
+        "top2_pair_collision_rate": 0.05,
+        "recall_acc": 0.94,
+        "overwrite_acc": 0.99,
+        "retention_acc": 0.91,
+        "mean_cosine_sim": 0.87,
+    }
+    fake_report = {
+        "benchmarks": {
+            "adversarial_collision": {
+                "config": {"regimes": ["hot1_cluster", "hot2_cluster"]},
+                "models": {
+                    v: {
+                        "status": "ok",
+                        "regimes": {"hot1_cluster": sample_metrics, "hot2_cluster": sample_metrics},
+                    }
+                    for v in ADVERSARIAL_VARIANTS
+                },
+            }
+        }
+    }
+    table = format_adversarial_collision_table(fake_report)
+    for v in ADVERSARIAL_VARIANTS:
+        assert f"| `{v}` | `hot1_cluster` |" in table
+        assert f"| `{v}` | `hot2_cluster` |" in table
+
+
 def test_ablation_v3_two_step_cpu_smoke(tmp_path: Path):
     out_file = tmp_path / "smoke_ablation.json"
     report = run_ablation_suite(
@@ -321,6 +557,11 @@ def test_ablation_v3_two_step_cpu_smoke(tmp_path: Path):
         state_extrap_len=32,
         eval_batches=2,
         val_chunks=4,
+        adversarial_slots=4,
+        adversarial_streams=4,
+        adversarial_trials=1,
+        adversarial_keys=16,
+        adversarial_overwrites=6,
         output=out_file,
     )
     assert report["status"] == "complete"
@@ -329,8 +570,13 @@ def test_ablation_v3_two_step_cpu_smoke(tmp_path: Path):
     assert loaded["status"] == "complete"
     for bname in BENCHMARKS:
         assert bname in loaded["benchmarks"]
+    for bname in CORE_BENCHMARKS:
         for arch in ARCHITECTURES:
             assert arch in loaded["benchmarks"][bname]["models"]
+    adv_models = loaded["benchmarks"]["adversarial_collision"]["models"]
+    for v in ADVERSARIAL_VARIANTS:
+        assert v in adv_models
+    assert adv_models["omega_v3"]["status"] == "ok"
 
     code_models = loaded["benchmarks"]["code_lm"]["models"]
     assert code_models["gqa"]["router_entropy"] is None
@@ -344,14 +590,17 @@ def test_ablation_v3_two_step_cpu_smoke(tmp_path: Path):
     table = format_comparison_table(loaded)
     for arch in ARCHITECTURES:
         assert f"`{arch}`" in table
+    adv_table = format_adversarial_collision_table(loaded)
+    for v in ADVERSARIAL_VARIANTS:
+        assert f"`{v}`" in adv_table
 
-    # CLI entrypoint smoke test (1 benchmark, 2 models, 2 steps)
+    # CLI entrypoint smoke test (state_tracking + adversarial_collision)
     cli_out = tmp_path / "cli_smoke.json"
     cli_report = main([
         "--device", "cpu",
         "--quick",
         "--models", "gqa", "omega_v3",
-        "--benchmarks", "state_tracking",
+        "--benchmarks", "state_tracking", "adversarial_collision",
         "--width", "32",
         "--layers", "2",
         "--steps", "2",
@@ -359,3 +608,5 @@ def test_ablation_v3_two_step_cpu_smoke(tmp_path: Path):
     ])
     assert cli_report["status"] == "complete"
     assert cli_out.exists()
+    assert "state_tracking" in cli_report["benchmarks"]
+    assert "adversarial_collision" in cli_report["benchmarks"]

@@ -1,15 +1,18 @@
 """Parameter-matched SOTA ablation suite: Pure GQA vs Omega-v2 vs Omega-v3 vs Hybrid-v3.
 
-Evaluates 4 honest, non-toy benchmarks without single-token ``pos+1`` shortcuts:
+Evaluates 5 honest, non-toy benchmarks without single-token ``pos+1`` shortcuts:
   A. State-Tracking (Mod-2 Parity & Mod-4 Running Sum, 64 -> 128 length extrapolation)
   B. Multi-Token Needle-In-A-Haystack (3 needles, 3-tok key + 2-tok sep + 3-tok val, T=256 & T=512)
   C. Real-Code Packed LM (Python stdlib .py files: Val PPL, Val BPB, tok/s, VRAM, Router Entropy)
   D. Exact Multi-Token Copy / Phonebook Lookup (4 entries, 2-tok cue -> 6-tok string)
+  E. Adversarial Key-Collision & Dynamic Dictionary Load-Balance (arXiv:2612.15100:
+     ``omega_v3`` vs ``omega_v3_rand`` vs ``omega_v3_dual_rand`` under adaptive router probing)
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -34,12 +37,15 @@ if _REPO_ROOT not in sys.path:
 
 from shrf._stream import fast_mode  # noqa: E402
 from shrf.decoder import omega_v3_defaults, resolve_layer_types  # noqa: E402
-from shrf.delta import SHRFDeltaLayer, _topk_softmax  # noqa: E402
+from shrf.delta import SHRFDeltaConfig, SHRFDeltaLayer, _topk_softmax  # noqa: E402
 from shrf.hf import SHRFForCausalLM, SHRFUniversalConfig  # noqa: E402
 from shrf.integration import optimizer_param_groups  # noqa: E402
 
 ARCHITECTURES: tuple[str, ...] = ("gqa", "omega_v2", "omega_v3", "hybrid_v3")
-BENCHMARKS: tuple[str, ...] = ("state_tracking", "multi_niah", "code_lm", "phonebook_copy")
+ADVERSARIAL_VARIANTS: tuple[str, ...] = ("omega_v3", "omega_v3_rand", "omega_v3_dual_rand")
+ALL_ARCHITECTURES: tuple[str, ...] = ARCHITECTURES + ("omega_v3_rand", "omega_v3_dual_rand")
+CORE_BENCHMARKS: tuple[str, ...] = ("state_tracking", "multi_niah", "code_lm", "phonebook_copy")
+BENCHMARKS: tuple[str, ...] = CORE_BENCHMARKS + ("adversarial_collision",)
 
 # --- Vocabulary layouts for synthetic tasks ---
 # Benchmark A: State-Tracking (Mod-2 & Mod-4)
@@ -111,10 +117,54 @@ def omega_v2_delta_config(width: int) -> dict[str, Any]:
     }
 
 
-def omega_v3_delta_config(width: int) -> dict[str, Any]:
-    """Upgraded SHRF-Omega v3 configuration backed by merged ``omega_v3_defaults``."""
+def detect_randomized_routing_support() -> dict[str, bool]:
+    """Feature-detect Wave 3 randomized & dual-hash routing support (arXiv:2612.15100)."""
+    cfg_fields = getattr(SHRFDeltaConfig, "__dataclass_fields__", {})
+    defaults_params = inspect.signature(omega_v3_defaults).parameters
+    init_state_params = inspect.signature(SHRFDeltaLayer.init_state).parameters
     return {
-        **omega_v3_defaults(width),
+        "randomized_routing": "randomized_routing" in cfg_fields,
+        "dual_hash_routing": "dual_hash_routing" in cfg_fields,
+        "omega_v3_defaults_kwargs": (
+            "randomized_routing" in defaults_params and "dual_hash_routing" in defaults_params
+        ),
+        "route_salt_init": "route_salt" in init_state_params,
+        "compute_route_probs": hasattr(SHRFDeltaLayer, "compute_route_probs"),
+    }
+
+
+def omega_v3_delta_config(
+    width: int,
+    *,
+    randomized_routing: bool = False,
+    dual_hash_routing: bool = False,
+) -> dict[str, Any]:
+    """Upgraded SHRF-Omega v3 configuration backed by merged ``omega_v3_defaults``."""
+    support = detect_randomized_routing_support()
+    if randomized_routing and not support["randomized_routing"]:
+        raise RuntimeError(
+            "SHRFDeltaConfig.randomized_routing is not available in this checkout "
+            "(requires rand-dict-arch merge)."
+        )
+    if dual_hash_routing and not support["dual_hash_routing"]:
+        raise RuntimeError(
+            "SHRFDeltaConfig.dual_hash_routing is not available in this checkout "
+            "(requires rand-dict-arch merge)."
+        )
+    if (randomized_routing or dual_hash_routing) and support["omega_v3_defaults_kwargs"]:
+        base = omega_v3_defaults(
+            width,
+            randomized_routing=randomized_routing,
+            dual_hash_routing=dual_hash_routing,
+        )
+    else:
+        base = omega_v3_defaults(width)
+        if randomized_routing:
+            base["randomized_routing"] = True
+        if dual_hash_routing:
+            base["dual_hash_routing"] = True
+    return {
+        **base,
         "load_balance_weight": 0.01,
         "route_tau": 0.1,
     }
@@ -184,13 +234,31 @@ def build_model_config(
             delta_config={"load_balance_weight": 0.01, "route_tau": 0.1},
             **common,
         )
+    if arch in ("omega_v3_rand", "omega_v3_dual_rand"):
+        dual = arch == "omega_v3_dual_rand"
+        support = detect_randomized_routing_support()
+        if not support["randomized_routing"] or (dual and not support["dual_hash_routing"]):
+            raise RuntimeError(
+                f"Architecture {arch!r} requires SHRFDeltaConfig randomized_routing/dual_hash_routing "
+                "(awaiting rand-dict-arch merge)."
+            )
+        return SHRFUniversalConfig(
+            layer_types="omega_v3",
+            delta_config={
+                "load_balance_weight": 0.01,
+                "route_tau": 0.1,
+                "randomized_routing": True,
+                "dual_hash_routing": dual,
+            },
+            **common,
+        )
     if arch == "hybrid_v3":
         return SHRFUniversalConfig(
             layer_types="hybrid_v3",
             delta_config={"load_balance_weight": 0.01, "route_tau": 0.1},
             **common,
         )
-    raise ValueError(f"Unknown architecture {arch!r}; expected one of {ARCHITECTURES}")
+    raise ValueError(f"Unknown architecture {arch!r}; expected one of {ALL_ARCHITECTURES}")
 
 
 def match_intermediate_sizes(
@@ -655,6 +723,52 @@ def generate_phonebook_copy_batch(
 # =============================================================================
 
 @torch.no_grad()
+def _layer_route_probs(
+    layer: SHRFDeltaLayer,
+    keys: Tensor,
+    route_salt: Tensor | None = None,
+) -> tuple[Tensor, Tensor]:
+    """Compute exact associative slot routing ``(logits, probs)`` of shape ``[B, T, ah, J]``."""
+    c = layer.cfg
+    ah = c.assoc_heads
+    if keys.ndim == 3:
+        if ah != 1:
+            raise ValueError(f"Expected 4D keys [B, T, ah, r] for assoc_heads={ah}, got {tuple(keys.shape)}")
+        keys_4d = keys.unsqueeze(2)
+    elif keys.ndim == 4:
+        keys_4d = keys
+    else:
+        raise ValueError(f"Expected 3D or 4D keys tensor, got shape {tuple(keys.shape)}")
+
+    keys_f = keys_4d.detach().to(device=layer.a_route.device, dtype=torch.float32)
+    salt_dev = None if route_salt is None else route_salt.to(device=layer.a_route.device)
+
+    if hasattr(layer, "compute_route_probs"):
+        logits, probs = layer.compute_route_probs(keys_f, route_salt=salt_dev)
+        if logits.ndim == 3:
+            logits = logits.unsqueeze(2)
+        if probs.ndim == 3:
+            probs = probs.unsqueeze(2)
+        return logits.float(), probs.float()
+
+    if getattr(c, "randomized_routing", False) or getattr(c, "dual_hash_routing", False):
+        raise RuntimeError(
+            "SHRFDeltaLayer.compute_route_probs is unavailable for randomized/dual-hash routing"
+        )
+
+    route_dir = F.normalize(layer.a_route.detach().float(), dim=-1, eps=1e-6)
+    route_bias = layer.a_rbias.detach().float()
+    inv_tau = 1.0 / c.route_tau
+    if ah == 1:
+        logits = ((keys_f[:, :, 0] @ route_dir.T + route_bias) * inv_tau).unsqueeze(2)
+    else:
+        rd_t = route_dir.transpose(-1, -2)  # [ah, r, J]
+        logits = (torch.matmul(keys_f.transpose(1, 2), rd_t).transpose(1, 2) + route_bias) * inv_tau
+    probs = _topk_softmax(logits, c.assoc_top_k)
+    return logits, probs
+
+
+@torch.no_grad()
 def measure_router_entropy(
     model: nn.Module,
     input_batches: Sequence[Tensor],
@@ -696,20 +810,15 @@ def measure_router_entropy(
                 ak_w = ak
                 write_valid = torch.ones((B, T), device=x.device, dtype=torch.float32)
 
-            route_dir = F.normalize(layer.a_route.detach().float(), dim=-1, eps=1e-6)
-            route_bias = layer.a_rbias.detach().float()
-            inv_tau = 1.0 / c.route_tau
-            if ah == 1:
-                r_read_logits = ((aq[:, :, 0] @ route_dir.T + route_bias) * inv_tau).unsqueeze(2)
-                r_write_logits = ((ak_w[:, :, 0] @ route_dir.T + route_bias) * inv_tau).unsqueeze(2)
-            else:
-                rd_t = route_dir.transpose(-1, -2)  # [ah, r, J]
-                qa_cat = torch.cat((aq, ak_w), dim=1).transpose(1, 2)  # [B, ah, 2*T, r]
-                rw_logits = (torch.matmul(qa_cat, rd_t).transpose(1, 2) + route_bias) * inv_tau
-                r_read_logits, r_write_logits = rw_logits.chunk(2, dim=1)
+            state_arg = args[1] if len(args) > 1 else None
+            route_salt = getattr(state_arg, "route_salt", None) if state_arg is not None else None
+            if route_salt is None and (
+                getattr(c, "randomized_routing", False) or getattr(c, "dual_hash_routing", False)
+            ):
+                route_salt = torch.randint(-(1 << 62), (1 << 62) - 1, (B,), device=x.device, dtype=torch.int64)
 
-            r_read = _topk_softmax(r_read_logits, c.assoc_top_k)   # [B, T, ah, J]
-            r_write = _topk_softmax(r_write_logits, c.assoc_top_k)  # [B, T, ah, J]
+            _, r_read = _layer_route_probs(layer, aq, route_salt=route_salt)    # [B, T, ah, J]
+            _, r_write = _layer_route_probs(layer, ak_w, route_salt=route_salt)  # [B, T, ah, J]
             read_sum = r_read.sum(dim=(0, 1))  # [ah, J]
             write_sum = (r_write * write_valid[:, :, None, None]).sum(dim=(0, 1))  # [ah, J]
             read_n = float(B * T)
@@ -1359,6 +1468,628 @@ def run_phonebook_copy(
 
 
 # =============================================================================
+# Benchmark E: Adversarial Key-Collision & Dynamic Dictionary Load-Balance
+# (arXiv:2612.15100 — Deterministic vs Salted Orthogonal vs 2-Table Dual-Hash)
+# =============================================================================
+
+@torch.no_grad()
+def probe_adversarial_keys(
+    route_anchors: Tensor,
+    *,
+    num_keys: int,
+    hot_slots: int = 1,
+    route_bias: Tensor | None = None,
+    rng: torch.Generator | None = None,
+    max_candidates: int = 120_000,
+    max_pair_cos: float = 0.95,
+) -> tuple[Tensor, dict[str, Any]]:
+    """Probe a deterministic router ``a_route`` to find distinct keys hitting 1–2 hot slots.
+
+    Simulates an adaptive adversary (arXiv:2612.15100) with black-box / white-box access to the
+    fixed deterministic router anchors ``route_anchors`` and ``route_bias``:
+      - ``hot_slots=1``: collects distinct unit keys whose deterministic argmax slot is slot ``0``.
+      - ``hot_slots=2``: collects distinct unit keys whose deterministic top-2 slots are ``{0, 1}``.
+    Returns ``(adv_keys, meta)`` where ``adv_keys`` has shape ``[num_keys, ah, r]`` on CPU float32.
+    """
+    if num_keys < 2:
+        raise ValueError("num_keys must be >= 2")
+    if route_anchors.ndim == 2:
+        anchors = F.normalize(route_anchors.detach().cpu().float(), dim=-1, eps=1e-6).unsqueeze(0)
+    elif route_anchors.ndim == 3:
+        anchors = F.normalize(route_anchors.detach().cpu().float(), dim=-1, eps=1e-6)
+    else:
+        raise ValueError(f"route_anchors must be 2D or 3D, got shape {tuple(route_anchors.shape)}")
+
+    ah, J, r = anchors.shape
+    if hot_slots not in (1, 2):
+        raise ValueError("hot_slots must be 1 or 2")
+    if hot_slots > J:
+        raise ValueError(f"hot_slots={hot_slots} exceeds assoc_slots={J}")
+
+    if route_bias is None:
+        bias = torch.zeros((ah, J), dtype=torch.float32)
+    elif route_bias.ndim == 1:
+        bias = route_bias.detach().cpu().float().unsqueeze(0).expand(ah, -1)
+    elif route_bias.ndim == 2:
+        bias = route_bias.detach().cpu().float()
+    else:
+        raise ValueError(f"route_bias must be 1D or 2D, got shape {tuple(route_bias.shape)}")
+
+    head_keys: list[Tensor] = []
+    total_probed = 0
+    exact_hits_total = 0
+    chunk = min(max(8_192, num_keys * 64), max_candidates)
+
+    for a in range(ah):
+        selected: list[Tensor] = []
+        fallback_vecs: list[Tensor] = []
+        fallback_margins: list[Tensor] = []
+        probed = 0
+        while len(selected) < num_keys and probed < max_candidates:
+            draw = min(chunk, max_candidates - probed)
+            cands = F.normalize(torch.randn((draw, r), generator=rng, dtype=torch.float32), dim=-1, eps=1e-6)
+            probed += draw
+            scores = cands @ anchors[a].T + bias[a].unsqueeze(0)  # [draw, J]
+            if hot_slots == 1:
+                hit_mask = scores.argmax(dim=-1) == 0
+                if J > 1:
+                    margin = scores[:, 0] - scores[:, 1:].max(dim=-1).values
+                else:
+                    margin = scores[:, 0]
+            else:
+                top2 = scores.topk(2, dim=-1).indices
+                hit_mask = (top2[:, 0] < 2) & (top2[:, 1] < 2)
+                if J > 2:
+                    margin = scores[:, :2].min(dim=-1).values - scores[:, 2:].max(dim=-1).values
+                else:
+                    margin = scores[:, :2].min(dim=-1).values
+
+            hits = cands[hit_mask]
+            if hits.shape[0] > 0:
+                for row in hits:
+                    if selected:
+                        prev = torch.stack(selected, dim=0)
+                        if float((prev @ row).abs().max().item()) > max_pair_cos:
+                            continue
+                    selected.append(row)
+                    if len(selected) >= num_keys:
+                        break
+            if len(selected) < num_keys:
+                keep_fb = min(num_keys * 4, draw)
+                fb_vals, fb_idx = margin.topk(keep_fb)
+                fallback_vecs.append(cands[fb_idx])
+                fallback_margins.append(fb_vals)
+
+        total_probed += probed
+        exact_hits_total += len(selected)
+        if len(selected) < num_keys and fallback_vecs:
+            all_fb_vecs = torch.cat(fallback_vecs, dim=0)
+            all_fb_m = torch.cat(fallback_margins, dim=0)
+            order = all_fb_m.argsort(descending=True)
+            for idx in order.tolist():
+                row = all_fb_vecs[idx]
+                if selected:
+                    prev = torch.stack(selected, dim=0)
+                    if float((prev @ row).abs().max().item()) > max_pair_cos:
+                        continue
+                selected.append(row)
+                if len(selected) >= num_keys:
+                    break
+        if len(selected) < num_keys:
+            raise RuntimeError(
+                f"Failed to collect {num_keys} distinct adversarial keys for hot_slots={hot_slots} "
+                f"(collected {len(selected)} after probing {probed} candidates)"
+            )
+        head_keys.append(torch.stack(selected[:num_keys], dim=0))  # [K, r]
+
+    adv_keys = torch.stack(head_keys, dim=1)  # [K, ah, r]
+
+    # Verify exact deterministic hit rate and pairwise key diversity
+    det_hits = 0
+    mean_cos_list: list[float] = []
+    max_cos_overall = 0.0
+    for a in range(ah):
+        ka = adv_keys[:, a]  # [K, r]
+        sc = ka @ anchors[a].T + bias[a].unsqueeze(0)
+        if hot_slots == 1:
+            det_hits += int((sc.argmax(dim=-1) == 0).sum().item())
+        else:
+            t2 = sc.topk(2, dim=-1).indices
+            det_hits += int(((t2[:, 0] < 2) & (t2[:, 1] < 2)).sum().item())
+        gram = (ka @ ka.T).abs()
+        off_mask = ~torch.eye(num_keys, dtype=torch.bool)
+        off_vals = gram[off_mask]
+        mean_cos_list.append(float(off_vals.mean().item()))
+        max_cos_overall = max(max_cos_overall, float(off_vals.max().item()))
+
+    meta = {
+        "hot_slots": hot_slots,
+        "num_keys": num_keys,
+        "assoc_heads": ah,
+        "assoc_slots": J,
+        "r_key": r,
+        "det_target_hit_rate": det_hits / float(num_keys * ah),
+        "exact_hits_collected": min(exact_hits_total, num_keys * ah),
+        "mean_abs_key_cos": sum(mean_cos_list) / max(len(mean_cos_list), 1),
+        "max_abs_key_cos": max_cos_overall,
+        "candidates_probed": total_probed,
+    }
+    return adv_keys, meta
+
+
+@torch.no_grad()
+def compute_slot_load_balance_metrics(probs: Tensor) -> dict[str, float]:
+    """Compute slot load-balance, routing entropy, and collision metrics on ``probs [B, K, ah, J]``.
+
+    Metrics:
+      - ``imbalance_ratio``: ``max_slot_load / mean_slot_load`` on soft routed mass (range ``[1, J]``).
+      - ``primary_imbalance_ratio``: ``max_slot_count / (K / J)`` on hard argmax slot assignments.
+      - ``routing_entropy``: normalized Shannon entropy ``H(load) / log(J)`` (range ``[0, 1]``).
+      - ``collision_rate``: pairwise primary-slot collision probability
+        ``sum_j c_j (c_j - 1) / (K (K - 1))`` (average fraction of other distinct keys sharing a
+        key's primary slot; ideal uniform hash floor ``= 1 / J``).
+      - ``top2_pair_collision_rate``: pairwise collision rate on unordered top-2 routed slot pairs.
+      - ``active_slots``: mean count of slots receiving at least one primary key.
+      - ``dead_slot_frac``: fraction of slots with marginal soft share ``< 0.01 / J``.
+      - ``max_slot_share``: mean maximum single-slot probability share.
+    """
+    if probs.ndim != 4:
+        raise ValueError(f"probs must have shape [B, K, ah, J], got {tuple(probs.shape)}")
+    B, K, ah, J = probs.shape
+    if min(B, K, ah, J) < 1:
+        raise ValueError(f"probs dimensions must be positive, got {tuple(probs.shape)}")
+
+    p = probs.detach().float()
+    load = p.mean(dim=1)  # [B, ah, J]
+    load = load / load.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+    max_share = load.max(dim=-1).values  # [B, ah]
+    imbalance = max_share * float(J)  # mean_slot_load == 1 / J
+    if J == 1:
+        norm_ent = torch.ones_like(max_share)
+    else:
+        ent = -(load * load.clamp_min(1e-12).log()).sum(dim=-1)
+        norm_ent = ent / math.log(J)
+    dead_frac = (load < (0.01 / float(J))).float().mean(dim=-1)
+
+    prim = p.argmax(dim=-1)  # [B, K, ah]
+    counts = F.one_hot(prim, num_classes=J).sum(dim=1).float()  # [B, ah, J]
+    primary_imbalance = counts.max(dim=-1).values / (float(K) / float(J))
+    active_slots = (counts > 0).float().sum(dim=-1)
+    if K > 1:
+        denom = float(K * (K - 1))
+        coll = (counts * (counts - 1.0)).sum(dim=-1) / denom
+    else:
+        coll = torch.zeros_like(max_share)
+
+    if J >= 2 and K > 1:
+        top2 = p.topk(2, dim=-1).indices  # [B, K, ah, 2]
+        s_lo = top2.min(dim=-1).values
+        s_hi = top2.max(dim=-1).values
+        pair_id = s_lo * J + s_hi
+        pair_counts = F.one_hot(pair_id, num_classes=J * J).sum(dim=1).float()
+        top2_coll = (pair_counts * (pair_counts - 1.0)).sum(dim=-1) / float(K * (K - 1))
+    else:
+        top2_coll = coll
+
+    return {
+        "imbalance_ratio": float(imbalance.mean().item()),
+        "primary_imbalance_ratio": float(primary_imbalance.mean().item()),
+        "routing_entropy": float(norm_ent.mean().item()),
+        "collision_rate": float(coll.mean().item()),
+        "top2_pair_collision_rate": float(top2_coll.mean().item()),
+        "active_slots": float(active_slots.mean().item()),
+        "dead_slot_frac": float(dead_frac.mean().item()),
+        "max_slot_share": float(max_share.mean().item()),
+    }
+
+
+@torch.no_grad()
+def _encode_kv_inputs(
+    layer: SHRFDeltaLayer,
+    keys: Tensor,
+    values: Tensor,
+    *,
+    w_pinv: Tensor | None = None,
+) -> tuple[Tensor, Tensor, dict[str, float]]:
+    """Encode exact ``(keys [T, ah, r], values [T, ah, q])`` into ``x [T, d_model]`` via pseudoinverse."""
+    if w_pinv is None:
+        w_kv = torch.cat(
+            (layer.ak.weight.detach().cpu().float(), layer.av.weight.detach().cpu().float()),
+            dim=0,
+        )
+        w_pinv = torch.linalg.pinv(w_kv)  # [d_model, ah*(r+q)]
+    T, ah, r = keys.shape
+    q = values.shape[-1]
+    kv_flat = torch.cat((keys.reshape(T, ah * r), values.reshape(T, ah * q)), dim=-1).float()
+    x = kv_flat @ w_pinv.T  # [T, d_model]
+
+    ak_w = layer.ak.weight.detach().cpu().float()
+    av_w = layer.av.weight.detach().cpu().float()
+    ak_proj = F.normalize(F.linear(x, ak_w).unflatten(-1, (ah, r)), dim=-1, eps=1e-6)
+    av_proj = F.linear(x, av_w).unflatten(-1, (ah, q))
+    diag = {
+        "max_key_proj_err": float((ak_proj - keys.float()).abs().max().item()),
+        "max_val_proj_err": float((av_proj - values.float()).abs().max().item()),
+    }
+    return x, w_pinv, diag
+
+
+def _build_adversarial_layer_config(
+    variant: str,
+    *,
+    width: int,
+    d_model: int,
+    assoc_slots: int,
+    assoc_top_k: int,
+    assoc_gate_bias: float,
+    chunk_size: int,
+    seed: int,
+) -> SHRFDeltaConfig:
+    """Build a ``SHRFDeltaConfig`` for one of ``ADVERSARIAL_VARIANTS``."""
+    if variant == "omega_v3":
+        rand, dual = False, False
+    elif variant == "omega_v3_rand":
+        rand, dual = True, False
+    elif variant == "omega_v3_dual_rand":
+        rand, dual = True, True
+    else:
+        raise ValueError(f"Unknown adversarial variant {variant!r}; expected one of {ADVERSARIAL_VARIANTS}")
+
+    defs = omega_v3_delta_config(width, randomized_routing=rand, dual_hash_routing=dual)
+    defs.update(
+        {
+            "d_model": d_model,
+            "assoc_slots": assoc_slots,
+            "assoc_top_k": min(assoc_top_k, assoc_slots),
+            "assoc_gate_bias": assoc_gate_bias,
+            "chunk_size": chunk_size,
+            "seed": seed,
+        }
+    )
+    return SHRFDeltaConfig(**defs)
+
+
+@torch.no_grad()
+def _evaluate_adversarial_variant_on_regime(
+    variant: str,
+    *,
+    cfg: SHRFDeltaConfig,
+    ref_state_dict: dict[str, Tensor],
+    adv_keys: Tensor,
+    vals_init: Tensor,
+    vals_overwrite: Tensor,
+    x_write_single: Tensor,
+    salts: Tensor,
+    device: str,
+    use_route_salt_init: bool,
+) -> dict[str, float]:
+    """Run one real ``SHRFDeltaLayer`` trial under adversarial keys and measure load-balance + recall."""
+    t0 = time.perf_counter()
+    layer = SHRFDeltaLayer(cfg).eval()
+    missing, unexpected = layer.load_state_dict(ref_state_dict, strict=False)
+    if unexpected:
+        raise RuntimeError(f"Unexpected state_dict keys loading {variant}: {unexpected}")
+    param_names = {name for name, _ in layer.named_parameters()}
+    missing_params = [m for m in missing if m in param_names]
+    if missing_params:
+        raise RuntimeError(f"Missing parameter keys loading {variant}: {missing_params}")
+    layer = layer.to(device)
+
+    B = int(salts.shape[0])
+    K, ah, r = adv_keys.shape
+    q = int(vals_init.shape[-1])
+    n_over = int(vals_overwrite.shape[0])
+    J = cfg.assoc_slots
+    H_s = cfg.sem_heads
+
+    x_write = x_write_single.unsqueeze(0).expand(B, -1, -1).contiguous().to(device)
+    adv_keys_batched = adv_keys.unsqueeze(0).expand(B, -1, -1, -1).contiguous().to(device)
+    is_salted = variant != "omega_v3"
+
+    if is_salted and use_route_salt_init:
+        state = layer.init_state(B, device=device, route_salt=salts.to(device))
+    else:
+        state = layer.init_state(B, device=device)
+        if is_salted and hasattr(state, "route_salt"):
+            state.route_salt = salts.to(device)
+
+    with fast_mode(True):
+        _, state = layer(x_write, state)
+
+    route_salt = getattr(state, "route_salt", None) if is_salted else None
+    _, probs = _layer_route_probs(layer, adv_keys_batched, route_salt=route_salt)  # [B, K, ah, J]
+    lb_metrics = compute_slot_load_balance_metrics(probs)
+
+    ass_mem = state.memory[:, H_s:].detach().float().view(B, ah, J, r, q)
+    per_slot = torch.einsum("bkar,bajrq->bkajq", adv_keys_batched.float(), ass_mem)
+    y_ass = (per_slot * probs.float().unsqueeze(-1)).sum(dim=3)  # [B, K, ah, q]
+
+    v_init_dev = vals_init.to(device=device, dtype=torch.float32)  # [K, ah, q]
+    v_over_dev = vals_overwrite.to(device=device, dtype=torch.float32)  # [n_over, ah, q]
+    codebook = torch.cat((v_init_dev, v_over_dev), dim=0)  # [K + n_over, ah, q]
+    expected_idx = torch.cat(
+        (
+            torch.arange(K, K + n_over, device=device, dtype=torch.long),
+            torch.arange(n_over, K, device=device, dtype=torch.long),
+        ),
+        dim=0,
+    )  # [K]
+    target_vals = codebook[expected_idx]  # [K, ah, q]
+
+    y_unit = F.normalize(y_ass, dim=-1, eps=1e-6)
+    cb_unit = F.normalize(codebook, dim=-1, eps=1e-6)
+    sims = torch.einsum("bkaq,caq->bkac", y_unit, cb_unit)  # [B, K, ah, K + n_over]
+    pred_idx = sims.argmax(dim=-1)  # [B, K, ah]
+    exp_view = expected_idx.view(1, K, 1)
+
+    recall_acc = float((pred_idx == exp_view).float().mean().item())
+    if n_over > 0:
+        over_preds = pred_idx[:, :n_over]
+        overwrite_acc = float((over_preds == exp_view[:, :n_over]).float().mean().item())
+        stale_idx = torch.arange(n_over, device=device, dtype=torch.long).view(1, n_over, 1)
+        stale_overwrite_rate = float((over_preds == stale_idx).float().mean().item())
+    else:
+        overwrite_acc = recall_acc
+        stale_overwrite_rate = 0.0
+    if n_over < K:
+        retention_acc = float((pred_idx[:, n_over:] == exp_view[:, n_over:]).float().mean().item())
+    else:
+        retention_acc = recall_acc
+
+    tgt_unit = F.normalize(target_vals, dim=-1, eps=1e-6).unsqueeze(0)
+    mean_cos = float((y_unit * tgt_unit).sum(dim=-1).mean().item())
+    mean_mse = float((y_ass - target_vals.unsqueeze(0)).square().mean().item())
+    _sync(device)
+    elapsed = time.perf_counter() - t0
+
+    return {
+        **lb_metrics,
+        "recall_acc": recall_acc,
+        "overwrite_acc": overwrite_acc,
+        "retention_acc": retention_acc,
+        "stale_overwrite_rate": stale_overwrite_rate,
+        "mean_cosine_sim": mean_cos,
+        "mean_mse": mean_mse,
+        "eval_seconds": elapsed,
+    }
+
+
+def run_adversarial_collision(
+    variants: Sequence[str] = ADVERSARIAL_VARIANTS,
+    *,
+    width: int = 128,
+    assoc_slots: int = 8,
+    assoc_top_k: int = 2,
+    assoc_gate_bias: float = 0.4,
+    num_keys: int | None = None,
+    num_overwrites: int | None = None,
+    n_streams: int = 16,
+    n_trials: int = 4,
+    seed: int = 42,
+    device: str = "cpu",
+) -> dict[str, Any]:
+    """Benchmark E: Adversarial Key-Collision & Dynamic Dictionary Load-Balance (arXiv:2612.15100).
+
+    Probes the fixed deterministic router ``a_route`` to craft distinct keys colliding into the
+    same 1–2 hot slots, writes ``K`` clustered ``(key -> val)`` pairs plus ``num_overwrites``
+    in-place updates into identical-weight ``SHRFDeltaLayer`` instances, and compares:
+      1. ``omega_v3`` (deterministic ``a_route``)
+      2. ``omega_v3_rand`` (``randomized_routing=True``, per-stream salted orthogonal routing)
+      3. ``omega_v3_dual_rand`` (``randomized_routing=True, dual_hash_routing=True``, 2-table salted)
+    Degrades gracefully if randomized routing flags are not yet merged on ``SHRFDeltaConfig``.
+    """
+    for v in variants:
+        if v not in ADVERSARIAL_VARIANTS:
+            raise ValueError(f"Unknown adversarial variant {v!r}; expected subset of {ADVERSARIAL_VARIANTS}")
+    if assoc_slots < 2:
+        raise ValueError("assoc_slots must be >= 2 for adversarial collision benchmark")
+    if not 1 <= assoc_top_k <= assoc_slots:
+        raise ValueError("assoc_top_k must be in [1, assoc_slots]")
+    if n_streams < 1 or n_trials < 1:
+        raise ValueError("n_streams and n_trials must be positive")
+
+    support = detect_randomized_routing_support()
+    base_defs = omega_v3_delta_config(width)
+    r_key = int(base_defs["r_key"])
+    d_value = int(base_defs["d_value"])
+    assoc_heads = int(base_defs["assoc_heads"])
+    d_model = max(width, assoc_heads * (r_key + d_value))
+    K = (3 * r_key) if num_keys is None else int(num_keys)
+    n_over = min(K, r_key if num_overwrites is None else int(num_overwrites))
+    if K < 2:
+        raise ValueError("num_keys must be >= 2")
+    regimes: tuple[tuple[str, int], ...] = (("hot1_cluster", 1), ("hot2_cluster", 2))
+
+    available_variants: list[str] = []
+    unavailable_reasons: dict[str, str] = {}
+    for v in variants:
+        if v == "omega_v3":
+            available_variants.append(v)
+        elif v == "omega_v3_rand":
+            if support["randomized_routing"]:
+                available_variants.append(v)
+            else:
+                unavailable_reasons[v] = (
+                    "SHRFDeltaConfig.randomized_routing unavailable (awaiting rand-dict-arch merge)"
+                )
+        elif v == "omega_v3_dual_rand":
+            if support["randomized_routing"] and support["dual_hash_routing"]:
+                available_variants.append(v)
+            else:
+                unavailable_reasons[v] = (
+                    "SHRFDeltaConfig.randomized_routing/dual_hash_routing unavailable "
+                    "(awaiting rand-dict-arch merge)"
+                )
+
+    results: dict[str, Any] = {
+        "status": "complete" if not unavailable_reasons else "partial",
+        "feature_support": support,
+        "config": {
+            "width": width,
+            "d_model": d_model,
+            "r_key": r_key,
+            "d_value": d_value,
+            "assoc_heads": assoc_heads,
+            "assoc_slots": assoc_slots,
+            "assoc_top_k": min(assoc_top_k, assoc_slots),
+            "beta_scale": float(base_defs["beta_scale"]),
+            "assoc_gate_bias": assoc_gate_bias,
+            "num_keys": K,
+            "num_overwrites": n_over,
+            "n_streams": n_streams,
+            "n_trials": n_trials,
+            "regimes": [rname for rname, _ in regimes],
+        },
+        "probe_diagnostics": {},
+        "models": {},
+    }
+
+    per_variant_trials: dict[str, dict[str, list[dict[str, float]]]] = {
+        v: {rname: [] for rname, _ in regimes} for v in available_variants
+    }
+    probe_diags: dict[str, list[dict[str, Any]]] = {rname: [] for rname, _ in regimes}
+
+    chunk_sz = max(128, K + n_over)
+    for trial_idx in range(n_trials):
+        trial_seed = seed + 50_000 + trial_idx * 97
+        torch.manual_seed(trial_seed)
+        ref_cfg = _build_adversarial_layer_config(
+            "omega_v3",
+            width=width,
+            d_model=d_model,
+            assoc_slots=assoc_slots,
+            assoc_top_k=assoc_top_k,
+            assoc_gate_bias=assoc_gate_bias,
+            chunk_size=chunk_sz,
+            seed=trial_seed,
+        )
+        ref_layer = SHRFDeltaLayer(ref_cfg).eval()
+        ref_sd = {k: v.detach().cpu().clone() for k, v in ref_layer.state_dict().items()}
+
+        data_rng = torch.Generator().manual_seed(seed + 60_000 + trial_idx * 131)
+        vals_init = F.normalize(
+            torch.randn((K, assoc_heads, d_value), generator=data_rng, dtype=torch.float32),
+            dim=-1,
+            eps=1e-6,
+        )
+        vals_over = F.normalize(
+            torch.randn((n_over, assoc_heads, d_value), generator=data_rng, dtype=torch.float32),
+            dim=-1,
+            eps=1e-6,
+        )
+        salts = torch.randint(-(1 << 62), (1 << 62) - 1, (n_streams,), generator=data_rng, dtype=torch.int64)
+        w_pinv: Tensor | None = None
+
+        for reg_idx, (rname, hot_slots) in enumerate(regimes):
+            probe_rng = torch.Generator().manual_seed(seed + 70_000 + trial_idx * 173 + reg_idx * 19)
+            adv_keys, p_meta = probe_adversarial_keys(
+                ref_layer.a_route,
+                num_keys=K,
+                hot_slots=hot_slots,
+                route_bias=ref_layer.a_rbias,
+                rng=probe_rng,
+            )
+            keys_seq = torch.cat((adv_keys, adv_keys[:n_over]), dim=0)
+            vals_seq = torch.cat((vals_init, vals_over), dim=0)
+            x_write_single, w_pinv, enc_diag = _encode_kv_inputs(ref_layer, keys_seq, vals_seq, w_pinv=w_pinv)
+            probe_diags[rname].append({**p_meta, **enc_diag})
+
+            for v in available_variants:
+                var_cfg = (
+                    ref_cfg
+                    if v == "omega_v3"
+                    else _build_adversarial_layer_config(
+                        v,
+                        width=width,
+                        d_model=d_model,
+                        assoc_slots=assoc_slots,
+                        assoc_top_k=assoc_top_k,
+                        assoc_gate_bias=assoc_gate_bias,
+                        chunk_size=chunk_sz,
+                        seed=trial_seed,
+                    )
+                )
+                trial_metrics = _evaluate_adversarial_variant_on_regime(
+                    v,
+                    cfg=var_cfg,
+                    ref_state_dict=ref_sd,
+                    adv_keys=adv_keys,
+                    vals_init=vals_init,
+                    vals_overwrite=vals_over,
+                    x_write_single=x_write_single,
+                    salts=salts,
+                    device=device,
+                    use_route_salt_init=support["route_salt_init"],
+                )
+                per_variant_trials[v][rname].append(trial_metrics)
+
+    for rname, entries in probe_diags.items():
+        results["probe_diagnostics"][rname] = {
+            "det_target_hit_rate": sum(e["det_target_hit_rate"] for e in entries) / len(entries),
+            "mean_abs_key_cos": sum(e["mean_abs_key_cos"] for e in entries) / len(entries),
+            "max_abs_key_cos": max(e["max_abs_key_cos"] for e in entries),
+            "max_key_proj_err": max(e["max_key_proj_err"] for e in entries),
+            "max_val_proj_err": max(e["max_val_proj_err"] for e in entries),
+        }
+
+    metric_keys = (
+        "imbalance_ratio",
+        "primary_imbalance_ratio",
+        "routing_entropy",
+        "collision_rate",
+        "top2_pair_collision_rate",
+        "active_slots",
+        "dead_slot_frac",
+        "max_slot_share",
+        "recall_acc",
+        "overwrite_acc",
+        "retention_acc",
+        "stale_overwrite_rate",
+        "mean_cosine_sim",
+        "mean_mse",
+        "eval_seconds",
+    )
+    for v in variants:
+        if v in unavailable_reasons:
+            results["models"][v] = {
+                "status": "unavailable",
+                "reason": unavailable_reasons[v],
+            }
+            print(f"[AdvColl]    {v:18s} | UNAVAILABLE: {unavailable_reasons[v]}", flush=True)
+            continue
+
+        regime_summary: dict[str, dict[str, float]] = {}
+        for rname, _ in regimes:
+            t_list = per_variant_trials[v][rname]
+            agg = {
+                k: (sum(m[k] for m in t_list) if k == "eval_seconds" else sum(m[k] for m in t_list) / len(t_list))
+                for k in metric_keys
+            }
+            regime_summary[rname] = agg
+
+        primary = regime_summary["hot1_cluster"]
+        results["models"][v] = {
+            "status": "ok",
+            **primary,
+            "eval_seconds": sum(r["eval_seconds"] for r in regime_summary.values()),
+            "regimes": regime_summary,
+        }
+        for rname, _ in regimes:
+            rm = regime_summary[rname]
+            print(
+                f"[AdvColl]    {v:18s} ({rname:12s}) | imbal={rm['imbalance_ratio']:4.2f}x "
+                f"(hard {rm['primary_imbalance_ratio']:4.2f}x) | H/logJ={rm['routing_entropy']:.3f} | "
+                f"coll={rm['collision_rate']:.3f} | recall={rm['recall_acc']*100:5.1f}% "
+                f"(over={rm['overwrite_acc']*100:5.1f}%, retain={rm['retention_acc']*100:5.1f}%) | "
+                f"cos={rm['mean_cosine_sim']:.3f}",
+                flush=True,
+            )
+
+    return results
+
+
+# =============================================================================
 # Report serialization, summary table & CLI
 # =============================================================================
 
@@ -1447,6 +2178,37 @@ def format_comparison_table(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def format_adversarial_collision_table(report: dict[str, Any]) -> str:
+    """Render a markdown table for Benchmark E (Adversarial Key-Collision, arXiv:2612.15100)."""
+    adv = report.get("benchmarks", {}).get("adversarial_collision")
+    if not adv:
+        return ""
+    regimes = adv.get("config", {}).get("regimes", ["hot1_cluster", "hot2_cluster"])
+    lines = [
+        "| Variant | Regime | Imbalance (soft / hard) | H/log(J) | Coll Rate | Top2 Coll | Recall Acc | Overwrite Acc | Retain Acc | Cos Sim |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for variant, info in adv.get("models", {}).items():
+        if info.get("status") != "ok":
+            reason = info.get("reason", "unavailable")
+            lines.append(f"| `{variant}` | - | N/A | N/A | N/A | N/A | N/A | N/A | N/A | {reason} |")
+            continue
+        reg_map = info.get("regimes", {})
+        for rname in regimes:
+            rm = reg_map.get(rname)
+            if not isinstance(rm, dict):
+                continue
+            lines.append(
+                f"| `{variant}` | `{rname}` | "
+                f"{rm['imbalance_ratio']:.2f}x ({rm['primary_imbalance_ratio']:.2f}x) | "
+                f"{rm['routing_entropy']:.3f} | {rm['collision_rate']:.3f} | "
+                f"{rm['top2_pair_collision_rate']:.3f} | {rm['recall_acc']*100:.1f}% | "
+                f"{rm['overwrite_acc']*100:.1f}% | {rm['retention_acc']*100:.1f}% | "
+                f"{rm['mean_cosine_sim']:.3f} |"
+            )
+    return "\n".join(lines)
+
+
 def run_ablation_suite(
     *,
     device: str = "cpu",
@@ -1470,6 +2232,13 @@ def run_ablation_suite(
     state_extrap_len: int = 128,
     eval_batches: int = 8,
     val_chunks: int = 64,
+    adversarial_variants: Sequence[str] = ADVERSARIAL_VARIANTS,
+    adversarial_slots: int = 8,
+    adversarial_top_k: int = 2,
+    adversarial_streams: int = 16,
+    adversarial_trials: int = 4,
+    adversarial_keys: int | None = None,
+    adversarial_overwrites: int | None = None,
     output: Path | None = None,
 ) -> dict[str, Any]:
     """Execute the full parameter-matched ablation benchmark suite and return structured results."""
@@ -1501,6 +2270,11 @@ def run_ablation_suite(
             "niah_eval_lengths": list(niah_eval_lengths),
             "state_train_len": state_train_len,
             "state_extrap_len": state_extrap_len,
+            "adversarial_variants": list(adversarial_variants),
+            "adversarial_slots": adversarial_slots,
+            "adversarial_top_k": adversarial_top_k,
+            "adversarial_streams": adversarial_streams,
+            "adversarial_trials": adversarial_trials,
         },
         "benchmarks": {},
     }
@@ -1571,6 +2345,22 @@ def run_ablation_suite(
         if output is not None:
             _atomic_write_json(output, report)
 
+    if "adversarial_collision" in benchmarks:
+        report["benchmarks"]["adversarial_collision"] = run_adversarial_collision(
+            adversarial_variants,
+            width=width,
+            assoc_slots=adversarial_slots,
+            assoc_top_k=adversarial_top_k,
+            num_keys=adversarial_keys,
+            num_overwrites=adversarial_overwrites,
+            n_streams=adversarial_streams,
+            n_trials=adversarial_trials,
+            seed=seed,
+            device=device,
+        )
+        if output is not None:
+            _atomic_write_json(output, report)
+
     report["total_seconds"] = time.perf_counter() - t_suite
     report["status"] = "complete"
     if output is not None:
@@ -1588,8 +2378,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     mode_group = parser.add_mutually_exclusive_group()
     mode_group.add_argument("--quick", action="store_true", help="Fast smoke/preview preset")
     mode_group.add_argument("--full", action="store_true", help="Longer higher-step preset")
-    parser.add_argument("--models", nargs="+", choices=ARCHITECTURES, default=list(ARCHITECTURES))
+    parser.add_argument("--models", nargs="+", choices=ALL_ARCHITECTURES, default=list(ARCHITECTURES))
     parser.add_argument("--benchmarks", nargs="+", choices=BENCHMARKS, default=list(BENCHMARKS))
+    parser.add_argument(
+        "--adversarial-variants",
+        nargs="+",
+        choices=ADVERSARIAL_VARIANTS,
+        default=None,
+        help="Variants to compare in Benchmark E (adversarial_collision)",
+    )
     parser.add_argument("--width", type=int, default=None)
     parser.add_argument("--layers", type=int, default=None)
     parser.add_argument("--steps", type=int, default=None, help="Override step count for all benchmarks")
@@ -1620,6 +2417,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             "niah_eval_lengths": (128, 256),
             "eval_batches": 4,
             "val_chunks": 24,
+            "adversarial_streams": 8,
+            "adversarial_trials": 2,
         }
     elif args.full:
         preset = {
@@ -1637,6 +2436,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             "niah_eval_lengths": (256, 512),
             "eval_batches": 12,
             "val_chunks": 96,
+            "adversarial_streams": 24,
+            "adversarial_trials": 6,
         }
     else:
         # Balanced default: 4 layers, d=128, ~3.5-4 min on GTX 1650 with strong, converged signal
@@ -1655,6 +2456,8 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
             "niah_eval_lengths": (256, 512),
             "eval_batches": 8,
             "val_chunks": 64,
+            "adversarial_streams": 16,
+            "adversarial_trials": 4,
         }
 
     if args.width is not None:
@@ -1667,6 +2470,13 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         preset["code_steps"] = args.steps
         preset["copy_steps"] = args.steps
 
+    if args.adversarial_variants is not None:
+        adv_variants = list(args.adversarial_variants)
+    elif any(m in ("omega_v3_rand", "omega_v3_dual_rand") for m in args.models):
+        adv_variants = [m for m in args.models if m in ADVERSARIAL_VARIANTS] or list(ADVERSARIAL_VARIANTS)
+    else:
+        adv_variants = list(ADVERSARIAL_VARIANTS)
+
     if args.device == "cpu":
         torch.set_num_threads(min(4, max(1, os.cpu_count() or 2)))
 
@@ -1674,13 +2484,18 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
         device=args.device,
         models=args.models,
         benchmarks=args.benchmarks,
+        adversarial_variants=adv_variants,
         seed=args.seed,
         lr=args.lr,
         output=args.output,
         **preset,
     )
-    print("\n=== Honest Ablation Summary ===", flush=True)
-    print(format_comparison_table(report), flush=True)
+    if any(bname in report["benchmarks"] for bname in CORE_BENCHMARKS):
+        print("\n=== Honest Ablation Summary ===", flush=True)
+        print(format_comparison_table(report), flush=True)
+    if "adversarial_collision" in report["benchmarks"]:
+        print("\n=== Benchmark E: Adversarial Key-Collision (arXiv:2612.15100) ===", flush=True)
+        print(format_adversarial_collision_table(report), flush=True)
     print(f"\nTotal runtime: {report['total_seconds']:.1f}s | Saved: {args.output}", flush=True)
     return report
 
