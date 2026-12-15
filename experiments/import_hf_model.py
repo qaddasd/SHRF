@@ -15,6 +15,7 @@ from shrf.hf import SHRFForCausalLM, SHRFUniversalConfig, load_safetensors_file
 from shrf.tokenizer import UniversalTokenizer
 
 _TOKENIZER_FILES = (
+    "shrf_tokenizer.json",
     "tokenizer.json",
     "tokenizer_config.json",
     "special_tokens_map.json",
@@ -80,11 +81,12 @@ def convert_hf_model(
     if raw_cfg.get("model_type") == "shrf":
         universal_cfg = SHRFUniversalConfig.from_dict(raw_cfg)
         is_v2_target = layer_types.lower() in ("omega_v2", "foundation", "universal")
-        universal_cfg.layer_types = (
-            layer_types
-            if is_v2_target
-            else list(resolve_layer_types(layer_types, universal_cfg.num_hidden_layers, memory_mode="omega"))
-        )
+        if layer_types != "auto":
+            universal_cfg.layer_types = (
+                layer_types
+                if is_v2_target
+                else list(resolve_layer_types(layer_types, universal_cfg.num_hidden_layers, memory_mode="omega"))
+            )
         if delta_config:
             universal_cfg.delta_config = dict(delta_config)
     else:
@@ -166,7 +168,7 @@ def convert_hf_model(
         metadata["smoke_logits_finite"] = bool(torch.isfinite(out.logits).all())
         metadata["smoke_top5_tokens"] = out.logits[0, -1].topk(5).indices.tolist()
         metadata["untrained_memory_layers"] = sum(
-            1 for t in universal_cfg.layer_types if t in ("omega", "shrf")
+            1 for t in universal_cfg.resolved_layer_types() if t in ("omega", "shrf")
         )
 
     (output_dir / "conversion_report.json").write_text(
