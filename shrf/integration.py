@@ -196,10 +196,20 @@ class CausalLocalMixer(nn.Module):
         self.expand = nn.Linear(rank, width, bias=False)
         self.taps = nn.Parameter(torch.zeros(lags, rank))
 
-    def forward(self, x, state=None, *, valid_mask=None):
+    def forward(self, x, state=None, *, valid_mask=None, reset_mask=None):
         fast = is_fast_mode()
         raw = self.reduce(x)
-        if x.shape[1] == 1 and valid_mask is None and not torch.jit.is_tracing() and not (torch.is_grad_enabled() or x.requires_grad):
+        if reset_mask is not None:
+            if reset_mask.shape != x.shape[:2]:
+                raise ValueError("Expected reset_mask with shape [batch, time]")
+            reset_mask = normalize_mask(reset_mask, x.shape[:2], x.device)
+        if (
+            x.shape[1] == 1
+            and valid_mask is None
+            and reset_mask is None
+            and not torch.jit.is_tracing()
+            and not (torch.is_grad_enabled() or x.requires_grad)
+        ):
             if state is None:
                 state = raw.new_zeros((x.shape[0], self.lags, raw.shape[-1]))
             elif not fast and (not isinstance(state, torch.Tensor)
@@ -213,9 +223,14 @@ class CausalLocalMixer(nn.Module):
             if not fast and not bool(torch.isfinite(output).all() & torch.isfinite(next_state).all()):
                 raise ValueError("Local mixer produced non-finite output or history")
             return output, (next_state if fast else next_state.clone())
-        valid_mask, order = compact_mask(normalize_mask(valid_mask, x.shape[:2], x.device))
+        valid_mask = normalize_mask(valid_mask, x.shape[:2], x.device)
+        if reset_mask is not None and valid_mask is not None:
+            reset_mask = reset_mask & valid_mask
+        valid_mask, order = compact_mask(valid_mask)
         if order is not None:
             raw = gather_time(raw, order)
+            if reset_mask is not None:
+                reset_mask = gather_time(reset_mask, order)
         if state is None:
             state = raw.new_zeros((x.shape[0], self.lags, raw.shape[-1]))
         elif not fast and (not isinstance(state, torch.Tensor)
@@ -226,19 +241,40 @@ class CausalLocalMixer(nn.Module):
             return self.expand(raw), state.clone()
         columns = []
         taps = self.taps.to(raw.dtype)
-        conv_w = taps.flip(0).T.unsqueeze(1)
+        taps_rev = taps.flip(0)
+        conv_w = taps_rev.T.unsqueeze(1)
         rank = raw.shape[-1]
         for start, end, valid, any_valid in mask_spans(valid_mask, x.shape[1]):
             current = raw[:, start:end]
             if any_valid:
                 past = torch.cat((state.to(current.dtype), current), dim=1)
-                mixed = F.conv1d(past[:, :-1].transpose(1, 2), conv_w, groups=rank).transpose(1, 2)
-                tail = past[:, -self.lags:]
-                if valid is None:
-                    state = tail
+                if reset_mask is None:
+                    mixed = F.conv1d(past[:, :-1].transpose(1, 2), conv_w, groups=rank).transpose(1, 2)
+                    tail = past[:, -self.lags:]
+                    if valid is None:
+                        state = tail
+                    else:
+                        state = torch.where(valid[:, None, None], tail, state.to(tail.dtype))
+                        mixed = mixed.masked_fill(~valid[:, None, None], 0)
                 else:
-                    state = torch.where(valid[:, None, None], tail, state)
-                    mixed = mixed.masked_fill(~valid[:, None, None], 0)
+                    span_len = end - start
+                    span_reset = reset_mask[:, start:end]
+                    cur_doc = span_reset.to(torch.long).cumsum(dim=1)
+                    hist_doc = torch.zeros((x.shape[0], self.lags), device=x.device, dtype=torch.long)
+                    all_doc = torch.cat((hist_doc, cur_doc), dim=1)
+                    mixed = torch.zeros_like(current)
+                    for j in range(self.lags):
+                        same_j = all_doc[:, j : j + span_len] == cur_doc
+                        mixed = mixed + past[:, j : j + span_len] * same_j.unsqueeze(-1).to(current.dtype) * taps_rev[j]
+                    tail = past[:, -self.lags:]
+                    tail_doc = all_doc[:, -self.lags:]
+                    final_doc = cur_doc[:, -1:]
+                    next_state = tail.masked_fill((tail_doc != final_doc).unsqueeze(-1), 0)
+                    if valid is None:
+                        state = next_state
+                    else:
+                        state = torch.where(valid[:, None, None], next_state, state.to(next_state.dtype))
+                        mixed = mixed.masked_fill(~valid[:, None, None], 0)
             else:
                 mixed = torch.zeros_like(current)
             columns.append(mixed)
@@ -290,20 +326,34 @@ class LlamaSHRFBlock(nn.Module):
         self.post_ln2 = RMSNorm(d, eps=norm_eps) if sandwich_norm else None
         self.last_aux = 0.0
 
-    def forward(self, x, state=None, *, write_weight=None, valid_mask=None):
+    def forward(self, x, state=None, *, write_weight=None, valid_mask=None, reset_mask=None):
         fast = is_fast_mode()
         valid_mask = normalize_mask(valid_mask, x.shape[:2], x.device)
+        if reset_mask is not None:
+            if reset_mask.shape != x.shape[:2]:
+                raise ValueError("Expected reset_mask with shape [batch, time]")
+            reset_mask = normalize_mask(reset_mask, x.shape[:2], x.device)
         normalized = self.ln1(x)
         if self.local is None or state is None:
             mem_state, local_state = state, None
         else:
             mem_state, local_state = state
         with (nullcontext() if fast else stream_transaction()):
-            h, state = self.mem(normalized, mem_state, write_weight=write_weight, valid_mask=valid_mask)
+            if isinstance(self.mem, SHRFLayer):
+                if reset_mask is not None:
+                    raise ValueError("reset_mask is not supported for classic SHRFLayer blocks")
+                h, state = self.mem(normalized, mem_state, write_weight=write_weight, valid_mask=valid_mask)
+            else:
+                h, state = self.mem(
+                    normalized, mem_state, write_weight=write_weight,
+                    valid_mask=valid_mask, reset_mask=reset_mask,
+                )
             if self.memory_gate is not None:
                 h = h * self.memory_gate(normalized).sigmoid()
             if self.local is not None:
-                local, local_state = self.local(normalized, local_state, valid_mask=valid_mask)
+                local, local_state = self.local(
+                    normalized, local_state, valid_mask=valid_mask, reset_mask=reset_mask,
+                )
                 h = h + local
                 state = (state, local_state)
             if self.post_ln1 is not None:
