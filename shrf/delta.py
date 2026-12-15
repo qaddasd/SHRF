@@ -16,6 +16,7 @@ from ._cuda_ops import (
     cuda_delta_assoc_sparse_inplace,
     cuda_delta_assoc_wy,
     cuda_delta_assoc_wy_available,
+    cuda_delta_salted_route,
     cuda_delta_scan,
     cuda_delta_scan_available,
     cuda_delta_scan_wy,
@@ -24,6 +25,7 @@ from ._cuda_ops import (
     cuda_delta_step_inplace,
     cuda_delta_t1_post,
     cuda_delta_t1_prep,
+    cuda_fp16_gemm_faster,
 )
 from ._stream import (
     compact_mask,
@@ -67,6 +69,8 @@ class SHRFDeltaConfig:
     decay_bias_range: tuple[float, float] = (1.5, 5.5)
     beta_scale: float = 1.0
     prior_surprise: bool = False
+    randomized_routing: bool = False
+    dual_hash_routing: bool = False
 
     def __post_init__(self):
         for name in ("d_model", "sem_heads", "assoc_slots", "r_key", "d_value",
@@ -107,6 +111,13 @@ class SHRFDeltaConfig:
             raise ValueError("decay_bias_range must be an ordered pair of finite floats")
         if not math.isfinite(self.beta_scale) or not 0.0 < self.beta_scale <= 2.0:
             raise ValueError("beta_scale must be finite and in (0, 2]")
+        self.randomized_routing = bool(self.randomized_routing)
+        self.dual_hash_routing = bool(self.dual_hash_routing)
+        if self.dual_hash_routing:
+            if self.assoc_slots < 2:
+                raise ValueError("dual_hash_routing requires assoc_slots >= 2")
+            if self.assoc_top_k is not None and self.assoc_top_k < 2:
+                raise ValueError("dual_hash_routing requires assoc_top_k is None or >= 2")
 
     @property
     def total_heads(self) -> int:
@@ -120,6 +131,7 @@ class SHRFDeltaState:
     count: Tensor
     tape: None = None  # Compatibility marker for StreamTransaction.watch
     conv_state: Tensor | None = None
+    route_salt: Tensor | None = None
 
 
 def _prefix_prod_small(x: Tensor) -> Tensor:
@@ -469,6 +481,145 @@ def _topk_softmax(logits: Tensor, top_k: int | None) -> Tensor:
     return out.scatter(-1, idx, probs)
 
 
+def _dual_hash_topk(logits: Tensor, top_k: int) -> tuple[Tensor, Tensor]:
+    """Select top-(k//2) slots from table 0 [0, J//2) and top-(k - k//2) from table 1 [J//2, J)."""
+    j_total = logits.shape[-1]
+    j0 = j_total // 2
+    k0 = top_k // 2
+    k1 = top_k - k0
+    v0, i0 = logits[..., :j0].topk(k0, dim=-1)
+    v1, i1 = logits[..., j0:].topk(k1, dim=-1)
+    return torch.cat((v0, v1), dim=-1), torch.cat((i0, i1 + j0), dim=-1)
+
+
+def _route_probs(logits: Tensor, top_k: int | None, dual_hash: bool = False) -> Tensor:
+    """Compute sparse routing probabilities (single-table top-k or 2-table Power-of-Two-Choices)."""
+    if top_k is None or top_k >= logits.shape[-1]:
+        return logits.softmax(dim=-1)
+    if dual_hash:
+        vals, idx = _dual_hash_topk(logits, top_k)
+    else:
+        vals, idx = logits.topk(top_k, dim=-1)
+    probs = vals.softmax(dim=-1)
+    out = torch.zeros_like(logits)
+    return out.scatter(-1, idx, probs)
+
+
+def _mix32(x: Tensor) -> Tensor:
+    """Bijective 32-bit unsigned integer hash mixer computed safely inside non-negative int64."""
+    x = ((x ^ (x >> 16)) * 0x045D9F3B) & 0xFFFFFFFF
+    x = ((x ^ (x >> 16)) * 0x045D9F3B) & 0xFFFFFFFF
+    return x ^ (x >> 16)
+
+
+def _route_signs(route_salt: Tensor, ah: int, table_idx: int, r: int, dtype: torch.dtype) -> Tensor:
+    """Derive deterministic Rademacher {-1, +1} signs of shape [B, ah, 3, r] from int64 route_salt."""
+    lo = route_salt & 0xFFFFFFFF
+    hi = (route_salt >> 32) & 0xFFFFFFFF
+    dev = route_salt.device
+    a = torch.arange(ah, device=dev, dtype=torch.int64)[:, None, None]
+    m = torch.arange(3, device=dev, dtype=torch.int64)[None, :, None]
+    d = torch.arange(r, device=dev, dtype=torch.int64)[None, None, :]
+    idx = (((a * 2 + table_idx) * 3 + m) * r + d) & 0xFFFFFFFF
+    tag = (idx * 0x09E3779B + 0x7F4A7C15) & 0xFFFFFFFF
+    h = _mix32((_mix32((lo[:, None, None, None] ^ tag[None]) & 0xFFFFFFFF) ^ hi[:, None, None, None]) & 0xFFFFFFFF)
+    return torch.where((h & 1) == 0, 1.0, -1.0).to(dtype)
+
+
+def _fwht_norm(v: Tensor) -> Tensor:
+    """Exact normalized Fast Walsh-Hadamard Transform along last power-of-2 dimension."""
+    p = v.shape[-1]
+    if p <= 1:
+        return v
+    h = v
+    stride = 1
+    while stride < p:
+        h2 = h.reshape(*h.shape[:-1], p // (2 * stride), 2, stride)
+        a, b = h2[..., 0, :], h2[..., 1, :]
+        h = torch.stack((a + b, a - b), dim=-2).reshape(h.shape)
+        stride *= 2
+    return h * (1.0 / math.sqrt(float(p)))
+
+
+def apply_salted_orthogonal(x: Tensor, route_salt: Tensor, *, table_idx: int = 0) -> Tensor:
+    """Apply exact 3-round overlapping-WHT SORF orthogonal transform Q(salt, head, table) to x.
+
+    Supports arbitrary last-dim ``r >= 1`` (power-of-2 and non-power-of-2 such as ``r = 12``),
+    is exact orthogonal (``Q^T Q = I``), fully differentiable w.r.t. ``x``, CUDA-Graph-safe,
+    and bit-exact reproducible across PyTorch CPU/CUDA and native Rust.
+
+    Args:
+      x: Tensor of shape ``[ah, J, r]`` or ``[B, ah, J, r]``.
+      route_salt: Tensor of shape ``[B]`` with ``int64`` per-stream salts.
+      table_idx: Independent table index in ``{0, 1}`` (used by ``dual_hash_routing``).
+    """
+    if x.ndim == 3:
+        x_in = x.unsqueeze(0).expand(route_salt.shape[0], -1, -1, -1)
+    elif x.ndim == 4:
+        x_in = x
+    else:
+        raise ValueError("apply_salted_orthogonal expects x with shape [ah, J, r] or [B, ah, J, r]")
+    _, ah, _, r = x_in.shape
+    signs = _route_signs(route_salt, ah, table_idx, r, x_in.dtype)  # [B, ah, 3, r]
+    p = 1 << (r.bit_length() - 1)
+    y = x_in
+    for m in range(3):
+        y = y * signs[:, :, m : m + 1, :]
+        if p > 1:
+            if p == r:
+                y = _fwht_norm(y)
+            else:
+                y = torch.cat((_fwht_norm(y[..., :p]), y[..., p:]), dim=-1)
+                y = torch.cat((y[..., : r - p], _fwht_norm(y[..., r - p :])), dim=-1)
+    return y
+
+
+class _FP32LinearFn(torch.autograd.Function):
+    """FP32 SGEMM linear forward & backward immune to outer FP16-AMP non-Tensor-Core slowdown."""
+
+    @staticmethod
+    def forward(ctx, x: Tensor, weight: Tensor, bias: Tensor | None, out_dtype: torch.dtype | None) -> Tensor:
+        ctx.save_for_backward(x, weight)
+        ctx.has_bias = bias is not None
+        with torch.amp.autocast("cuda", enabled=False):
+            out = F.linear(x.float(), weight, bias)
+            if out_dtype is not None and out.dtype != out_dtype:
+                out = out.to(out_dtype)
+            return out
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor):
+        x, weight = ctx.saved_tensors
+        need_x, need_w, need_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        with torch.amp.autocast("cuda", enabled=False):
+            g_f = grad_out.float()
+            g2 = g_f.reshape(-1, g_f.shape[-1])
+            gx = torch.mm(g2, weight).reshape_as(x).to(x.dtype) if need_x else None
+            gw = torch.mm(g2.T, x.float().reshape(-1, x.shape[-1])) if need_w else None
+            gb = g2.sum(dim=0) if (ctx.has_bias and need_b) else None
+        return gx, gw, gb, None
+
+
+def _fp32_linear(x: Tensor, weight: Tensor, bias: Tensor | None = None, out_dtype: torch.dtype | None = None) -> Tensor:
+    if not torch.is_grad_enabled() or torch.jit.is_tracing():
+        with torch.amp.autocast("cuda", enabled=False):
+            out = F.linear(x.float(), weight, bias)
+            return out if (out_dtype is None or out.dtype == out_dtype) else out.to(out_dtype)
+    return _FP32LinearFn.apply(x, weight, bias, out_dtype)
+
+
+def _use_fp32_amp_gemm(x: Tensor, weight: Tensor) -> bool:
+    """Return True when bypassing FP16-AMP GEMM avoids non-Tensor-Core cuBLAS slowdown."""
+    return (
+        x.is_cuda
+        and x.shape[1] > 1
+        and weight.dtype == torch.float32
+        and torch.is_autocast_enabled("cuda")
+        and torch.get_autocast_dtype("cuda") == torch.float16
+        and not cuda_fp16_gemm_faster(x.device)
+    )
+
+
 class SHRFDeltaLayer(nn.Module):
     """Dual-Mode Routed Delta-Forest sequence memory layer.
 
@@ -550,6 +701,7 @@ class SHRFDeltaLayer(nn.Module):
         self.last_aux = 0.0
         self._w_cat_cache = None
         self._route_cache = None
+        self._base_route_cache = None
 
     def _stream_stamp(self):
         tensors = [
@@ -599,9 +751,18 @@ class SHRFDeltaLayer(nn.Module):
             if (c.use_short_conv and c.short_conv_size > 1) else 0
         )
         conv_elem_size = self.ak.weight.element_size()
-        return batch * (floats * elem_size + conv_floats * conv_elem_size + 8)
+        salt_bytes = 8 if (c.randomized_routing or c.dual_hash_routing) else 0
+        return batch * (floats * elem_size + conv_floats * conv_elem_size + 8 + salt_bytes)
 
-    def init_state(self, B: int, device=None, dtype=None, *, bind: bool = True) -> SHRFDeltaState:
+    def init_state(
+        self,
+        B: int,
+        device=None,
+        dtype=None,
+        *,
+        bind: bool = True,
+        route_salt: Tensor | None = None,
+    ) -> SHRFDeltaState:
         c = self.cfg
         device = self.ak.weight.device if device is None else device
         dtype = (torch.float64 if self.ak.weight.dtype == torch.float64 else torch.float32) if dtype is None else dtype
@@ -616,7 +777,23 @@ class SHRFDeltaLayer(nn.Module):
             )
             if (c.use_short_conv and c.short_conv_size > 1) else None
         )
-        state = SHRFDeltaState(memory=memory, previous_key=previous_key, count=count, conv_state=conv_state)
+        if c.randomized_routing or c.dual_hash_routing:
+            if route_salt is None:
+                salt = torch.randint(-(1 << 63), (1 << 63) - 1, (B,), device=device, dtype=torch.int64)
+            else:
+                if (
+                    not isinstance(route_salt, Tensor)
+                    or route_salt.shape != (B,)
+                    or route_salt.is_floating_point()
+                    or route_salt.is_complex()
+                ):
+                    raise ValueError("route_salt must be an integer tensor with shape [batch]")
+                salt = route_salt.to(device=device, dtype=torch.int64).clone()
+        else:
+            salt = None
+        state = SHRFDeltaState(
+            memory=memory, previous_key=previous_key, count=count, conv_state=conv_state, route_salt=salt,
+        )
         if bind:
             self._bind_state(state)
         return state
@@ -654,6 +831,7 @@ class SHRFDeltaLayer(nn.Module):
     def _fused_proj_tensor(self, x: Tensor):
         weights, biases, splits = self._collect_proj_weights_and_biases()
         tracked = (*weights, *biases)
+        fp32_amp = _use_fp32_amp_gemm(x, weights[0])
         if not torch.is_grad_enabled() and not any(t.is_inference() for t in tracked):
             key = (x.device, tuple((id(t), t.data_ptr(), t._version, t.dtype) for t in tracked))
             cached = self._w_cat_cache
@@ -667,9 +845,13 @@ class SHRFDeltaLayer(nn.Module):
                     self._w_cat_cache = (key, w_cat, b_cat)
                 elif cached is not None and not capturing:
                     self._w_cat_cache = None
+            if fp32_amp:
+                return _fp32_linear(x, w_cat, b_cat, out_dtype=torch.float16), splits
             return F.linear(x, w_cat, b_cat), splits
         w_cat = torch.cat(weights, dim=0)
         b_cat = self._build_b_cat(w_cat, biases, splits)
+        if fp32_amp:
+            return _fp32_linear(x, w_cat, b_cat, out_dtype=torch.float16), splits
         return F.linear(x, w_cat, b_cat), splits
 
     def _fused_projections(self, x: Tensor):
@@ -719,9 +901,115 @@ class SHRFDeltaLayer(nn.Module):
         rb = self.a_rbias.to(dtype) * inv_tau
         return rd_t, rb
 
+    def _get_base_route_params(self, dtype: torch.dtype) -> tuple[Tensor, Tensor]:
+        """Return normalized [ah, J, r] base routing anchors and scaled [ah, J] bias."""
+        c = self.cfg
+        inv_tau = 1.0 / c.route_tau
+        ah = c.assoc_heads
+        if (
+            not torch.is_grad_enabled()
+            and not self.a_route.is_inference()
+            and not self.a_rbias.is_inference()
+        ):
+            key = (
+                self.a_route.device,
+                dtype,
+                id(self.a_route), self.a_route.data_ptr(), self.a_route._version,
+                id(self.a_rbias), self.a_rbias.data_ptr(), self.a_rbias._version,
+                c.route_tau,
+            )
+            cached = self._base_route_cache
+            if cached is not None and cached[0] == key:
+                return cached[1], cached[2]
+            base = F.normalize(self.a_route.to(dtype), dim=-1, eps=1e-6)
+            base_3d = (base.unsqueeze(0) if ah == 1 else base).contiguous()
+            rb = (self.a_rbias.to(dtype).unsqueeze(0) if ah == 1 else self.a_rbias.to(dtype)).contiguous() * inv_tau
+            capturing = self.a_route.is_cuda and torch.cuda.is_current_stream_capturing()
+            if not torch.is_inference_mode_enabled() and not capturing:
+                self._base_route_cache = (key, base_3d, rb)
+            elif cached is not None and not capturing:
+                self._base_route_cache = None
+            return base_3d, rb
+        base = F.normalize(self.a_route.to(dtype), dim=-1, eps=1e-6)
+        base_3d = base.unsqueeze(0) if ah == 1 else base
+        rb = (self.a_rbias.to(dtype).unsqueeze(0) if ah == 1 else self.a_rbias.to(dtype)) * inv_tau
+        return base_3d, rb
+
+    def effective_route_params(
+        self,
+        route_salt: Tensor | None = None,
+        *,
+        dtype: torch.dtype | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Return unit-norm effective routing anchors and unscaled biases for deterministic or salted routing.
+
+        Returns:
+          ``(route_dir, route_bias)`` where ``route_bias`` has shape ``[ah, J]`` and ``route_dir``
+          has shape ``[B, ah, J, r]`` when salted (``randomized_routing`` or ``dual_hash_routing``
+          with non-None ``route_salt``) or ``[ah, J, r]`` when deterministic.
+        """
+        c = self.cfg
+        ah = c.assoc_heads
+        target_dtype = (
+            (torch.float64 if self.a_route.dtype == torch.float64 else torch.float32)
+            if dtype is None else dtype
+        )
+        base = F.normalize(self.a_route.to(target_dtype), dim=-1, eps=1e-6)
+        base_3d = base.unsqueeze(0) if ah == 1 else base
+        rb_2d = self.a_rbias.to(target_dtype).unsqueeze(0) if ah == 1 else self.a_rbias.to(target_dtype)
+        if not (c.randomized_routing or c.dual_hash_routing) or route_salt is None:
+            return base_3d, rb_2d
+        if (
+            not torch.is_grad_enabled()
+            and not torch.jit.is_tracing()
+            and base_3d.is_cuda
+            and route_salt.is_cuda
+            and target_dtype == torch.float32
+            and c.r_key <= 64
+            and _cuda_module_available()
+        ):
+            return cuda_delta_salted_route(base_3d, route_salt, c.dual_hash_routing, 1.0), rb_2d
+        if c.dual_hash_routing:
+            j0 = c.assoc_slots // 2
+            rd0 = apply_salted_orthogonal(base_3d[:, :j0], route_salt, table_idx=0)
+            rd1 = apply_salted_orthogonal(base_3d[:, j0:], route_salt, table_idx=1)
+            return torch.cat((rd0, rd1), dim=-2), rb_2d
+        return apply_salted_orthogonal(base_3d, route_salt, table_idx=0), rb_2d
+
+    def compute_route_probs(
+        self,
+        keys: Tensor,
+        route_salt: Tensor | None = None,
+    ) -> tuple[Tensor, Tensor]:
+        """Compute exact routing logits and sparse slot probabilities ``[B, T, ah, J]`` for ``keys``.
+
+        Accepts ``keys`` of shape ``[B, T, ah, r]`` (or ``[B, T, r]`` when ``assoc_heads == 1``).
+        """
+        c = self.cfg
+        ah = c.assoc_heads
+        if keys.ndim == 3 and ah == 1:
+            k_4d = keys.unsqueeze(2)
+        elif keys.ndim == 4 and keys.shape[2] == ah:
+            k_4d = keys
+        else:
+            raise ValueError(f"Expected keys of shape [B, T, {ah}, {c.r_key}]")
+        work_dtype = torch.float32 if k_4d.dtype in (torch.float16, torch.bfloat16) else k_4d.dtype
+        k_norm = F.normalize(k_4d.to(work_dtype), dim=-1, eps=1e-6)
+        with torch.autocast(device_type=keys.device.type, enabled=False):
+            route_dir, route_bias = self.effective_route_params(route_salt, dtype=work_dtype)
+            inv_tau = 1.0 / c.route_tau
+            logits = (
+                torch.matmul(k_norm.transpose(1, 2), route_dir.transpose(-1, -2)).transpose(1, 2)
+                + route_bias
+            ) * inv_tau
+            probs = _route_probs(logits, c.assoc_top_k, c.dual_hash_routing)
+        return logits, probs
+
     def _prewarm_fused_projections(self) -> None:
         """Populate non-inference _w_cat_cache and _route_cache before CUDA Graph capture."""
         weights, biases, splits = self._collect_proj_weights_and_biases()
+        if weights[0].is_cuda:
+            cuda_fp16_gemm_faster(weights[0].device)
         tracked = (*weights, *biases)
         if not any(t.is_inference() for t in tracked):
             key = (weights[0].device, tuple((id(t), t.data_ptr(), t._version, t.dtype) for t in tracked))
@@ -754,6 +1042,20 @@ class SHRFDeltaLayer(nn.Module):
                     )
                     rb = self.a_rbias.to(work_dtype) * inv_tau
                     self._route_cache = (rkey, rd_t, rb)
+            bcached = self._base_route_cache
+            if bcached is None or bcached[0] != rkey:
+                with (
+                    torch.inference_mode(False),
+                    torch.no_grad(),
+                    torch.autocast(device_type=self.a_route.device.type, enabled=False),
+                ):
+                    ah = self.cfg.assoc_heads
+                    base = F.normalize(self.a_route.to(work_dtype), dim=-1, eps=1e-6)
+                    base_3d = (base.unsqueeze(0) if ah == 1 else base).contiguous()
+                    rb_2d = (
+                        self.a_rbias.to(work_dtype).unsqueeze(0) if ah == 1 else self.a_rbias.to(work_dtype)
+                    ).contiguous() * inv_tau
+                    self._base_route_cache = (rkey, base_3d, rb_2d)
 
     def _span_t1_fused_cuda(self, x: Tensor, state: SHRFDeltaState):
         """Ultra-low-launch-overhead T=1 CUDA fast path (CUDA-Graph-safe, strictly in-place)."""
@@ -766,6 +1068,8 @@ class SHRFDeltaLayer(nn.Module):
             state.count = state.count.clone()
             if state.conv_state is not None:
                 state.conv_state = state.conv_state.clone()
+            if state.route_salt is not None:
+                state.route_salt = state.route_salt.clone()
             state._cow_shared = False
 
         proj_3d, splits = self._fused_proj_tensor(x)
@@ -817,18 +1121,33 @@ class SHRFDeltaLayer(nn.Module):
             ak_w = ak_s
 
         with torch.autocast(device_type=x.device.type, enabled=False):
-            rd_t, rb = self._get_scaled_route_params(torch.float32)
             k_top = c.assoc_top_k
-            if ah == 1:
-                qa_cat = torch.stack((aq_s[:, 0], ak_w[:, 0]), dim=1)  # [B, 2, r]
-                rw = torch.matmul(qa_cat, rd_t) + rb  # [B, 2, J]
-                r_vals, r_idx = rw[:, 0:1].topk(k_top, dim=-1)  # [B, 1, k_top]
-                w_vals, w_idx = rw[:, 1:2].topk(k_top, dim=-1)
-            else:
+            if c.randomized_routing or c.dual_hash_routing:
+                base_3d, rb_2d = self._get_base_route_params(torch.float32)
+                inv_tau = 1.0 / c.route_tau
+                rd_eff = cuda_delta_salted_route(
+                    base_3d, state.route_salt, c.dual_hash_routing, inv_tau,
+                )  # [B, ah, J, r]
                 qa_cat = torch.stack((aq_s, ak_w), dim=2)  # [B, ah, 2, r]
-                rw = torch.matmul(qa_cat, rd_t) + rb.unsqueeze(1)  # [B, ah, 2, J]
-                r_vals, r_idx = rw[:, :, 0].topk(k_top, dim=-1)  # [B, ah, k_top]
-                w_vals, w_idx = rw[:, :, 1].topk(k_top, dim=-1)
+                rw = torch.matmul(qa_cat, rd_eff.transpose(-1, -2)) + rb_2d.unsqueeze(0).unsqueeze(2)
+                if c.dual_hash_routing:
+                    r_vals, r_idx = _dual_hash_topk(rw[:, :, 0], k_top)
+                    w_vals, w_idx = _dual_hash_topk(rw[:, :, 1], k_top)
+                else:
+                    r_vals, r_idx = rw[:, :, 0].topk(k_top, dim=-1)
+                    w_vals, w_idx = rw[:, :, 1].topk(k_top, dim=-1)
+            else:
+                rd_t, rb = self._get_scaled_route_params(torch.float32)
+                if ah == 1:
+                    qa_cat = torch.stack((aq_s[:, 0], ak_w[:, 0]), dim=1)  # [B, 2, r]
+                    rw = torch.matmul(qa_cat, rd_t) + rb  # [B, 2, J]
+                    r_vals, r_idx = rw[:, 0:1].topk(k_top, dim=-1)  # [B, 1, k_top]
+                    w_vals, w_idx = rw[:, 1:2].topk(k_top, dim=-1)
+                else:
+                    qa_cat = torch.stack((aq_s, ak_w), dim=2)  # [B, ah, 2, r]
+                    rw = torch.matmul(qa_cat, rd_t) + rb.unsqueeze(1)  # [B, ah, 2, J]
+                    r_vals, r_idx = rw[:, :, 0].topk(k_top, dim=-1)  # [B, ah, k_top]
+                    w_vals, w_idx = rw[:, :, 1].topk(k_top, dim=-1)
             r_probs = r_vals.softmax(dim=-1)
             w_probs = w_vals.softmax(dim=-1)
             w_beta = abeta.unsqueeze(-1) * w_probs
@@ -890,6 +1209,15 @@ class SHRFDeltaLayer(nn.Module):
             and c.assoc_top_k is not None
             and c.assoc_top_k < J
             and (
+                not (c.randomized_routing or c.dual_hash_routing)
+                or (
+                    state.route_salt is not None
+                    and state.route_salt.is_cuda
+                    and state.route_salt.dtype == torch.int64
+                    and state.route_salt.is_contiguous()
+                )
+            )
+            and (
                 self.short_conv is None
                 or (
                     (self.short_conv.bias is None or self.short_conv.bias.dtype == self.short_conv.weight.dtype)
@@ -905,6 +1233,7 @@ class SHRFDeltaLayer(nn.Module):
         ):
             return self._span_t1_fused_cuda(x, state)
 
+        fp32_amp = _use_fp32_amp_gemm(x, self.sq.weight)
         sq_r, sk_r, sv_r, ak_raw, aq_d, av_r, sa_r, sb_r, ab_r, a_alpha_r, o_gate_r, qk_cat = (
             self._fused_projections(x)
         )
@@ -971,6 +1300,8 @@ class SHRFDeltaLayer(nn.Module):
             state.count = state.count.clone()
             if state.conv_state is not None:
                 state.conv_state = state.conv_state.clone()
+            if state.route_salt is not None:
+                state.route_salt = state.route_salt.clone()
             state._cow_shared = False
 
         if self.a_surprise is not None:
@@ -1043,7 +1374,10 @@ class SHRFDeltaLayer(nn.Module):
                         )
                 y_sem = y_sem_t.transpose(1, 2).flatten(-2)
                 surprise_err = sv.transpose(1, 2).flatten(-2) - y_sem.to(sv.dtype)
-            ab_r = ab_r + self.a_surprise(surprise_err.to(self.a_surprise.weight.dtype))
+            if fp32_amp and self.a_surprise.weight.dtype == torch.float32:
+                ab_r = ab_r + _fp32_linear(surprise_err, self.a_surprise.weight, self.a_surprise.bias, out_dtype=ab_r.dtype)
+            else:
+                ab_r = ab_r + self.a_surprise(surprise_err.to(self.a_surprise.weight.dtype))
         else:
             y_sem_t = next_sem_mem = None
 
@@ -1068,19 +1402,30 @@ class SHRFDeltaLayer(nn.Module):
             ak_w = ak
 
         with torch.autocast(device_type=x.device.type, enabled=False):
-            route_dir = F.normalize(self.a_route.to(aq.dtype), dim=-1, eps=1e-6)
-            route_bias = self.a_rbias.to(aq.dtype)
             inv_tau = 1.0 / c.route_tau
-            if ah == 1:
-                aq_s, akw_s = aq[:, :, 0], ak_w[:, :, 0]
-                r_read_logits = (aq_s @ route_dir.T + route_bias) * inv_tau  # [B, T, J]
-                r_write_logits = (akw_s @ route_dir.T + route_bias) * inv_tau
-            else:
-                # route_dir: [ah, J, r], aq/ak_w: [B, T, ah, r]
-                rd_t = route_dir.transpose(-1, -2)  # [ah, r, J]
+            if c.randomized_routing or c.dual_hash_routing:
+                route_dir, route_bias = self.effective_route_params(state.route_salt, dtype=aq.dtype)
                 qa_cat = torch.cat((aq, ak_w), dim=1).transpose(1, 2)  # [B, ah, 2*T, r]
-                rw_logits = (torch.matmul(qa_cat, rd_t).transpose(1, 2) + route_bias) * inv_tau
+                rw_logits = (
+                    torch.matmul(qa_cat, route_dir.transpose(-1, -2)).transpose(1, 2) + route_bias
+                ) * inv_tau  # [B, 2*T, ah, J]
                 r_read_logits, r_write_logits = rw_logits.chunk(2, dim=1)
+                if ah == 1:
+                    r_read_logits = r_read_logits[:, :, 0]
+                    r_write_logits = r_write_logits[:, :, 0]
+            else:
+                route_dir = F.normalize(self.a_route.to(aq.dtype), dim=-1, eps=1e-6)
+                route_bias = self.a_rbias.to(aq.dtype)
+                if ah == 1:
+                    aq_s, akw_s = aq[:, :, 0], ak_w[:, :, 0]
+                    r_read_logits = (aq_s @ route_dir.T + route_bias) * inv_tau  # [B, T, J]
+                    r_write_logits = (akw_s @ route_dir.T + route_bias) * inv_tau
+                else:
+                    # route_dir: [ah, J, r], aq/ak_w: [B, T, ah, r]
+                    rd_t = route_dir.transpose(-1, -2)  # [ah, r, J]
+                    qa_cat = torch.cat((aq, ak_w), dim=1).transpose(1, 2)  # [B, ah, 2*T, r]
+                    rw_logits = (torch.matmul(qa_cat, rd_t).transpose(1, 2) + route_bias) * inv_tau
+                    r_read_logits, r_write_logits = rw_logits.chunk(2, dim=1)
 
         in_place_updated = False
         r_read_bal = r_write_bal = None
@@ -1097,8 +1442,12 @@ class SHRFDeltaLayer(nn.Module):
                 r_read_logits = r_read_logits.unsqueeze(2)
                 r_write_logits = r_write_logits.unsqueeze(2)
             k_top = c.assoc_top_k
-            r_vals, r_idx = r_read_logits[:, 0].topk(k_top, dim=-1)  # [B, ah, k_top]
-            w_vals, w_idx = r_write_logits[:, 0].topk(k_top, dim=-1)
+            if c.dual_hash_routing:
+                r_vals, r_idx = _dual_hash_topk(r_read_logits[:, 0], k_top)  # [B, ah, k_top]
+                w_vals, w_idx = _dual_hash_topk(r_write_logits[:, 0], k_top)
+            else:
+                r_vals, r_idx = r_read_logits[:, 0].topk(k_top, dim=-1)  # [B, ah, k_top]
+                w_vals, w_idx = r_write_logits[:, 0].topk(k_top, dim=-1)
             r_probs = r_vals.softmax(dim=-1)
             w_probs = w_vals.softmax(dim=-1)
 
@@ -1164,8 +1513,8 @@ class SHRFDeltaLayer(nn.Module):
         else:
             r_read_logits_4d = r_read_logits.unsqueeze(2) if ah == 1 else r_read_logits
             r_write_logits_4d = r_write_logits.unsqueeze(2) if ah == 1 else r_write_logits
-            r_read = _topk_softmax(r_read_logits_4d, c.assoc_top_k)  # [B, T, ah, J]
-            r_write = _topk_softmax(r_write_logits_4d, c.assoc_top_k)
+            r_read = _route_probs(r_read_logits_4d, c.assoc_top_k, c.dual_hash_routing)  # [B, T, ah, J]
+            r_write = _route_probs(r_write_logits_4d, c.assoc_top_k, c.dual_hash_routing)
             if balance:
                 r_read_bal = r_read
                 r_write_bal = r_write
@@ -1262,7 +1611,10 @@ class SHRFDeltaLayer(nn.Module):
             y_cat_f = (y_h_norm * self.o_norm.to(y_h_norm.dtype)).flatten(-2)
         if o_gate_r is not None:
             y_cat_f = y_cat_f * o_gate_r.to(y_cat_f.dtype).sigmoid()
-        out = self.W_o(y_cat_f.to(self.W_o.weight.dtype))
+        if fp32_amp and self.W_o.weight.dtype == torch.float32:
+            out = _fp32_linear(y_cat_f, self.W_o.weight, self.W_o.bias, out_dtype=torch.get_autocast_dtype("cuda"))
+        else:
+            out = self.W_o(y_cat_f.to(self.W_o.weight.dtype))
 
         next_prev = ak[:, -1].to(state.previous_key.dtype).contiguous()
         if not in_place_updated:
@@ -1357,6 +1709,12 @@ class SHRFDeltaLayer(nn.Module):
                     state.conv_state is None
                     or state.conv_state.shape != (B, 2 * c.sem_heads * c.r_key, c.short_conv_size - 1)
                     or state.conv_state.device != x.device
+                ))
+                or ((c.randomized_routing or c.dual_hash_routing) and (
+                    state.route_salt is None
+                    or state.route_salt.shape != (B,)
+                    or state.route_salt.dtype != torch.int64
+                    or state.route_salt.device != x.device
                 ))):
             raise ValueError("Invalid recurrent storage for this delta layer")
         if write_weight is not None and write_weight.shape != (B, T):

@@ -13,6 +13,7 @@ from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 
 from . import _snapshot
+from ._cuda_ops import cuda_fp16_gemm_faster
 from ._stream import (
     fast_mode,
     is_fast_mode,
@@ -63,7 +64,12 @@ def omega_v2_defaults(width: int) -> dict[str, Any]:
     }
 
 
-def omega_v3_defaults(width: int) -> dict[str, Any]:
+def omega_v3_defaults(
+    width: int,
+    *,
+    randomized_routing: bool = False,
+    dual_hash_routing: bool = False,
+) -> dict[str, Any]:
     """Return scalable SHRFDeltaConfig overrides for omega_v3 / hybrid_v3 presets."""
     if width >= 256:
         r_k, d_v = 64, 64
@@ -90,6 +96,8 @@ def omega_v3_defaults(width: int) -> dict[str, Any]:
         "use_output_gate": True,
         "assoc_decay": False,
         "decay_bias_range": (-2.0, 5.5),
+        "randomized_routing": bool(randomized_routing),
+        "dual_hash_routing": bool(dual_hash_routing),
     }
 
 
@@ -145,7 +153,17 @@ def resolve_layer_types(layer_types: Sequence[str] | str | None, layers: int,
 def _resolve_gemm_dtype(a: Tensor, b: Tensor) -> torch.dtype:
     device_type = a.device.type
     if torch.is_autocast_enabled(device_type):
-        return torch.get_autocast_dtype(device_type)
+        amp_dtype = torch.get_autocast_dtype(device_type)
+        if (
+            device_type == "cuda"
+            and amp_dtype == torch.float16
+            and a.dtype == torch.float32
+            and b.dtype == torch.float32
+            and a.shape[0] > 1
+            and not cuda_fp16_gemm_faster(a.device)
+        ):
+            return torch.float32
+        return amp_dtype
     if a.dtype != b.dtype:
         return torch.promote_types(a.dtype, b.dtype)
     return a.dtype
@@ -1128,6 +1146,9 @@ class SHRFDecoder(nn.Module):
         self.load_state_dict(expanded, strict=True)
 
     def _output_weight(self) -> Tensor:
+        override = getattr(self, "_amp_output_weight_override", None)
+        if override is not None:
+            return override
         return self.embed.weight if self.tie_word_embeddings else self.lm_head.weight
 
     def compute_loss(self, hidden: Tensor, targets: Tensor, *,
