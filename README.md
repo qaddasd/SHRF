@@ -6,7 +6,7 @@
 [![Rust Zero-Dep](https://img.shields.io/badge/Rust-shrf--core%20(0%20deps)-dea584.svg)](rust/shrf-core/Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-> **Abstract.** **SHRF** (*Shrinkage Heap Regression Forest*) and **SHRF-Omega** (`SHRFDeltaLayer`, presets `omega_v2`, `omega_v3`, and `hybrid_v3`) implement a modular sequence-memory architecture for causal language models combining strictly $O(1)$ recurrent state per token, exact zero-decay-safe chunkwise WY parallel training, Householder-generalized Delta-Rule updates ($\beta_t \in (0, 2]$) for cyclic state tracking, per-stream salted randomized associative routing motivated by dynamic dictionary lower bounds (Yingchareonthawornchai & Zuzic, 2026), end-to-end packed document isolation (`reset_mask`), static-cache CUDA Graph decoding, and a zero-external-dependency native Rust inference ecosystem (`shrf-core`: FP32/Q8_0/Q4_0 AVX2+FMA engine, keyed SipHash-1-3 `EpisodicStore`, native ByteLevel BPE tokenizer, `shrf-cli`, `shrf-serve`, and `shrf-bench`).
+> **Abstract.** **SHRF** (*Shrinkage Heap Regression Forest*) and **SHRF-Omega** (`SHRFDeltaLayer`, presets `omega_v2`, `omega_v3`, and `hybrid_v3`) implement a modular sequence-memory architecture for causal language models combining strictly $`O(1)`$ recurrent state per token, exact zero-decay-safe chunkwise WY parallel training, Householder-generalized Delta-Rule updates ($`\beta_t \in (0, 2]`$) for cyclic state tracking, per-stream salted randomized associative routing motivated by dynamic dictionary lower bounds (Yingchareonthawornchai & Zuzic, 2026), end-to-end packed document isolation (`reset_mask`), static-cache CUDA Graph decoding, and a zero-external-dependency native Rust inference ecosystem (`shrf-core`: FP32/Q8_0/Q4_0 AVX2+FMA engine, keyed SipHash-1-3 `EpisodicStore`, native ByteLevel BPE tokenizer, `shrf-cli`, `shrf-serve`, and `shrf-bench`).
 
 [Mathematical Formalization](docs/FORMALIZATION.md) · [Rust Ecosystem Spec](docs/RUST_ECOSYSTEM.md) · [Complexity Model](docs/COMPLEXITY.md) · [Benchmark Ledger](RESULTS.md) · [Streaming & Snapshots](docs/STREAMING.md) · [Reproducing Experiments](docs/REPRODUCING.md) · [Critical Audit & Roadmap](SHRF_CRITICAL_AUDIT_AND_ROADMAP.md)
 
@@ -14,23 +14,23 @@
 
 ## 1. Motivation & Theoretical Foundations
 
-### 1.1 $O(1)$ Recurrent State, Householder Delta-Rule, and Prior-Surprise Gating
-Standard Transformer decoders maintain a key-value cache whose memory and per-token decode arithmetic grow linearly with sequence length $T$, forcing quadratic $O(T^2)$ training complexity. Conversely, classical linear RNNs with purely positive decays ($\alpha_t \in (0, 1)$, $\beta_t \in (0, 1]$) suffer from two fundamental bottlenecks: (i) strictly non-negative state-transition eigenvalues prevent exact parity or cyclic group tracking ($\mathbb{Z}_2, \mathbb{Z}_4$), and (ii) fixed-rank dense states experience capacity interference when overwriting long-range key-value bindings.
+### 1.1 $`O(1)`$ Recurrent State, Householder Delta-Rule, and Prior-Surprise Gating
+Standard Transformer decoders maintain a key-value cache whose memory and per-token decode arithmetic grow linearly with sequence length $`T`$, forcing quadratic $`O(T^2)`$ training complexity. Conversely, classical linear RNNs with purely positive decays ($`\alpha_t \in (0, 1)`$, $`\beta_t \in (0, 1]`$) suffer from two fundamental bottlenecks: (i) strictly non-negative state-transition eigenvalues prevent exact parity or cyclic group tracking ($`\mathbb{Z}_2, \mathbb{Z}_4`$), and (ii) fixed-rank dense states experience capacity interference when overwriting long-range key-value bindings.
 
-**SHRF-Omega v3 (`SHRFDeltaLayer`)** addresses both issues within a unified $O(1)$-state architecture:
-1. **Householder Delta-Rule Updates (`beta_scale = 2.0`):** Extending step rates to $\beta_t \in (0, 2]$ permits eigenvalues of the rank-1 update operator $(I - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)$ to reach $-1$ (exact Householder reflections) while preserving spectral stability $\|I - \beta_t \mathbf{k}_t \mathbf{k}_t^\top\|_2 \le 1$, unlocking exact length-extrapolated state tracking.
-2. **Dual-Mode Semantic + Routed Associative Memory:** Multi-timescale semantic KDA heads (`sem_heads`) capture continuous local and global language statistics, while sparse top-$k$ key-routed associative slots (`assoc_heads * assoc_slots`) provide low-interference persistent bindings with exact Delta overwriting.
-3. **Causal Pre-Update Surprise Gating (`prior_surprise = True`, `write_lag = 0`):** Associative write gates are modulated by the strictly pre-update semantic prediction error $\mathbf{v}_t^{\text{sem}} - (S_{t-1}^{\text{sem}})^\top (\boldsymbol{\alpha}_t \odot \mathbf{k}_t)$, computed in a single fused WY scan pass (`return_pred=True`) without a hardcoded single-token `pos+1` shortcut.
+**SHRF-Omega v3 (`SHRFDeltaLayer`)** addresses both issues within a unified $`O(1)`$-state architecture:
+1. **Householder Delta-Rule Updates (`beta_scale = 2.0`):** Extending step rates to $`\beta_t \in (0, 2]`$ permits eigenvalues of the rank-1 update operator $`(I - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)`$ to reach $`-1`$ (exact Householder reflections) while preserving spectral stability $`\|I - \beta_t \mathbf{k}_t \mathbf{k}_t^\top\|_2 \le 1`$, unlocking exact length-extrapolated state tracking.
+2. **Dual-Mode Semantic + Routed Associative Memory:** Multi-timescale semantic KDA heads (`sem_heads`) capture continuous local and global language statistics, while sparse top-$`k`$ key-routed associative slots (`assoc_heads * assoc_slots`) provide low-interference persistent bindings with exact Delta overwriting.
+3. **Causal Pre-Update Surprise Gating (`prior_surprise = True`, `write_lag = 0`):** Associative write gates are modulated by the strictly pre-update semantic prediction error $`\mathbf{v}_t^{\text{sem}} - (S_{t-1}^{\text{sem}})^\top (\boldsymbol{\alpha}_t \odot \mathbf{k}_t)`$, computed in a single fused WY scan pass (`return_pred=True`) without a hardcoded single-token `pos+1` shortcut.
 
 ### 1.2 Connection to Dynamic Dictionary Lower Bounds (arXiv:2612.15100)
-Whereas Fredman, Komlós, and Szemerédi (1984) proved that *static* dictionaries of $N$ keys admit deterministic $O(N)$-space structures with worst-case $O(1)$ lookups, **Yingchareonthawornchai and Zuzic (2026)** (*Constant-Time Dynamic Dictionaries Need Randomness*, `arXiv:2612.15100`, formally verified in Lean) proved that **no deterministic $O(N)$-space dynamic dictionary** can support online insertions and lookups in $O(1)$ time—not even amortized: in the cell-probe model, an adaptive sequence of $O(N)$ operations forces $\Omega(N \log\log\log N)$ total time (and strictly $O(1)$ lookups force polynomial insertion time).
+Whereas Fredman, Komlós, and Szemerédi (1984) proved that *static* dictionaries of $`N`$ keys admit deterministic $`O(N)`$-space structures with worst-case $`O(1)`$ lookups, **Yingchareonthawornchai and Zuzic (2026)** (*Constant-Time Dynamic Dictionaries Need Randomness*, `arXiv:2612.15100`, formally verified in Lean) proved that **no deterministic $`O(N)`$-space dynamic dictionary** can support online insertions and lookups in $`O(1)`$ time—not even amortized: in the cell-probe model, an adaptive sequence of $`O(N)`$ operations forces $`\Omega(N \log\log\log N)`$ total time (and strictly $`O(1)`$ lookups force polynomial insertion time).
 
 We carefully distinguish exact discrete dictionaries from continuous neural memory rather than overclaiming an equivalence:
 - **Exact Discrete Dynamic Dictionary (`rust/shrf-core/src/episodic.rs`):** `EpisodicStore` stores arbitrary exact `(dtype_tag, shape, raw_bytes)` keys with online insert, revision, FIFO eviction, and lookup. Directly operationalizing the lower bound, each store seeds a per-instance 128-bit **keyed SipHash-1-3** Robin-Hood hash table from OS entropy so adaptive key sequences cannot trigger worst-case probe-chain collapse.
-- **Continuous Neural Associative Routing (`shrf/delta.py`):** While `SHRFDeltaLayer` operates on fixed-budget continuous rank-1 slots rather than an asymptotically growing discrete dictionary, a deterministic routing matrix $\hat{A}_{\text{route}}$ induces fixed Voronoi partitions on $\mathbb{S}^{r-1}$ that an adaptive or clustered key stream can collapse onto 1–2 hot slots. SHRF-Omega v3 provides opt-in **per-stream salted orthogonal routing** (`randomized_routing=True`) and **2-table Power-of-Two-Choices salted routing** (`dual_hash_routing=True`) keyed by a per-stream 64-bit `route_salt` persisted in `SHRFDeltaState`, randomizing Voronoi slot boundaries per stream while preserving exact query-key consistency ($\mathbf{q} \approx \mathbf{k}$) and full end-to-end differentiability.
+- **Continuous Neural Associative Routing (`shrf/delta.py`):** While `SHRFDeltaLayer` operates on fixed-budget continuous rank-1 slots rather than an asymptotically growing discrete dictionary, a deterministic routing matrix $`\hat{A}_{\text{route}}`$ induces fixed Voronoi partitions on $`\mathbb{S}^{r-1}`$ that an adaptive or clustered key stream can collapse onto 1–2 hot slots. SHRF-Omega v3 provides opt-in **per-stream salted orthogonal routing** (`randomized_routing=True`) and **2-table Power-of-Two-Choices salted routing** (`dual_hash_routing=True`) keyed by a per-stream 64-bit `route_salt` persisted in `SHRFDeltaState`, randomizing Voronoi slot boundaries per stream while preserving exact query-key consistency ($`\mathbf{q} \approx \mathbf{k}`$) and full end-to-end differentiability.
 
 ### 1.3 Hybrid Composition (`hybrid_v3`) and Packed Document Isolation (`reset_mask`)
-To combine $O(1)$ state tracking and long-context memory efficiency with exact multi-token span copy, SHRF provides arbitrary per-layer composition (`"omega"`, `"omega_v2"`, `"omega_v3"`, `"shrf"`, `"gqa"`, `"swa"`, `"local"`, `"gated_local"`), with **`hybrid_v3`** implementing a canonical **3:1 schedule** (`[omega_v3, omega_v3, omega_v3, gqa]`). All block types and loss paths support end-to-end boolean **`reset_mask`** (`[B, T]`), guaranteeing exact zero-leakage isolation ($\le 10^{-6}$ logit and gradient parity vs standalone documents) during packed multi-document training.
+To combine $`O(1)`$ state tracking and long-context memory efficiency with exact multi-token span copy, SHRF provides arbitrary per-layer composition (`"omega"`, `"omega_v2"`, `"omega_v3"`, `"shrf"`, `"gqa"`, `"swa"`, `"local"`, `"gated_local"`), with **`hybrid_v3`** implementing a canonical **3:1 schedule** (`[omega_v3, omega_v3, omega_v3, gqa]`). All block types and loss paths support end-to-end boolean **`reset_mask`** (`[B, T]`), guaranteeing exact zero-leakage isolation ($`\le 10^{-6}`$ logit and gradient parity vs standalone documents) during packed multi-document training.
 
 ---
 
@@ -39,31 +39,43 @@ To combine $O(1)$ state tracking and long-context memory efficiency with exact m
 A complete derivation of Classic SHRF, SHRF-Omega v2/v3, chunkwise WY parallelization, salted routing, and `reset_mask` invariants is given in [docs/FORMALIZATION.md](docs/FORMALIZATION.md). The core SHRF-Omega v3 equations are summarized below.
 
 ### 2.1 Householder Delta-Rule Recurrence
-With depthwise-convolved, $\ell_2$-normalized keys/queries ($\|\mathbf{k}_t\|_2 = \|\mathbf{q}_t\|_2 = 1$), channel-wise decay $\boldsymbol{\alpha}_t \in (0, 1)^r$, and step rate $\beta_t = s_\beta \sigma(\mathbf{w}_\beta^\top \mathbf{x}_t + b_\beta) \in (0, 2]$ ($s_\beta = 2.0$ in `omega_v3`):
+With depthwise-convolved, $`\ell_2`$-normalized keys/queries ($`\|\mathbf{k}_t\|_2 = \|\mathbf{q}_t\|_2 = 1`$), channel-wise decay $`\boldsymbol{\alpha}_t \in (0, 1)^r`$, and step rate $`\beta_t = s_\beta \sigma(\mathbf{w}_\beta^\top \mathbf{x}_t + b_\beta) \in (0, 2]`$ ($`s_\beta = 2.0`$ in `omega_v3`):
 
-$$D_t = \operatorname{diag}(\boldsymbol{\alpha}_t) S_{t-1}, \qquad \hat{\mathbf{v}}_{t|t-1} = D_t^\top \mathbf{k}_t, \qquad \mathbf{w}_t = \beta_t (\mathbf{v}_t - \hat{\mathbf{v}}_{t|t-1})$$
+$$
+D_t = \mathrm{diag}(\boldsymbol{\alpha}_t) S_{t-1}, \qquad \hat{\mathbf{v}}_{t|t-1} = D_t^\top \mathbf{k}_t, \qquad \mathbf{w}_t = \beta_t (\mathbf{v}_t - \hat{\mathbf{v}}_{t|t-1})
+$$
 
-$$S_t = D_t + \mathbf{k}_t \mathbf{w}_t^\top = (I - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)\operatorname{diag}(\boldsymbol{\alpha}_t) S_{t-1} + \beta_t \mathbf{k}_t \mathbf{v}_t^\top, \qquad \mathbf{y}_t = S_t^\top \mathbf{q}_t$$
+$$
+S_t = D_t + \mathbf{k}_t \mathbf{w}_t^\top = (I - \beta_t \mathbf{k}_t \mathbf{k}_t^\top)\mathrm{diag}(\boldsymbol{\alpha}_t) S_{t-1} + \beta_t \mathbf{k}_t \mathbf{v}_t^\top, \qquad \mathbf{y}_t = S_t^\top \mathbf{q}_t
+$$
 
 ### 2.2 Zero-Decay-Safe Chunkwise WY Parallelization
-Over each chunk of length $C$ (e.g., $C = 32$) with prefix/suffix channel decay products $D_{i,c} = \prod_{m=0}^{i} \alpha_{m,c}$, $E_{i,c} = \prod_{m=i+1}^{C-1} \alpha_{m,c}$, $P_c = D_{C-1,c}$, and strictly lower-triangular key Gram matrix $K_{i,j} = \langle \mathbf{k}_i, \mathbf{k}_j \odot \prod_{m=j+1}^{i} \boldsymbol{\alpha}_m \rangle$ ($i > j$):
+Over each chunk of length $`C`$ (e.g., $`C = 32`$) with prefix/suffix channel decay products $`D_{i,c} = \prod_{m=0}^{i} \alpha_{m,c}`$, $`E_{i,c} = \prod_{m=i+1}^{C-1} \alpha_{m,c}`$, $`P_c = D_{C-1,c}`$, and strictly lower-triangular key Gram matrix $`K_{i,j} = \langle \mathbf{k}_i, \mathbf{k}_j \odot \prod_{m=j+1}^{i} \boldsymbol{\alpha}_m \rangle`$ ($`i > j`$):
 
-$$\bigl(I_C + \operatorname{diag}(\boldsymbol{\beta}) K\bigr) \begin{bmatrix} \tilde{U} & \tilde{W} \end{bmatrix} = \begin{bmatrix} \operatorname{diag}(\boldsymbol{\beta}) V & \operatorname{diag}(\boldsymbol{\beta})(K_{\text{raw}} \odot D) \end{bmatrix}, \qquad W = \tilde{U} - \tilde{W} S_0$$
+$$
+\bigl(I_C + \mathrm{diag}(\boldsymbol{\beta}) K\bigr) \begin{bmatrix} \tilde{U} & \tilde{W} \end{bmatrix} = \begin{bmatrix} \mathrm{diag}(\boldsymbol{\beta}) V & \mathrm{diag}(\boldsymbol{\beta})(K_{\text{raw}} \odot D) \end{bmatrix}, \qquad W = \tilde{U} - \tilde{W} S_0
+$$
 
-$$Y = (Q_{\text{raw}} \odot D) S_0 + Q W, \qquad \hat{V}_{\text{prior}} = (K_{\text{raw}} \odot D) S_0 + K W, \qquad S_C = \operatorname{diag}(P) S_0 + (K_{\text{raw}} \odot E)^\top W$$
+$$
+Y = (Q_{\text{raw}} \odot D) S_0 + Q W, \qquad \hat{V}_{\text{prior}} = (K_{\text{raw}} \odot D) S_0 + K W, \qquad S_C = \mathrm{diag}(P) S_0 + (K_{\text{raw}} \odot E)^\top W
+$$
 
-This avoids $\log/\exp$ clamping (exact at $\alpha = 0$), runs in $O(T C r + T r q)$ FLOPs and $O(T r + T q)$ activation memory, and recovers pre-update surprise $\hat{V}_{\text{prior}}$ in a single pass.
+This avoids $`\log/\exp`$ clamping (exact at $`\alpha = 0`$), runs in $`O(T C r + T r q)`$ FLOPs and $`O(T r + T q)`$ activation memory, and recovers pre-update surprise $`\hat{V}_{\text{prior}}`$ in a single pass.
 
 ### 2.3 Salted Randomized Multi-Slot Associative Routing (3-Round SORF)
-For associative head $a$ with unit-normalized anchors $\hat{A}_{\text{route}}^{(a)} \in \mathbb{R}^{J \times r}$ and per-stream 64-bit salt $s_b \in \mathbb{Z}_{2^{64}}$, a deterministic $O(r \log r)$ 3-round overlapping Walsh-Hadamard SORF orthogonal operator $Q_{a,t}(s_b) = \prod_{m=0}^{2}(D_{a,t}^{(m)} W_r) \in O(r)$ (bit-exact across Python/CUDA and Rust `shrf-core`) rotates the slot partition per stream:
+For associative head $`a`$ with unit-normalized anchors $`\hat{A}_{\text{route}}^{(a)} \in \mathbb{R}^{J \times r}`$ and per-stream 64-bit salt $`s_b \in \mathbb{Z}_{2^{64}}`$, a deterministic $`O(r \log r)`$ 3-round overlapping Walsh-Hadamard SORF orthogonal operator $`Q_{a,t}(s_b) = \prod_{m=0}^{2}(D_{a,t}^{(m)} W_r) \in O(r)`$ (bit-exact across Python/CUDA and Rust `shrf-core`) rotates the slot partition per stream:
 
-$$\hat{A}_{\text{eff}}^{(b,a)} = \hat{A}_{\text{route}}^{(a)} Q_{a,0}(s_b), \qquad \boldsymbol{\ell}_{b,t}^{(a)}(\mathbf{u}) = \frac{\hat{A}_{\text{eff}}^{(b,a)} \mathbf{u} + \mathbf{b}_{\text{route}}^{(a)}}{\tau}$$
+$$
+\hat{A}_{\text{eff}}^{(b,a)} = \hat{A}_{\text{route}}^{(a)} Q_{a,0}(s_b), \qquad \boldsymbol{\ell}_{b,t}^{(a)}(\mathbf{u}) = \frac{\hat{A}_{\text{eff}}^{(b,a)} \mathbf{u} + \mathbf{b}_{\text{route}}^{(a)}}{\tau}
+$$
 
-With `dual_hash_routing = True`, slots are partitioned into two independently salted tables ($J_0 = \lfloor J/2 \rfloor$ under $Q_{a,0}(s_b)$, $J_1 = J - J_0$ under $Q_{a,1}(s_b)$), selecting top-$\lfloor k/2 \rfloor$ and top-$\lceil k/2 \rceil$ slots respectively under a joint softmax so correlated keys cannot collide simultaneously in both tables. Training enforces Switch-style load balancing plus router $z$-loss to prevent dead-slot collapse.
+With `dual_hash_routing = True`, slots are partitioned into two independently salted tables ($`J_0 = \lfloor J/2 \rfloor`$ under $`Q_{a,0}(s_b)`$, $`J_1 = J - J_0`$ under $`Q_{a,1}(s_b)`$), selecting top-$`\lfloor k/2 \rfloor`$ and top-$`\lceil k/2 \rceil`$ slots respectively under a joint softmax so correlated keys cannot collide simultaneously in both tables. Training enforces Switch-style load balancing plus router $`z`$-loss to prevent dead-slot collapse.
 
 ### 2.4 Hybrid-v3 Layer Schedule
 
-$$\text{layer\_types}(\texttt{"hybrid\_v3"}, L) = \bigl(\texttt{omega\_v3},\; \texttt{omega\_v3},\; \texttt{omega\_v3},\; \texttt{gqa}\bigr)^{\times \lceil L/4 \rceil}_{1:L}$$
+$$
+\mathrm{layer\_types}(\texttt{"hybrid\_v3"}, L) = \bigl(\texttt{omega\_v3},\; \texttt{omega\_v3},\; \texttt{omega\_v3},\; \texttt{gqa}\bigr)^{\times \lceil L/4 \rceil}_{1:L}
+$$
 
 ---
 
@@ -71,33 +83,36 @@ $$\text{layer\_types}(\texttt{"hybrid\_v3"}, L) = \bigl(\texttt{omega\_v3},\; \t
 
 ```mermaid
 flowchart TB
-    subgraph DATA["Packed Data & Tokenization"]
-        MMAP["BinaryMmapCorpus (.bin/.idx)\nO(1) Feistel shard resume + reset_mask"]
-        TOK["UniversalTokenizer (Python)\nRust ByteLevel BPE (tokenizer.rs)"]
+    subgraph DATA["Packed Data and Tokenization"]
+        MMAP["BinaryMmapCorpus (.bin/.idx)<br/>O(1) Feistel shard resume + reset_mask"]
+        TOK["UniversalTokenizer (Python)<br/>Rust ByteLevel BPE (tokenizer.rs)"]
     end
 
     subgraph PYCUDA["PyTorch / Custom CUDA Stack (shrf/)"]
         EMB["Token Embedding + RMSNorm"]
-        SCHED{"Modular Block Scheduler (layer_types)\nreset_mask causal isolation"}
-        OMEGA["SHRFDeltaLayer (Omega-v3)\nSem KDA (β∈(0,2], prior_surprise)\n+ Salted 1/2-Table Assoc Slots"]
-        WY["CUDA Custom Ops (shrf_delta::*)\nChunkwise WY · Broadcast Assoc WY\nFused T=1 · CUDA Graph Static Decode"]
-        HYB["AttentionLayer (GQA / SWA · RoPE)\nLocalLayer · Classic SHRFLayer"]
-        HEAD["Chunked Cross-Entropy / KL\nSHRFForCausalLM · SHRFHFForCausalLM\nStateful TorchScript / ONNX / GGUF"]
+        SCHED{"Modular Block Scheduler (layer_types)<br/>reset_mask causal isolation"}
+        OMEGA["SHRFDeltaLayer (Omega-v3)<br/>Sem KDA (beta in (0,2], prior_surprise)<br/>+ Salted 1/2-Table Assoc Slots"]
+        WY["CUDA Custom Ops (shrf_delta)<br/>Chunkwise WY · Broadcast Assoc WY<br/>Fused T=1 · CUDA Graph Static Decode"]
+        HYB["AttentionLayer (GQA / SWA · RoPE)<br/>LocalLayer · Classic SHRFLayer"]
+        HEAD["Chunked Cross-Entropy / KL<br/>SHRFForCausalLM · SHRFHFForCausalLM<br/>Stateful TorchScript / ONNX / GGUF"]
     end
 
     subgraph RUST["Zero-Dep Native Rust Ecosystem (rust/shrf-core/)"]
-        RENG["DecoderEngine (engine.rs · omega.rs)\nFP32 / Q8_0 / Q4_0 AVX2+FMA\nMatvecPool + Tiled Batched Prefill"]
-        REPI["EpisodicStore (episodic.rs)\nKeyed SipHash-1-3 Robin-Hood Table\n+ AVX2 SIMD Cosine Recall"]
-        BINS["Standalone Binaries\nshrf-cli · shrf-serve (OpenAI SSE) · shrf-bench"]
+        RENG["DecoderEngine (engine.rs · omega.rs)<br/>FP32 / Q8_0 / Q4_0 AVX2+FMA<br/>MatvecPool + Tiled Batched Prefill"]
+        REPI["EpisodicStore (episodic.rs)<br/>Keyed SipHash-1-3 Robin-Hood Table<br/>+ AVX2 SIMD Cosine Recall"]
+        BINS["Standalone Binaries<br/>shrf-cli · shrf-serve (OpenAI SSE) · shrf-bench"]
     end
 
     MMAP --> EMB
     TOK --> EMB
     EMB --> SCHED
-    SCHED -->|"3× omega_v3"| OMEGA --> WY --> HEAD
-    SCHED -->|"1× gqa / swa / local / shrf"| HYB --> HEAD
+    SCHED -->|"3x omega_v3"| OMEGA
+    OMEGA --> WY
+    WY --> HEAD
+    SCHED -->|"1x gqa / swa / local / shrf"| HYB
+    HYB --> HEAD
     HEAD -.->|"C ABI v1/v2 · GGUF / safetensors"| RENG
-    HEAD -.->|"RustEpisodicTier / backend='rust'"| REPI
+    HEAD -.->|"RustEpisodicTier / backend=rust"| REPI
     RENG --> BINS
     REPI --> BINS
 ```
@@ -129,14 +144,14 @@ All 30 `(model, precision, batch)` configurations achieved `use_cuda_graph=True`
 *Note: Timings include the 128-token prefill plus 64 decode steps inside `SHRFForCausalLM.generate`. Enabling 3-round SORF + 2-table dual-hash routing (`omega_v3_dual_rand`) incurs ~0% decode latency overhead. Because the GTX 1650 lacks FP16 Tensor Cores, compute-bound `B=4` FP32 GEMMs outpace FP16 GEMMs.*
 
 ### 4.2 Long-Context Training Throughput & Peak VRAM Scaling (`1L, d=512, B=1`, `fwd+bwd`)
-At $T = 32{,}768$ in FP16-AMP, **`omega_v2` is 18.7× faster**, **`omega_v3` is 9.6× faster**, and **`omega_r64_q64` ($J=16$) is 7.8× faster** than quadratic `gqa`. Hardware-adaptive `_FP32LinearFn` + packed WY CUDA kernels allow FP16-AMP to match or beat FP32 at $T \ge 2{,}048$ while reducing peak VRAM by `14–18%`:
+At $`T = 32{,}768`$ in FP16-AMP, **`omega_v2` is 18.7× faster**, **`omega_v3` is 9.6× faster**, and **`omega_r64_q64` ($`J=16`$) is 7.8× faster** than quadratic `gqa`. Hardware-adaptive `_FP32LinearFn` + packed WY CUDA kernels allow FP16-AMP to match or beat FP32 at $`T \ge 2{,}048`$ while reducing peak VRAM by `14–18%`:
 
 | Layer (`1L, d=512, B=1`) | `T=512` AMP / FP32 | `T=2,048` AMP / FP32 | `T=8,192` AMP / FP32 | `T=32,768` AMP / FP32 |
 |---|---:|---:|---:|---:|
 | `omega_v2` | 40,581 (48.1) / 44,861 (48.9) | 58,800 (59.9) / 83,931 (63.3) | **87,730** (160.7) / 86,249 (159.5) | **88,118** (569.4) / 87,960 (557.9) |
 | `omega_v3` | 35,085 (66.6) / 38,305 (71.2) | **48,053** (103.5) / 46,873 (122.7) | **49,533** (307.2) / 49,089 (354.3) | **45,249** (1,129.9) / 45,213 (1,319.2) |
 | `omega_v3_dual_rand` | 14,758 (66.6) / 16,306 (71.2) | 42,585 (103.7) / 44,452 (122.7) | **49,193** (307.7) / 48,218 (354.8) | **45,812** (1,131.9) / 45,090 (1,321.2) |
-| `omega_r64_q64` ($J=16$) | 31,131 (130.4) / 31,672 (134.8) | **37,832** (172.6) / 37,488 (189.7) | **39,259** (326.1) / 38,649 (396.3) | **36,655** (1,177.4) / 36,668 (1,386.1) |
+| `omega_r64_q64` (`J=16`) | 31,131 (130.4) / 31,672 (134.8) | **37,832** (172.6) / 37,488 (189.7) | **39,259** (326.1) / 38,649 (396.3) | **36,655** (1,177.4) / 36,668 (1,386.1) |
 | `gqa` | 44,162 (40.4) / **126,344** (41.1) | 35,191 (77.3) / 81,641 (80.6) | 15,433 (224.7) / 27,596 (238.9) | 4,701 (814.4) / 7,498 (872.1) |
 
 *(Entries report `tok/s (peak MiB)`.)*
@@ -156,7 +171,7 @@ All four architectures are FFN-width matched within `0.08%` parameters and train
 - **Language Modeling, Copy & Dead-Slot Prevention:** `hybrid_v3` (`PPL 5.12`, `Copy-6 EM 29.7%`) and `omega_v3` (`PPL 5.13`, `NIAH-256 36.5%`, `Copy-6 rollout 67.7%`) outperform both `omega_v2` (`5.27`, `2.6%` Copy-6) and `gqa` (`6.63`, `0.5%` Copy-6), with **0 dead slots** (`H/log J = 0.969–0.992`). Meanwhile, `gqa` retains the short-context (`T=256`) throughput and VRAM lead.
 
 ### 4.4 Adversarial Key-Collision & Load-Balance Evaluation (`arXiv:2612.15100`, Benchmark E)
-Black-box deterministic router probing (`probe_adversarial_keys`) constructs distinct unit keys targeting hot slot `0` (`hot1_cluster`) or top-2 slots `{0, 1}` (`hot2_cluster`, starving 6/8 slots) on identical-weight `SHRFDeltaLayer` instances ($J=8, \text{top-}k=2, K=3 r_{\text{key}}$ writes + $r_{\text{key}}$ in-place overwrites across 16 streams $\times$ 4 trials):
+Black-box deterministic router probing (`probe_adversarial_keys`) constructs distinct unit keys targeting hot slot `0` (`hot1_cluster`) or top-2 slots `{0, 1}` (`hot2_cluster`, starving 6/8 slots) on identical-weight `SHRFDeltaLayer` instances ($`J=8`$, $`\text{top-}k=2`$, $`K=3 r_{\text{key}}`$ writes + $`r_{\text{key}}`$ in-place overwrites across 16 streams × 4 trials):
 
 | Variant | Regime | Imbalance (soft / hard) ↓ | $H/\log J$ ↑ | Coll Rate ↓ | Top-2 Coll ↓ | Recall Acc ↑ | Overwrite Acc ↑ | Retention Acc ↑ | Cos Sim ↑ |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -336,8 +351,8 @@ Additional legacy and diagnostic scripts are documented in [docs/REPRODUCING.md]
 To maintain strict scientific transparency (see also [SHRF_CRITICAL_AUDIT_AND_ROADMAP.md](SHRF_CRITICAL_AUDIT_AND_ROADMAP.md)):
 
 1. **Single-GPU Verification Scope:** All GPU training, ablation, and CUDA Graph benchmarks in this repository were measured on a single consumer NVIDIA GeForce GTX 1650 (4 GiB, Turing SM 7.5). While the codebase contains DDP training scripts (`experiments/train_100m.py`), multi-node FSDP2, tensor parallelism (TP), and 1B–7B+ token-scale language modeling pretraining have not yet been empirically validated.
-2. **Short-Context GQA Prefill & Peak VRAM Advantage:** At short sequence lengths ($T \le 512$), optimized Memory-Efficient SDPA GQA layers remain faster in raw forward/backward tokens per second and use less activation memory than dual-branch Delta-Forest layers; SHRF-Omega's wall-clock and memory crossover advantages materialize at longer contexts ($T \ge 4096$) and constant-memory streaming decode.
-3. **Finite-Capacity Recurrent State Tradeoffs:** Fixed-dimension matrix states ($r \times q$ per head/slot) cannot store an unbounded number of arbitrary independent facts without interference; higher-order cyclic state tracking (e.g., Mod-4) and multi-needle recall depend directly on head capacity $(r, q)$ and training budget, which is why `hybrid_v3` (periodic GQA) and exact `EpisodicStore` tiers are provided as complementary mechanisms.
+2. **Short-Context GQA Prefill & Peak VRAM Advantage:** At short sequence lengths ($`T \le 512`$), optimized Memory-Efficient SDPA GQA layers remain faster in raw forward/backward tokens per second and use less activation memory than dual-branch Delta-Forest layers; SHRF-Omega's wall-clock and memory crossover advantages materialize at longer contexts ($`T \ge 4096`$) and constant-memory streaming decode.
+3. **Finite-Capacity Recurrent State Tradeoffs:** Fixed-dimension matrix states ($`r \times q`$ per head/slot) cannot store an unbounded number of arbitrary independent facts without interference; higher-order cyclic state tracking (e.g., Mod-4) and multi-needle recall depend directly on head capacity $`(r, q)`$ and training budget, which is why `hybrid_v3` (periodic GQA) and exact `EpisodicStore` tiers are provided as complementary mechanisms.
 4. **Future Engineering Roadmap:** Multi-GPU FSDP2 / Tensor Parallelism integration, FP8/BF16 Tensor-Core WY kernels on Hopper/Blackwell GPUs, PagedAttention integration for hybrid GQA layers under high-concurrency batched serving, and large-scale (1B+ parameter, 100B+ token) downstream benchmark evaluation (`lm-eval-harness`).
 
 ---
