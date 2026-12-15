@@ -40,6 +40,18 @@ _WEIGHT_FILES = (
     "model.pt",
 )
 
+_CAPTURE_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def _get_capture_stream(device: torch.device) -> torch.cuda.Stream:
+    """Reuse one side capture stream per CUDA device to avoid leaking 8 MiB cuBLAS workspaces per graph."""
+    idx = 0 if device.index is None else int(device.index)
+    stream = _CAPTURE_STREAMS.get(idx)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _CAPTURE_STREAMS[idx] = stream
+    return stream
+
 
 def _prewarm_rope_module(rope: nn.Module | None, max_len: int, device: torch.device) -> None:
     if rope is None:
@@ -53,12 +65,21 @@ def _prewarm_rope_module(rope: nn.Module | None, max_len: int, device: torch.dev
 class _StaticAttentionSlot:
     """Fixed-address KV buffer / ring buffer for CUDA-Graph-captured GQA/SWA T=1 decode."""
 
-    def __init__(self, layer: AttentionLayer, ref_state: AttentionState, batch: int, kv_cap: int, device: torch.device):
+    def __init__(
+        self,
+        layer: AttentionLayer,
+        ref_state: AttentionState,
+        batch: int,
+        kv_cap: int,
+        device: torch.device,
+        *,
+        kv_dtype: torch.dtype | None = None,
+    ):
         self.layer = layer
         self.window_size = layer.cfg.window_size
         self.groups = layer.cfg.num_heads // layer.cfg.num_kv_heads
         self.cap = (self.window_size if self.window_size is not None else kv_cap)
-        kv_dtype = ref_state.k_cache.dtype
+        buf_dtype = ref_state.k_cache.dtype if kv_dtype is None else kv_dtype
         with torch.inference_mode(False), torch.no_grad():
             self.pos = torch.zeros(batch, device=device, dtype=torch.long)
             self.write_pos = torch.zeros(1, device=device, dtype=torch.long)
@@ -71,7 +92,7 @@ class _StaticAttentionSlot:
                 self.k_buf = torch.zeros(
                     (batch, layer.cfg.num_kv_heads, self.cap, layer.cfg.head_dim),
                     device=device,
-                    dtype=kv_dtype,
+                    dtype=buf_dtype,
                 )
                 self.v_buf = torch.zeros_like(self.k_buf)
                 if self.window_size is None:
@@ -99,8 +120,8 @@ class _StaticAttentionSlot:
         past_len = state.k_cache.shape[2]
         if self.window_size is None:
             if past_len > 0:
-                self.k_buf[:, :, :past_len].copy_(state.k_cache)
-                self.v_buf[:, :, :past_len].copy_(state.v_cache)
+                self.k_buf[:, :, :past_len].copy_(state.k_cache.to(self.k_buf.dtype))
+                self.v_buf[:, :, :past_len].copy_(state.v_cache.to(self.v_buf.dtype))
         else:
             self.slot_pos.fill_(-1)
             if past_len > 0:
@@ -187,11 +208,13 @@ class _StaticStateSlot:
                 self.prev_buf = torch.zeros_like(mem.previous_key, device=device)
                 self.count_buf = torch.zeros_like(mem.count, device=device)
                 self.conv_buf = torch.zeros_like(mem.conv_state, device=device) if mem.conv_state is not None else None
+                self.salt_buf = torch.zeros_like(mem.route_salt, device=device) if mem.route_salt is not None else None
                 self.state_obj = SHRFDeltaState(
                     memory=self.mem_buf,
                     previous_key=self.prev_buf,
                     count=self.count_buf,
                     conv_state=self.conv_buf,
+                    route_salt=self.salt_buf,
                 )
                 self.state_obj._cow_shared = False
             elif isinstance(mem, LocalState):
@@ -213,10 +236,13 @@ class _StaticStateSlot:
             self.count_buf.zero_()
             if self.conv_buf is not None:
                 self.conv_buf.zero_()
+            if self.salt_buf is not None:
+                self.salt_buf.zero_()
             self.state_obj.memory = self.mem_buf
             self.state_obj.previous_key = self.prev_buf
             self.state_obj.count = self.count_buf
             self.state_obj.conv_state = self.conv_buf
+            self.state_obj.route_salt = self.salt_buf
             self.state_obj._cow_shared = False
         else:
             self.hist_buf.zero_()
@@ -234,10 +260,13 @@ class _StaticStateSlot:
             self.count_buf.copy_(mem.count)
             if self.conv_buf is not None:
                 self.conv_buf.copy_(mem.conv_state)
+            if self.salt_buf is not None:
+                self.salt_buf.copy_(mem.route_salt)
             self.state_obj.memory = self.mem_buf
             self.state_obj.previous_key = self.prev_buf
             self.state_obj.count = self.count_buf
             self.state_obj.conv_state = self.conv_buf
+            self.state_obj.route_salt = self.salt_buf
             self.state_obj._cow_shared = False
         else:
             self.hist_buf.copy_(mem.history)
@@ -256,6 +285,8 @@ class _StaticStateSlot:
             mem.count = self.count_buf.clone()
             if self.conv_buf is not None:
                 mem.conv_state = self.conv_buf.clone()
+            if self.salt_buf is not None:
+                mem.route_salt = self.salt_buf.clone()
         else:
             mem.history = self.hist_buf.clone()
             mem.count = self.count_buf.clone()
@@ -277,6 +308,9 @@ class _StaticStateSlot:
             if self.conv_buf is not None and mem.conv_state is not self.conv_buf:
                 self.conv_buf.copy_(mem.conv_state)
                 self.state_obj.conv_state = self.conv_buf
+            if self.salt_buf is not None and mem.route_salt is not self.salt_buf:
+                self.salt_buf.copy_(mem.route_salt)
+                self.state_obj.route_salt = self.salt_buf
         else:
             if mem.history is not self.hist_buf:
                 self.hist_buf.copy_(mem.history)
@@ -306,15 +340,12 @@ class _CUDAGraphDecodeRunner:
         self.rope_cap = rope_cap
         self.has_attention = any(isinstance(b.mem, AttentionLayer) for b in decoder.blocks)
 
-        # Prewarm fused weights and RoPE caches before stream capture.
+        amp_enabled = torch.is_autocast_enabled("cuda")
+        amp_dtype = torch.get_autocast_dtype("cuda") if amp_enabled else None
+        use_amp_weights = bool(amp_enabled and amp_dtype in (torch.float16, torch.bfloat16))
+
         self._pinned_caches: list[Any] = []
-        for block in decoder.blocks:
-            if isinstance(block.mem, SHRFDeltaLayer):
-                block.mem._prewarm_fused_projections()
-                self._pinned_caches.append((block.mem._w_cat_cache, block.mem._route_cache))
-                _prewarm_rope_module(block.mem.sem_rope, rope_cap, device)
-            elif isinstance(block.mem, AttentionLayer):
-                _prewarm_rope_module(block.mem.rope, rope_cap, device)
+        self._pinned_amp_tensors: list[Tensor] = []
 
         self.slots: list[_StaticStateSlot | _StaticAttentionSlot] = []
         self.attn_local_bufs: list[Tensor | None] = []
@@ -323,7 +354,14 @@ class _CUDAGraphDecodeRunner:
             st = ref_cache.states[idx]
             if isinstance(block.mem, AttentionLayer):
                 mem_st = st[0] if isinstance(st, tuple) else st
-                self.slots.append(_StaticAttentionSlot(block.mem, mem_st, batch, kv_cap, device))
+                slot_kv_dtype = (
+                    amp_dtype
+                    if (use_amp_weights and mem_st.k_cache.dtype == torch.float32)
+                    else mem_st.k_cache.dtype
+                )
+                self.slots.append(
+                    _StaticAttentionSlot(block.mem, mem_st, batch, kv_cap, device, kv_dtype=slot_kv_dtype)
+                )
                 if isinstance(st, tuple):
                     with torch.inference_mode(False), torch.no_grad():
                         self.attn_local_bufs.append(torch.zeros_like(st[1], device=device))
@@ -342,42 +380,97 @@ class _CUDAGraphDecodeRunner:
         with torch.inference_mode(False), torch.no_grad():
             self.static_input = torch.zeros((batch, 1), device=device, dtype=torch.long)
 
-        # Disable autocast weight caching during CUDA Graph warmup & capture so the
-        # graph never captures pointers into PyTorch's ephemeral global autocast cache
-        # (which is freed when exiting `with torch.amp.autocast(...)`).
-        amp_enabled = torch.is_autocast_enabled("cuda")
+        # Pre-cast & pin FP32 Linear / output weights into amp_dtype once for the captured graph
+        # so replaying under autocast(cache_enabled=False) NEVER recasts FP32 weights per token,
+        # while restoring all original FP32 parameters untouched in `finally:`.
+        saved_params: list[tuple[nn.Module, str, Tensor]] = []
+        saved_delta_caches: list[tuple[SHRFDeltaLayer, Any, Any, Any]] = []
+        saved_attn_caches: list[tuple[AttentionLayer, Any]] = []
+        saved_output_override = getattr(decoder, "_amp_output_weight_override", None)
+
         amp_ctx = (
-            torch.amp.autocast(
-                "cuda",
-                dtype=torch.get_autocast_dtype("cuda"),
-                enabled=True,
-                cache_enabled=False,
-            )
+            torch.amp.autocast("cuda", dtype=amp_dtype, enabled=True, cache_enabled=False)
             if amp_enabled
             else nullcontext()
         )
 
-        # Run 2 warmup steps on a side stream to initialize cuBLAS/SDPA/allocator handles.
-        self._reset_for_warmup()
-        capture_stream = torch.cuda.Stream(device=device)
-        capture_stream.wait_stream(torch.cuda.current_stream(device=device))
-        with amp_ctx:
-            with torch.cuda.stream(capture_stream):
-                out_logits = self._run_step()
+        try:
+            if use_amp_weights:
                 with torch.inference_mode(False), torch.no_grad():
-                    self.static_logits = torch.empty_like(out_logits)
-                self.static_logits.copy_(out_logits)
-                out_logits = self._run_step()
-                self.static_logits.copy_(out_logits)
-            torch.cuda.current_stream(device=device).wait_stream(capture_stream)
+                    for mod in decoder.modules():
+                        if isinstance(mod, nn.Linear):
+                            w = mod._parameters.get("weight")
+                            if w is not None and w.dtype == torch.float32:
+                                w_cast = w.to(amp_dtype)
+                                self._pinned_amp_tensors.append(w_cast)
+                                saved_params.append((mod, "weight", w))
+                                mod._parameters["weight"] = w_cast
+                            b = mod._parameters.get("bias")
+                            if b is not None and b.dtype == torch.float32:
+                                b_cast = b.to(amp_dtype)
+                                self._pinned_amp_tensors.append(b_cast)
+                                saved_params.append((mod, "bias", b))
+                                mod._parameters["bias"] = b_cast
+                    if decoder.tie_word_embeddings and decoder.embed.weight.dtype == torch.float32:
+                        out_w_cast = decoder.embed.weight.to(amp_dtype)
+                        self._pinned_amp_tensors.append(out_w_cast)
+                        decoder._amp_output_weight_override = out_w_cast
+                for block in decoder.blocks:
+                    if isinstance(block.mem, SHRFDeltaLayer):
+                        saved_delta_caches.append(
+                            (block.mem, block.mem._w_cat_cache, block.mem._route_cache, block.mem._base_route_cache)
+                        )
+                        block.mem._w_cat_cache = None
+                    elif isinstance(block.mem, AttentionLayer):
+                        saved_attn_caches.append((block.mem, block.mem._qkv_cache))
+                        block.mem._qkv_cache = None
 
-            # Reset static buffers to safe initial positions and capture graph.
+            # Prewarm fused weights and RoPE caches before stream capture.
+            for block in decoder.blocks:
+                if isinstance(block.mem, SHRFDeltaLayer):
+                    block.mem._prewarm_fused_projections()
+                    self._pinned_caches.append(
+                        (block.mem._w_cat_cache, block.mem._route_cache, block.mem._base_route_cache)
+                    )
+                    _prewarm_rope_module(block.mem.sem_rope, rope_cap, device)
+                elif isinstance(block.mem, AttentionLayer):
+                    _prewarm_rope_module(block.mem.rope, rope_cap, device)
+
+            # Run 2 warmup steps on a reusable side stream to avoid leaking per-stream cuBLAS workspaces.
             self._reset_for_warmup()
-            self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph, stream=capture_stream):
-                out_logits = self._run_step()
-                self.static_logits.copy_(out_logits)
-            torch.cuda.current_stream(device=device).wait_stream(capture_stream)
+            capture_stream = _get_capture_stream(device)
+            capture_stream.wait_stream(torch.cuda.current_stream(device=device))
+            with amp_ctx:
+                with torch.cuda.stream(capture_stream):
+                    out_logits = self._run_step()
+                    with torch.inference_mode(False), torch.no_grad():
+                        self.static_logits = torch.empty_like(out_logits)
+                    self.static_logits.copy_(out_logits)
+                    out_logits = self._run_step()
+                    self.static_logits.copy_(out_logits)
+                torch.cuda.current_stream(device=device).wait_stream(capture_stream)
+
+                for block in decoder.blocks:
+                    if isinstance(block.mem, AttentionLayer) and block.mem._qkv_cache is not None:
+                        self._pinned_caches.append(block.mem._qkv_cache)
+
+                # Reset static buffers to safe initial positions and capture graph.
+                self._reset_for_warmup()
+                self.graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self.graph, stream=capture_stream):
+                    out_logits = self._run_step()
+                    self.static_logits.copy_(out_logits)
+                torch.cuda.current_stream(device=device).wait_stream(capture_stream)
+        finally:
+            for mod, attr, orig in saved_params:
+                mod._parameters[attr] = orig
+            decoder._amp_output_weight_override = saved_output_override
+            for mem, wc, rc, bc in saved_delta_caches:
+                mem._w_cat_cache = wc
+                mem._route_cache = rc
+                mem._base_route_cache = bc
+            for mem, qc in saved_attn_caches:
+                mem._qkv_cache = qc
 
     def _reset_for_warmup(self) -> None:
         self.static_input.zero_()
@@ -852,7 +945,7 @@ class SHRFForCausalLM(nn.Module):
         if runner is not None and runner.rope_cap >= total_seq:
             return runner
 
-        if len(self._cuda_graph_cache) >= 2:
+        if len(self._cuda_graph_cache) >= 4:
             self._cuda_graph_cache.clear()
         runner = _CUDAGraphDecodeRunner(self.model, cache, batch, kv_cap, rope_cap, device)
         self._cuda_graph_cache[cache_key] = runner
