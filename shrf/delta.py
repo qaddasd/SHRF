@@ -743,7 +743,11 @@ class SHRFDeltaLayer(nn.Module):
             )
             rcached = self._route_cache
             if rcached is None or rcached[0] != rkey:
-                with torch.inference_mode(False), torch.no_grad():
+                with (
+                    torch.inference_mode(False),
+                    torch.no_grad(),
+                    torch.autocast(device_type=self.a_route.device.type, enabled=False),
+                ):
                     rd_t = (
                         F.normalize(self.a_route.to(work_dtype), dim=-1, eps=1e-6).transpose(-1, -2).contiguous()
                         * inv_tau
@@ -770,7 +774,13 @@ class SHRFDeltaLayer(nn.Module):
         k_sz = c.short_conv_size if self.short_conv is not None else 0
         conv_w = self.short_conv.weight.squeeze(1) if self.short_conv is not None else None
         conv_b = self.short_conv.bias if self.short_conv is not None else None
-        inv_freq = self.sem_rope.inv_freq if self.sem_rope is not None else None
+        if k_sz > 0 and proj.dtype != conv_w.dtype:
+            proj = proj.to(conv_w.dtype)
+        inv_freq = None
+        if self.sem_rope is not None:
+            inv_freq = self.sem_rope.inv_freq
+            if inv_freq.dtype != torch.float32:
+                inv_freq = inv_freq.float()
 
         sq_s, sk_s, sv_s, sa_s, sb_s, ak_s, aq_s, av_s, ab_r, a_alpha_s = cuda_delta_t1_prep(
             proj,
@@ -784,7 +794,8 @@ class SHRFDeltaLayer(nn.Module):
 
         if self.a_surprise is not None:
             if c.prior_surprise:
-                pred_0 = torch.matmul((sk_s * sa_s).unsqueeze(-2), state.memory[:, :H_s]).squeeze(-2)
+                with torch.autocast(device_type=x.device.type, enabled=False):
+                    pred_0 = torch.matmul((sk_s * sa_s).unsqueeze(-2), state.memory[:, :H_s]).squeeze(-2)
                 y_sem_t = cuda_delta_step_inplace(sk_s, sv_s, sq_s, sa_s, sb_s, state.memory, 0)
                 surprise_err = (sv_s - pred_0).flatten(1)
             else:
@@ -805,21 +816,22 @@ class SHRFDeltaLayer(nn.Module):
         else:
             ak_w = ak_s
 
-        rd_t, rb = self._get_scaled_route_params(torch.float32)
-        k_top = c.assoc_top_k
-        if ah == 1:
-            qa_cat = torch.stack((aq_s[:, 0], ak_w[:, 0]), dim=1)  # [B, 2, r]
-            rw = torch.matmul(qa_cat, rd_t) + rb  # [B, 2, J]
-            r_vals, r_idx = rw[:, 0:1].topk(k_top, dim=-1)  # [B, 1, k_top]
-            w_vals, w_idx = rw[:, 1:2].topk(k_top, dim=-1)
-        else:
-            qa_cat = torch.stack((aq_s, ak_w), dim=2)  # [B, ah, 2, r]
-            rw = torch.matmul(qa_cat, rd_t) + rb.unsqueeze(1)  # [B, ah, 2, J]
-            r_vals, r_idx = rw[:, :, 0].topk(k_top, dim=-1)  # [B, ah, k_top]
-            w_vals, w_idx = rw[:, :, 1].topk(k_top, dim=-1)
-        r_probs = r_vals.softmax(dim=-1)
-        w_probs = w_vals.softmax(dim=-1)
-        w_beta = abeta.unsqueeze(-1) * w_probs
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            rd_t, rb = self._get_scaled_route_params(torch.float32)
+            k_top = c.assoc_top_k
+            if ah == 1:
+                qa_cat = torch.stack((aq_s[:, 0], ak_w[:, 0]), dim=1)  # [B, 2, r]
+                rw = torch.matmul(qa_cat, rd_t) + rb  # [B, 2, J]
+                r_vals, r_idx = rw[:, 0:1].topk(k_top, dim=-1)  # [B, 1, k_top]
+                w_vals, w_idx = rw[:, 1:2].topk(k_top, dim=-1)
+            else:
+                qa_cat = torch.stack((aq_s, ak_w), dim=2)  # [B, ah, 2, r]
+                rw = torch.matmul(qa_cat, rd_t) + rb.unsqueeze(1)  # [B, ah, 2, J]
+                r_vals, r_idx = rw[:, :, 0].topk(k_top, dim=-1)  # [B, ah, k_top]
+                w_vals, w_idx = rw[:, :, 1].topk(k_top, dim=-1)
+            r_probs = r_vals.softmax(dim=-1)
+            w_probs = w_vals.softmax(dim=-1)
+            w_beta = abeta.unsqueeze(-1) * w_probs
 
         y_ass_h = cuda_delta_assoc_sparse_inplace(
             ak_w,
@@ -880,10 +892,13 @@ class SHRFDeltaLayer(nn.Module):
             and (
                 self.short_conv is None
                 or (
-                    self.short_conv.weight.dtype == x.dtype
+                    (self.short_conv.bias is None or self.short_conv.bias.dtype == self.short_conv.weight.dtype)
                     and (
                         state.conv_state is None
-                        or (state.conv_state.dtype == x.dtype and state.conv_state.is_contiguous())
+                        or (
+                            state.conv_state.dtype == self.short_conv.weight.dtype
+                            and state.conv_state.is_contiguous()
+                        )
                     )
                 )
             )
@@ -964,9 +979,10 @@ class SHRFDeltaLayer(nn.Module):
                 prior_dtype = torch.float64 if state.memory.dtype == torch.float64 else work_dtype
                 if T == 1:
                     ka0 = (sk[:, :, 0] * s_alpha[:, :, 0]).to(prior_dtype)
-                    pred_0 = torch.matmul(
-                        ka0.unsqueeze(-2), state.memory[:, :H_s].to(prior_dtype),
-                    ).squeeze(-2).unsqueeze(2)  # [B, H_s, 1, q]
+                    with torch.autocast(device_type=x.device.type, enabled=False):
+                        pred_0 = torch.matmul(
+                            ka0.unsqueeze(-2), state.memory[:, :H_s].to(prior_dtype),
+                        ).squeeze(-2).unsqueeze(2)  # [B, H_s, 1, q]
                     if can_inplace_cuda:
                         sv_step = sv[:, :, 0].to(work_dtype)
                         y_sem_t = cuda_delta_step_inplace(
@@ -992,9 +1008,10 @@ class SHRFDeltaLayer(nn.Module):
                         )
                 else:
                     ka0 = (sk[:, :, 0] * s_alpha[:, :, 0]).to(prior_dtype)
-                    pred_0 = torch.matmul(
-                        ka0.unsqueeze(-2), state.memory[:, :H_s].to(prior_dtype),
-                    ).squeeze(-2).unsqueeze(2)  # [B, H_s, 1, q]
+                    with torch.autocast(device_type=x.device.type, enabled=False):
+                        pred_0 = torch.matmul(
+                            ka0.unsqueeze(-2), state.memory[:, :H_s].to(prior_dtype),
+                        ).squeeze(-2).unsqueeze(2)  # [B, H_s, 1, q]
                     q_prior = torch.cat((sk[:, :, 1:] * s_alpha[:, :, 1:], sk.new_zeros((B, H_s, 1, r))), dim=2)
                     sem_init = state.memory[:, :H_s]
                     with torch.autocast(device_type=x.device.type, enabled=False):
@@ -1050,19 +1067,20 @@ class SHRFDeltaLayer(nn.Module):
         else:
             ak_w = ak
 
-        route_dir = F.normalize(self.a_route.to(aq.dtype), dim=-1, eps=1e-6)
-        route_bias = self.a_rbias.to(aq.dtype)
-        inv_tau = 1.0 / c.route_tau
-        if ah == 1:
-            aq_s, akw_s = aq[:, :, 0], ak_w[:, :, 0]
-            r_read_logits = (aq_s @ route_dir.T + route_bias) * inv_tau  # [B, T, J]
-            r_write_logits = (akw_s @ route_dir.T + route_bias) * inv_tau
-        else:
-            # route_dir: [ah, J, r], aq/ak_w: [B, T, ah, r]
-            rd_t = route_dir.transpose(-1, -2)  # [ah, r, J]
-            qa_cat = torch.cat((aq, ak_w), dim=1).transpose(1, 2)  # [B, ah, 2*T, r]
-            rw_logits = (torch.matmul(qa_cat, rd_t).transpose(1, 2) + route_bias) * inv_tau
-            r_read_logits, r_write_logits = rw_logits.chunk(2, dim=1)
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            route_dir = F.normalize(self.a_route.to(aq.dtype), dim=-1, eps=1e-6)
+            route_bias = self.a_rbias.to(aq.dtype)
+            inv_tau = 1.0 / c.route_tau
+            if ah == 1:
+                aq_s, akw_s = aq[:, :, 0], ak_w[:, :, 0]
+                r_read_logits = (aq_s @ route_dir.T + route_bias) * inv_tau  # [B, T, J]
+                r_write_logits = (akw_s @ route_dir.T + route_bias) * inv_tau
+            else:
+                # route_dir: [ah, J, r], aq/ak_w: [B, T, ah, r]
+                rd_t = route_dir.transpose(-1, -2)  # [ah, r, J]
+                qa_cat = torch.cat((aq, ak_w), dim=1).transpose(1, 2)  # [B, ah, 2*T, r]
+                rw_logits = (torch.matmul(qa_cat, rd_t).transpose(1, 2) + route_bias) * inv_tau
+                r_read_logits, r_write_logits = rw_logits.chunk(2, dim=1)
 
         in_place_updated = False
         r_read_bal = r_write_bal = None
@@ -1127,15 +1145,16 @@ class SHRFDeltaLayer(nn.Module):
                 ak_w_step = ak_w[:, 0].to(acc_dtype).unsqueeze(2)  # [B, ah, 1, r]
                 av_step = av[:, 0].to(acc_dtype).unsqueeze(2)    # [B, ah, 1, q]
                 ab_step = (abeta[:, 0].to(acc_dtype).unsqueeze(-1) * w_probs.to(acc_dtype))  # [B, ah, k_top]
-                pred_w = torch.matmul(ak_w_step.unsqueeze(-2), w_mem).squeeze(-2)
-                delta_w = ab_step.unsqueeze(-1) * (av_step - pred_w)
-                w_mem_new = w_mem + ak_w_step.unsqueeze(-1) * delta_w.unsqueeze(-2)
-                next_ass_mem = ass_mem.scatter(2, w_idx[..., None, None].expand(-1, -1, -1, r, q), w_mem_new)
+                with torch.autocast(device_type=x.device.type, enabled=False):
+                    pred_w = torch.matmul(ak_w_step.unsqueeze(-2), w_mem).squeeze(-2)
+                    delta_w = ab_step.unsqueeze(-1) * (av_step - pred_w)
+                    w_mem_new = w_mem + ak_w_step.unsqueeze(-1) * delta_w.unsqueeze(-2)
+                    next_ass_mem = ass_mem.scatter(2, w_idx[..., None, None].expand(-1, -1, -1, r, q), w_mem_new)
 
-                r_mem = next_ass_mem.gather(2, r_idx[..., None, None].expand(-1, -1, -1, r, q))
-                aq_step = aq[:, 0].to(acc_dtype).unsqueeze(2)  # [B, ah, 1, r]
-                y_r = torch.matmul(aq_step.unsqueeze(-2), r_mem).squeeze(-2)  # [B, ah, k_top, q]
-                y_ass = (y_r * r_probs.to(acc_dtype).unsqueeze(-1)).sum(dim=2).unsqueeze(1).flatten(-2)  # [B, 1, ah*q]
+                    r_mem = next_ass_mem.gather(2, r_idx[..., None, None].expand(-1, -1, -1, r, q))
+                    aq_step = aq[:, 0].to(acc_dtype).unsqueeze(2)  # [B, ah, 1, r]
+                    y_r = torch.matmul(aq_step.unsqueeze(-2), r_mem).squeeze(-2)  # [B, ah, k_top, q]
+                    y_ass = (y_r * r_probs.to(acc_dtype).unsqueeze(-1)).sum(dim=2).unsqueeze(1).flatten(-2)  # [B, 1, ah*q]
                 next_mem = torch.cat((next_sem_mem, next_ass_mem.view(B, ah * J, r, q)), dim=1)
             if balance:
                 r_read_logits_4d = r_read_logits
@@ -1174,8 +1193,8 @@ class SHRFDeltaLayer(nn.Module):
                     a_alpha_r.to(torch.float32).sigmoid().unflatten(-1, (ah, r)).transpose(1, 2)
                     if a_alpha_r is not None else None
                 )
-                w_beta_a = (abeta.unsqueeze(-1) * r_write).permute(0, 2, 3, 1)  # [B, ah, J, T]
-                r_prob_a = r_read.permute(0, 2, 3, 1)  # [B, ah, J, T]
+                w_beta_a = (abeta.unsqueeze(-1) * r_write).to(torch.float32).permute(0, 2, 3, 1)  # [B, ah, J, T]
+                r_prob_a = r_read.to(torch.float32).permute(0, 2, 3, 1)  # [B, ah, J, T]
                 ass_s0 = state.memory[:, H_s:].view(B, ah, J, r, q)
                 with torch.autocast(device_type=x.device.type, enabled=False):
                     y_ass_t, next_ass_5d = cuda_delta_assoc_wy(

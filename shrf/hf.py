@@ -307,9 +307,11 @@ class _CUDAGraphDecodeRunner:
         self.has_attention = any(isinstance(b.mem, AttentionLayer) for b in decoder.blocks)
 
         # Prewarm fused weights and RoPE caches before stream capture.
+        self._pinned_caches: list[Any] = []
         for block in decoder.blocks:
             if isinstance(block.mem, SHRFDeltaLayer):
                 block.mem._prewarm_fused_projections()
+                self._pinned_caches.append((block.mem._w_cat_cache, block.mem._route_cache))
                 _prewarm_rope_module(block.mem.sem_rope, rope_cap, device)
             elif isinstance(block.mem, AttentionLayer):
                 _prewarm_rope_module(block.mem.rope, rope_cap, device)
@@ -340,26 +342,42 @@ class _CUDAGraphDecodeRunner:
         with torch.inference_mode(False), torch.no_grad():
             self.static_input = torch.zeros((batch, 1), device=device, dtype=torch.long)
 
+        # Disable autocast weight caching during CUDA Graph warmup & capture so the
+        # graph never captures pointers into PyTorch's ephemeral global autocast cache
+        # (which is freed when exiting `with torch.amp.autocast(...)`).
+        amp_enabled = torch.is_autocast_enabled("cuda")
+        amp_ctx = (
+            torch.amp.autocast(
+                "cuda",
+                dtype=torch.get_autocast_dtype("cuda"),
+                enabled=True,
+                cache_enabled=False,
+            )
+            if amp_enabled
+            else nullcontext()
+        )
+
         # Run 2 warmup steps on a side stream to initialize cuBLAS/SDPA/allocator handles.
         self._reset_for_warmup()
         capture_stream = torch.cuda.Stream(device=device)
         capture_stream.wait_stream(torch.cuda.current_stream(device=device))
-        with torch.cuda.stream(capture_stream):
-            out_logits = self._run_step()
-            with torch.inference_mode(False), torch.no_grad():
-                self.static_logits = torch.empty_like(out_logits)
-            self.static_logits.copy_(out_logits)
-            out_logits = self._run_step()
-            self.static_logits.copy_(out_logits)
-        torch.cuda.current_stream(device=device).wait_stream(capture_stream)
+        with amp_ctx:
+            with torch.cuda.stream(capture_stream):
+                out_logits = self._run_step()
+                with torch.inference_mode(False), torch.no_grad():
+                    self.static_logits = torch.empty_like(out_logits)
+                self.static_logits.copy_(out_logits)
+                out_logits = self._run_step()
+                self.static_logits.copy_(out_logits)
+            torch.cuda.current_stream(device=device).wait_stream(capture_stream)
 
-        # Reset static buffers to safe initial positions and capture graph.
-        self._reset_for_warmup()
-        self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph, stream=capture_stream):
-            out_logits = self._run_step()
-            self.static_logits.copy_(out_logits)
-        torch.cuda.current_stream(device=device).wait_stream(capture_stream)
+            # Reset static buffers to safe initial positions and capture graph.
+            self._reset_for_warmup()
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph, stream=capture_stream):
+                out_logits = self._run_step()
+                self.static_logits.copy_(out_logits)
+            torch.cuda.current_stream(device=device).wait_stream(capture_stream)
 
     def _reset_for_warmup(self) -> None:
         self.static_input.zero_()
