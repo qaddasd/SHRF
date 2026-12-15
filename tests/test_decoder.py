@@ -1,4 +1,4 @@
-from dataclasses import fields
+from dataclasses import fields, replace
 
 import pytest
 import torch
@@ -136,8 +136,8 @@ def test_decoder_custom_memory_config_and_legacy_checkpoint_loading():
     model = SHRFDecoder(vocab_size=40, width=16, layers=2, mlp_hidden=32,
                         context=7, cfg=cfg, local_lags=2, local_rank=5,
                         memory_gate_bias=None)
-    for block in model.blocks:
-        assert block.mem.cfg == cfg
+    for index, block in enumerate(model.blocks):
+        assert block.mem.cfg == replace(cfg, seed=cfg.seed + index)
         assert block.mem.cfg is not cfg
         assert block.local.lags == 2
         assert block.local.reduce.out_features == 5
