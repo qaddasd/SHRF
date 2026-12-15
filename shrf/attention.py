@@ -159,9 +159,38 @@ class RotaryEmbedding(nn.Module):
                 self._cache_len = cap
         return self._cos_cache, self._sin_cache
 
+    def prewarm_cache(self, max_len: int, device: torch.device | str | None = None) -> tuple[Tensor, Tensor]:
+        """Pre-allocate cos/sin lookup tables up to `max_len` for CUDA-Graph-safe indexing."""
+        if type(max_len) is not int or max_len < 1:
+            raise ValueError("max_len must be a positive integer")
+        target = self.inv_freq.device if device is None else torch.device(device)
+        return self._ensure_cache(max_len, target)
+
     def _cos_sin(self, positions: Tensor | None, q_len: int, device: torch.device,
                  offset: int | None) -> tuple[Tensor, Tensor]:
         tracing = torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
+        capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        if capturing:
+            has_cache = (
+                self._cos_cache is not None
+                and self._sin_cache is not None
+                and self._cos_cache.device == device
+            )
+            if positions is not None:
+                if has_cache:
+                    pos_idx = positions if positions.dtype == torch.long else positions.to(dtype=torch.long)
+                    return self._cos_cache[pos_idx].unsqueeze(1), self._sin_cache[pos_idx].unsqueeze(1)
+            else:
+                if has_cache and offset is not None and offset >= 0 and offset + q_len <= self._cache_len:
+                    return (
+                        self._cos_cache[offset : offset + q_len].unsqueeze(0).unsqueeze(0),
+                        self._sin_cache[offset : offset + q_len].unsqueeze(0).unsqueeze(0),
+                    )
+                start = 0 if offset is None else offset
+                positions = torch.arange(start, start + q_len, device=device, dtype=torch.long).unsqueeze(0)
+            inv_freq = self.inv_freq if self.inv_freq.device == device else self.inv_freq.to(device)
+            freqs = positions.to(dtype=torch.float32).unsqueeze(-1) * inv_freq
+            return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
         if not tracing and offset is not None and offset >= 0:
             cos_tbl, sin_tbl = self._ensure_cache(offset + q_len, device)
             return (
@@ -180,9 +209,13 @@ class RotaryEmbedding(nn.Module):
         freqs = positions.to(dtype=torch.float32).unsqueeze(-1) * inv_freq
         return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
 
-    def apply(self, q: Tensor, k: Tensor, positions: Tensor | None = None,
-              *, offset: int | None = None) -> tuple[Tensor, Tensor]:
-        """Apply RoPE to q, k of shape [B, H, T, D] at integer positions [B, T] or sequential offset."""
+    def apply(self, q, k: Tensor | None = None, positions: Tensor | None = None,
+              *, offset: int | None = None):
+        """Apply RoPE to q, k of shape [B, H, T, D], or delegate `nn.Module.apply(fn)` for callables."""
+        if k is None and callable(q):
+            return super().apply(q)
+        if k is None:
+            raise TypeError("RotaryEmbedding.apply() missing 1 required positional argument: 'k'")
         if self.inv_freq.numel() == 0 or q.shape[2] == 0 or (positions is not None and positions.numel() == 0):
             return q, k
         cos, sin = self._cos_sin(positions, q.shape[2], q.device, offset)
@@ -424,12 +457,25 @@ class AttentionLayer(nn.Module):
         past_len = state.k_cache.shape[2]
         left_padded = getattr(state, "_has_left_pad", True) and past_len > 0
         tracing = torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
+        capturing = x.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
         u_pos = getattr(state, "_uniform_pos", None)
-        if not tracing and valid_batch is None and not left_padded and (fresh_state or (is_fast_mode() and u_pos is not None)):
+        if (
+            not tracing
+            and not capturing
+            and valid_batch is None
+            and not left_padded
+            and (fresh_state or (is_fast_mode() and u_pos is not None))
+        ):
             q, k = self.rope.apply(q, k, offset=0 if fresh_state else u_pos)
         else:
-            rel = torch.arange(T, device=x.device, dtype=torch.long).unsqueeze(0)
-            positions = state.count.unsqueeze(1) + rel
+            if tracing:
+                rel = torch.ones_like(x[0, :, 0], dtype=torch.long).cumsum(0) - 1
+                positions = state.count.unsqueeze(1) + rel.unsqueeze(0)
+            elif T == 1:
+                positions = state.count.unsqueeze(1)
+            else:
+                rel = torch.arange(T, device=x.device, dtype=torch.long).unsqueeze(0)
+                positions = state.count.unsqueeze(1) + rel
             q, k = self.rope.apply(q, k, positions)
 
         strict = c.strict_checks and not is_fast_mode()
@@ -497,7 +543,7 @@ class AttentionLayer(nn.Module):
             k_all = k_view if k_view.dtype == k.dtype else k_view.to(k.dtype)
             v_all = v_view if v_view.dtype == v.dtype else v_view.to(v.dtype)
             used_static_buf = True
-        elif past_len == 0:
+        elif past_len == 0 and not (tracing and not fresh_state):
             k_all, v_all = k, v
         else:
             k_all = torch.cat((state.k_cache.to(k.dtype), k), dim=2)
@@ -506,18 +552,29 @@ class AttentionLayer(nn.Module):
 
         groups = c.num_heads // c.num_kv_heads
 
-        if c.window_size is None and past_len == 0 and valid_batch is None:
+        if c.window_size is None and past_len == 0 and valid_batch is None and not (tracing and not fresh_state):
             attn = self._sdpa(q, k_all, v_all, groups, attn_mask=None, is_causal=True)
         elif (
             T == 1
-            and not tracing
             and valid_batch is None
             and not left_padded
-            and (c.window_size is None or total_len <= c.window_size)
+            and (c.window_size is None or (not tracing and total_len <= c.window_size))
         ):
             attn = self._sdpa(q, k_all, v_all, groups, attn_mask=None, is_causal=False)
         elif c.window_size == 1 and valid_batch is None:
             _, attn = self._expand_kv(k, v, groups)
+        elif tracing and valid_batch is None and not left_padded:
+            k_pos = torch.ones_like(k_all[0, 0, :, 0], dtype=torch.long).cumsum(0) - 1
+            if fresh_state:
+                q_pos = k_pos.unsqueeze(1)
+            else:
+                q_rel = torch.ones_like(q[0, 0, :, 0], dtype=torch.long).cumsum(0) - 1
+                p_len = torch.ones_like(state.k_cache[0, 0, :, 0], dtype=torch.long).sum()
+                q_pos = (q_rel + p_len).unsqueeze(1)
+            allowed = k_pos.unsqueeze(0) <= q_pos
+            if c.window_size is not None:
+                allowed = allowed & ((q_pos - k_pos.unsqueeze(0)) < c.window_size)
+            attn = self._sdpa(q, k_all, v_all, groups, attn_mask=allowed.unsqueeze(0).unsqueeze(0))
         elif c.window_size is not None and valid_batch is None and not left_padded and not tracing and T > max(c.window_size, 128):
             attn = self._swa_batched(q, k_all, v_all, c.window_size, past_len, groups)
         elif c.window_size is None and past_len > 0 and valid_batch is None and not left_padded and not tracing and T > 1 and T * total_len > 2_000_000:
@@ -601,7 +658,8 @@ class AttentionLayer(nn.Module):
             state.count = state.count + T * valid_batch.to(state.count.dtype)
             state._uniform_pos = None
         else:
-            state.count = state.count + T
+            step_t = (torch.ones_like(x[0, :, 0], dtype=torch.long).sum() if tracing else T)
+            state.count = state.count + step_t
             state._uniform_pos = (u_pos + T) if (u_pos is not None and not left_padded) else None
 
         state.k_cache = next_k.to(state.k_cache.dtype)
@@ -611,7 +669,8 @@ class AttentionLayer(nn.Module):
         return out
 
     def forward(self, x: Tensor, state: AttentionState | None = None,
-                return_aux: bool = False, *, write_weight=None, valid_mask=None):
+                return_aux: bool = False, *, write_weight=None, valid_mask=None,
+                reset_mask: Tensor | None = None):
         del write_weight
         if x.ndim != 3 or x.shape[-1] != self.cfg.d_model:
             raise ValueError("Expected x with shape [batch, time, d_model]")
@@ -631,6 +690,10 @@ class AttentionLayer(nn.Module):
                 or state.k_cache.device != x.device):
             raise ValueError("Invalid recurrent KV storage for attention layer")
         valid_mask = normalize_mask(valid_mask, (B, T), x.device)
+        if reset_mask is not None:
+            if reset_mask.shape != (B, T):
+                raise ValueError("Expected reset_mask with shape [batch, time]")
+            reset_mask = normalize_mask(reset_mask, (B, T), x.device)
         if not T or not B:
             with (stream_transaction() if strict else nullcontext()) as transaction:
                 if transaction is not None:
@@ -641,9 +704,14 @@ class AttentionLayer(nn.Module):
         if strict and not bool(torch.isfinite(x).all()):
             raise ValueError("Attention inputs must be finite")
 
+        if reset_mask is not None and valid_mask is not None:
+            reset_mask = reset_mask & valid_mask
+
         valid_mask, order = compact_mask(valid_mask)
         if order is not None:
             x = gather_time(x, order)
+            if reset_mask is not None:
+                reset_mask = gather_time(reset_mask, order)
 
         # Fallback: when valid_mask has heterogeneous active lengths across the batch with full KV cache,
         # step-level masking prevents inactive positions from polluting active keys in the same batch row.
@@ -653,7 +721,9 @@ class AttentionLayer(nn.Module):
                 transaction.watch(state)
                 if getattr(state, "_owner", None) is None:
                     self._bind_state(state)
-            if valid_mask is not None and c.window_size is None:
+            if reset_mask is not None:
+                outputs.append(self._reset_forward(x, state, reset_mask, valid_mask))
+            elif valid_mask is not None and c.window_size is None:
                 # For full GQA with heterogeneous row lengths, run row-masked causal attention so unused tail
                 # tokens never enter another row's attended positions, and advance count strictly per row.
                 out = self._masked_full_forward(x, state, valid_mask)
@@ -675,6 +745,158 @@ class AttentionLayer(nn.Module):
                 transaction.watch_aux(self)
             aux = self.last_aux = y.new_zeros(())
         return (y, state, aux) if return_aux else (y, state)
+
+    def _reset_forward(
+        self,
+        x: Tensor,
+        state: AttentionState,
+        reset_mask: Tensor,
+        valid_mask: Tensor | None,
+    ) -> Tensor:
+        """Document-isolated causal GQA/SWA with per-document RoPE positions and KV cache resets."""
+        c = self.cfg
+        B, T, _ = x.shape
+        q, k, v = self._qkv_proj(x)
+        q = self._rms_head(q, self.q_norm)
+        k = self._rms_head(k, self.k_norm)
+
+        # Compute per-document RoPE positions: reset to 0 on every reset_mask=True boundary.
+        t_idx = torch.arange(T, device=x.device, dtype=torch.long).unsqueeze(0).expand(B, T)
+        reset_pos = torch.where(reset_mask, t_idx, torch.full_like(t_idx, -1))
+        last_reset, _ = reset_pos.cummax(dim=1)
+        positions = torch.where(last_reset >= 0, t_idx - last_reset, state.count.unsqueeze(1) + t_idx)
+        q, k = self.rope.apply(q, k, positions)
+
+        if valid_mask is None:
+            new_count = positions[:, -1] + 1
+        else:
+            n_valid = valid_mask.sum(dim=1)
+            last_v = (n_valid - 1).clamp_min(0)
+            last_pos_plus1 = positions.gather(1, last_v.unsqueeze(1)).squeeze(1) + 1
+            new_count = torch.where(n_valid > 0, last_pos_plus1, state.count)
+
+        past_len = state.k_cache.shape[2]
+        cur_doc_id = reset_mask.to(torch.long).cumsum(dim=1)  # [B, T]
+        cur_key_doc = cur_doc_id if valid_mask is None else cur_doc_id.masked_fill(~valid_mask, -1)
+        if past_len > 0:
+            past_idx = torch.arange(past_len, device=x.device, dtype=torch.long).unsqueeze(0)
+            kept_start = (past_len - state.count.clamp(max=past_len)).unsqueeze(1)
+            past_valid = past_idx >= kept_start
+            past_doc_id = torch.where(
+                past_valid,
+                torch.zeros((B, past_len), device=x.device, dtype=torch.long),
+                torch.full((B, past_len), -1, device=x.device, dtype=torch.long),
+            )
+            key_doc_id = torch.cat((past_doc_id, cur_key_doc), dim=1)
+            k_all = torch.cat((state.k_cache.to(k.dtype), k), dim=2)
+            v_all = torch.cat((state.v_cache.to(v.dtype), v), dim=2)
+        else:
+            key_doc_id = cur_key_doc
+            k_all, v_all = k, v
+
+        total_len = k_all.shape[2]
+        groups = c.num_heads // c.num_kv_heads
+        tracing = torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
+        capturing = x.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+
+        if T > 1 and not tracing and T * total_len > 2_000_000:
+            q_chunk = 1024
+            attn_chunks: list[Tensor] = []
+            for start in range(0, T, q_chunk):
+                end = min(start + q_chunk, T)
+                k_lo = max(0, past_len + start - (c.window_size - 1)) if c.window_size is not None else 0
+                k_hi = past_len + end
+                q_pos = torch.arange(past_len + start, past_len + end, device=x.device).unsqueeze(1)
+                k_pos = torch.arange(k_lo, k_hi, device=x.device).unsqueeze(0)
+                allowed = k_pos <= q_pos
+                if c.window_size is not None:
+                    allowed = allowed & ((q_pos - k_pos) < c.window_size)
+                same_doc = cur_doc_id[:, start:end].unsqueeze(2) == key_doc_id[:, k_lo:k_hi].unsqueeze(1)
+                local_mask = allowed.unsqueeze(0) & same_doc
+                if valid_mask is not None:
+                    diag = (k_pos == q_pos).unsqueeze(0) & (~valid_mask[:, start:end].unsqueeze(-1))
+                    local_mask = local_mask | diag
+                attn_chunks.append(
+                    self._sdpa(
+                        q[:, :, start:end],
+                        k_all[:, :, k_lo:k_hi],
+                        v_all[:, :, k_lo:k_hi],
+                        groups,
+                        attn_mask=local_mask.unsqueeze(1),
+                    )
+                )
+            attn = torch.cat(attn_chunks, dim=2)
+        else:
+            q_pos = torch.arange(past_len, past_len + T, device=x.device).unsqueeze(1)
+            k_pos = torch.arange(total_len, device=x.device).unsqueeze(0)
+            allowed = k_pos <= q_pos
+            if c.window_size is not None:
+                allowed = allowed & ((q_pos - k_pos) < c.window_size)
+            same_doc = cur_doc_id.unsqueeze(2) == key_doc_id.unsqueeze(1)
+            mask = allowed.unsqueeze(0) & same_doc
+            if valid_mask is not None:
+                diag = (k_pos == q_pos).unsqueeze(0) & (~valid_mask.unsqueeze(-1))
+                mask = mask | diag
+            attn = self._sdpa(q, k_all, v_all, groups, attn_mask=mask.unsqueeze(1))
+
+        if self.gate_proj is not None:
+            attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
+        out = self.o_proj(attn.transpose(1, 2).flatten(-2))
+        if valid_mask is not None:
+            out = out.masked_fill(~valid_mask.unsqueeze(-1), 0.0)
+
+        cap = max(0, c.window_size - 1) if c.window_size is not None else total_len
+        if valid_mask is None:
+            if not tracing and not capturing and not (is_fast_mode() and torch.is_grad_enabled()):
+                min_cnt, max_cnt = (int(v) for v in torch.stack((new_count.min(), new_count.max())).tolist())
+                keep = min(cap, max_cnt)
+                next_k = k_all[:, :, -keep:] if keep > 0 else k_all[:, :, :0]
+                next_v = v_all[:, :, -keep:] if keep > 0 else v_all[:, :, :0]
+                state._has_left_pad = min(cap, min_cnt) < keep
+            else:
+                keep = min(cap, total_len)
+                next_k = k_all[:, :, -keep:] if keep > 0 else k_all[:, :, :0]
+                next_v = v_all[:, :, -keep:] if keep > 0 else v_all[:, :, :0]
+                state._has_left_pad = keep > 0
+            state.k_cache = next_k.to(state.k_cache.dtype)
+            state.v_cache = next_v.to(state.v_cache.dtype)
+        else:
+            # Compact only the active (final) document's valid keys right-aligned into k_cache/v_cache.
+            final_doc_id = cur_doc_id[:, -1]
+            active_mask = key_doc_id == final_doc_id.unsqueeze(1)
+            act_counts = active_mask.sum(dim=1)
+            rank_in_active = active_mask.to(torch.long).cumsum(dim=1) - 1
+            if c.window_size is not None:
+                drop = (act_counts - cap).clamp_min(0)
+                keep_mask = active_mask & (rank_in_active >= drop.unsqueeze(1))
+                kept_counts = act_counts.clamp(max=cap)
+                local_rank = rank_in_active - drop.unsqueeze(1)
+            else:
+                keep_mask = active_mask
+                kept_counts = act_counts
+                local_rank = rank_in_active
+            min_len, max_len = (int(v) for v in torch.stack((kept_counts.min(), kept_counts.max())).tolist())
+            if max_len == 0:
+                state.k_cache = state.k_cache[:, :, :0]
+                state.v_cache = state.v_cache[:, :, :0]
+                state._has_left_pad = False
+            else:
+                packed_k = k.new_zeros((B, c.num_kv_heads, max_len + 1, c.head_dim))
+                packed_v = v.new_zeros((B, c.num_kv_heads, max_len + 1, c.head_dim))
+                dst = torch.where(keep_mask, (max_len - kept_counts).unsqueeze(1) + local_rank, max_len)
+                dst_exp = dst[:, None, :, None].expand(B, c.num_kv_heads, total_len, c.head_dim)
+                packed_k.scatter_(2, dst_exp, k_all)
+                packed_v.scatter_(2, dst_exp, v_all)
+                state.k_cache = packed_k[:, :, :max_len].to(state.k_cache.dtype)
+                state.v_cache = packed_v[:, :, :max_len].to(state.v_cache.dtype)
+                state._has_left_pad = min_len < max_len
+
+        state.count = new_count
+        state._uniform_pos = None
+        state._k_buf = None
+        state._v_buf = None
+        state._cow_shared = False
+        return out
 
     def _masked_full_forward(self, x: Tensor, state: AttentionState, valid_mask: Tensor) -> Tensor:
         """Exact heterogeneous-length masked full GQA step preserving per-row invariance."""
@@ -823,7 +1045,8 @@ class LocalLayer(nn.Module):
         return state
 
     def forward(self, x: Tensor, state: LocalState | None = None,
-                return_aux: bool = False, *, write_weight=None, valid_mask=None):
+                return_aux: bool = False, *, write_weight=None, valid_mask=None,
+                reset_mask: Tensor | None = None):
         del write_weight
         if x.ndim != 3 or x.shape[-1] != self.cfg.d_model:
             raise ValueError("Expected x with shape [batch, time, d_model]")
@@ -841,6 +1064,10 @@ class LocalLayer(nn.Module):
                 or state.history.device != x.device):
             raise ValueError("Invalid recurrent history for local layer")
         valid_mask = normalize_mask(valid_mask, (B, T), x.device)
+        if reset_mask is not None:
+            if reset_mask.shape != (B, T):
+                raise ValueError("Expected reset_mask with shape [batch, time]")
+            reset_mask = normalize_mask(reset_mask, (B, T), x.device)
         if not T or not B:
             with (stream_transaction() if strict else nullcontext()) as transaction:
                 if transaction is not None:
@@ -850,9 +1077,14 @@ class LocalLayer(nn.Module):
         if strict and not bool(torch.isfinite(x).all()):
             raise ValueError("Local layer inputs must be finite")
 
+        if reset_mask is not None and valid_mask is not None:
+            reset_mask = reset_mask & valid_mask
+
         valid_mask, order = compact_mask(valid_mask)
         if order is not None:
             x = gather_time(x, order)
+            if reset_mask is not None:
+                reset_mask = gather_time(reset_mask, order)
 
         if self.cfg.gated:
             b_gate, c_gate, raw = self.in_proj(x).chunk(3, dim=-1)
@@ -863,7 +1095,8 @@ class LocalLayer(nn.Module):
 
         columns = []
         taps = self.taps.to(seq.dtype)
-        conv_w = (taps if self.cfg.include_current else taps.flip(0)).T.unsqueeze(1)
+        conv_taps = taps if self.cfg.include_current else taps.flip(0)
+        conv_w = conv_taps.T.unsqueeze(1)
         hist = state.history
         count = state.count
         with (stream_transaction() if strict else nullcontext()) as transaction:
@@ -876,20 +1109,62 @@ class LocalLayer(nn.Module):
                 span_len = right - left
                 if any_valid:
                     past = torch.cat((hist.to(current.dtype), current), dim=1)
-                    if self.cfg.include_current:
-                        conv_in = past.transpose(1, 2)
-                        mixed = F.conv1d(conv_in, conv_w, groups=self.width).transpose(1, 2)
+                    if reset_mask is None:
+                        if self.cfg.include_current:
+                            conv_in = past.transpose(1, 2)
+                            mixed = F.conv1d(conv_in, conv_w, groups=self.width).transpose(1, 2)
+                        else:
+                            conv_in = past[:, :-1].transpose(1, 2)
+                            mixed = F.conv1d(conv_in, conv_w, groups=self.width).transpose(1, 2)
+                        tail = past[:, -hlen:].to(hist.dtype) if hlen > 0 else hist[:, :0]
+                        if valid is None:
+                            hist = tail
+                            step_len = (
+                                torch.ones_like(current[0, :, 0], dtype=torch.long).sum()
+                                if (torch.jit.is_tracing() or torch.onnx.is_in_onnx_export())
+                                else span_len
+                            )
+                            count = count + step_len
+                        else:
+                            hist = torch.where(valid[:, None, None], tail, hist)
+                            count = count + span_len * valid.to(count.dtype)
+                            mixed = mixed.masked_fill(~valid[:, None, None], 0)
                     else:
-                        conv_in = past[:, :-1].transpose(1, 2)
-                        mixed = F.conv1d(conv_in, conv_w, groups=self.width).transpose(1, 2)
-                    tail = past[:, -hlen:].to(hist.dtype) if hlen > 0 else hist[:, :0]
-                    if valid is None:
-                        hist = tail
-                        count = count + span_len
-                    else:
-                        hist = torch.where(valid[:, None, None], tail, hist)
-                        count = count + span_len * valid.to(count.dtype)
-                        mixed = mixed.masked_fill(~valid[:, None, None], 0)
+                        span_reset = reset_mask[:, left:right]
+                        cur_doc = span_reset.to(torch.long).cumsum(dim=1)
+                        if hlen > 0:
+                            h_idx = torch.arange(hlen, device=x.device, dtype=torch.long).unsqueeze(0)
+                            h_valid = h_idx >= (hlen - count.clamp(max=hlen)).unsqueeze(1)
+                            hist_doc = torch.where(
+                                h_valid,
+                                torch.zeros((B, hlen), device=x.device, dtype=torch.long),
+                                torch.full((B, hlen), -1, device=x.device, dtype=torch.long),
+                            )
+                            all_doc = torch.cat((hist_doc, cur_doc), dim=1)
+                        else:
+                            all_doc = cur_doc
+                        mixed = torch.zeros_like(current)
+                        for j in range(self.cfg.lags):
+                            same_j = all_doc[:, j : j + span_len] == cur_doc
+                            mixed = mixed + past[:, j : j + span_len] * same_j.unsqueeze(-1).to(current.dtype) * conv_taps[j]
+                        if hlen > 0:
+                            tail = past[:, -hlen:]
+                            tail_doc = all_doc[:, -hlen:]
+                            final_doc = cur_doc[:, -1:]
+                            next_hist = tail.masked_fill((tail_doc != final_doc).unsqueeze(-1), 0).to(hist.dtype)
+                        else:
+                            next_hist = hist[:, :0]
+                        t_idx = torch.arange(span_len, device=x.device, dtype=torch.long).unsqueeze(0).expand(B, span_len)
+                        r_pos = torch.where(span_reset, t_idx, torch.full_like(t_idx, -1))
+                        last_r = r_pos.max(dim=1).values
+                        new_count = torch.where(last_r >= 0, span_len - last_r, count + span_len)
+                        if valid is None:
+                            hist = next_hist
+                            count = new_count
+                        else:
+                            hist = torch.where(valid[:, None, None], next_hist, hist)
+                            count = torch.where(valid, new_count, count)
+                            mixed = mixed.masked_fill(~valid[:, None, None], 0)
                 else:
                     mixed = torch.zeros_like(current)
                 columns.append(mixed)
