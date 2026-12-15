@@ -1,7 +1,7 @@
 """Three-stage MOHAWK/LoLCATs/RADLADS cross-architecture distillation for SHRF."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 
 import torch
@@ -55,17 +55,93 @@ def _masked_mse(pred: Tensor, target: Tensor, mask: Tensor | None = None) -> Ten
     return diff2.mean()
 
 
+def _normalize_batch(item: Tensor | tuple[Tensor, Tensor | None]) -> tuple[Tensor, Tensor | None]:
+    if isinstance(item, tuple):
+        return item[0], item[1]
+    return item, None
+
+
 def _iter_batches(batches: Iterable[Tensor | tuple[Tensor, Tensor | None]]) -> list[tuple[Tensor, Tensor | None]]:
-    normalized: list[tuple[Tensor, Tensor | None]] = []
-    for item in batches:
-        if isinstance(item, tuple):
-            ids, mask = item[0], item[1]
-        else:
-            ids, mask = item, None
-        normalized.append((ids, mask))
+    normalized = [_normalize_batch(item) for item in batches]
     if not normalized:
         raise ValueError("Distillation requires at least one calibration batch")
     return normalized
+
+
+class _BatchStream:
+    """Lazy batch streamer supporting sequences, DataLoaders, and finite/infinite generators."""
+
+    _MAX_REPLAY = 64
+
+    def __init__(self, batches: Iterable[Tensor | tuple[Tensor, Tensor | None]]):
+        if isinstance(batches, _BatchStream):
+            self._source = batches._source
+            self._is_seq = batches._is_seq
+            self._is_iter = batches._is_iter
+            self._it = batches._it
+            self._replay = batches._replay
+            self._exhausted = batches._exhausted
+            self._cursor = batches._cursor
+            return
+        self._source = batches
+        self._is_seq = isinstance(batches, Sequence)
+        if self._is_seq and len(batches) == 0:
+            raise ValueError("Distillation requires at least one calibration batch")
+        self._is_iter = isinstance(batches, Iterator)
+        self._it: Iterator | None = batches if self._is_iter else None
+        self._replay: list[tuple[Tensor, Tensor | None]] = []
+        self._exhausted = False
+        self._cursor = 0
+
+    def next_batch(self) -> tuple[Tensor, Tensor | None]:
+        if self._is_seq:
+            item = self._source[self._cursor % len(self._source)]
+            self._cursor += 1
+            return _normalize_batch(item)
+        if self._is_iter:
+            if not self._exhausted:
+                assert self._it is not None
+                try:
+                    ids, mask = _normalize_batch(next(self._it))
+                    if len(self._replay) < self._MAX_REPLAY:
+                        ids_cpu = ids.detach().cpu() if ids.is_cuda else ids
+                        mask_cpu = (mask.detach().cpu() if mask.is_cuda else mask) if mask is not None else None
+                        self._replay.append((ids_cpu, mask_cpu))
+                    return ids, mask
+                except StopIteration:
+                    self._exhausted = True
+                    if not self._replay:
+                        raise ValueError("Distillation requires at least one calibration batch") from None
+            item = self._replay[self._cursor % len(self._replay)]
+            self._cursor += 1
+            return item
+        # Re-iterable (e.g. DataLoader or custom iterable): iterate lazily without materializing.
+        if self._it is None:
+            self._it = iter(self._source)
+        try:
+            return _normalize_batch(next(self._it))
+        except StopIteration:
+            self._it = iter(self._source)
+            try:
+                return _normalize_batch(next(self._it))
+            except StopIteration:
+                raise ValueError("Distillation requires at least one calibration batch") from None
+
+
+def _move_batch(
+    ids: Tensor,
+    mask: Tensor | None,
+    device: torch.device,
+) -> tuple[Tensor, Tensor | None]:
+    if ids.device != device:
+        ids = ids.to(device, non_blocking=True)
+    if mask is not None:
+        valid_mask: Tensor | None = mask.bool()
+        if valid_mask.device != device:
+            valid_mask = valid_mask.to(device, non_blocking=True)
+    else:
+        valid_mask = None
+    return ids, valid_mask
 
 
 def _set_trainable(
@@ -74,6 +150,7 @@ def _set_trainable(
     *,
     train_all: bool = False,
     include_post_norm: bool = True,
+    include_decoder_aux: bool = False,
 ) -> list[nn.Parameter]:
     for p in student_dec.parameters():
         p.requires_grad_(train_all)
@@ -85,9 +162,18 @@ def _set_trainable(
             if blk.memory_gate is not None:
                 for p in blk.memory_gate.parameters():
                     p.requires_grad_(True)
+            if blk.local is not None:
+                for p in blk.local.parameters():
+                    p.requires_grad_(True)
             if include_post_norm and blk.post_ln1 is not None:
                 for p in blk.post_ln1.parameters():
                     p.requires_grad_(True)
+        if include_decoder_aux:
+            for mod_name in ("episodic_bridge", "ponder_norm", "ponder_proj", "ponder_halt"):
+                mod = getattr(student_dec, mod_name, None)
+                if mod is not None:
+                    for p in mod.parameters():
+                        p.requires_grad_(True)
     return [p for p in student_dec.parameters() if p.requires_grad]
 
 
@@ -143,62 +229,81 @@ def distill_stage1_operator_alignment(
     if not indices or steps < 1:
         return {"stage1_loss": 0.0, "layers": float(len(indices))}
 
-    batch_list = _iter_batches(batches)
+    stream = _BatchStream(batches)
     # Keep post_ln1 fixed to the transplanted teacher weights in Stage 1 so operator MSE
     # supervises magnitude cleanly instead of being washed out by post-norm rescaling.
-    params = _set_trainable(s_dec, indices, train_all=False, include_post_norm=False)
+    params = _set_trainable(s_dec, indices, train_all=False, include_post_norm=False, include_decoder_aux=False)
     if not params:
         return {"stage1_loss": 0.0, "layers": float(len(indices))}
 
     opt = torch.optim.AdamW(optimizer_param_groups(s_dec, weight_decay), lr=lr)
     s_dec.train()
+    t_device = t_dec.embed.weight.device
+    s_device = s_dec.embed.weight.device
+    target_set = set(indices)
+    max_target_idx = max(target_set)
+    inv_layers = 1.0 / len(indices)
     last_loss = 0.0
     with fast_mode(True):
-        for step in range(steps):
-            ids, mask = batch_list[step % len(batch_list)]
-            valid_mask = None if mask is None else mask.bool()
+        for _ in range(steps):
+            raw_ids, raw_mask = stream.next_batch()
+            t_ids, t_valid = _move_batch(raw_ids, raw_mask, t_device)
+            s_valid = (
+                t_valid
+                if (t_valid is None or t_device == s_device)
+                else t_valid.to(s_device, non_blocking=True)
+            )
+            opt.zero_grad(set_to_none=True)
+            total_loss = torch.zeros((), device=s_device, dtype=torch.float32)
+
+            # Stream teacher & student layer-by-layer so only a single (norm_in, t_op) pair
+            # is resident in memory at a time rather than holding all L_replaced pairs on GPU.
             with torch.no_grad():
-                h = _embed_text(t_dec, ids)
-                teacher_pairs: dict[int, tuple[Tensor, Tensor]] = {}
-                target_set = set(indices)
-                for idx, tb in enumerate(t_dec.blocks):
+                h = _embed_text(t_dec, t_ids)
+            for idx, tb in enumerate(t_dec.blocks):
+                with torch.no_grad():
                     norm_in = tb.ln1(h)
-                    h_op, _ = tb.mem(norm_in, valid_mask=valid_mask)
+                    h_op, _ = tb.mem(norm_in, valid_mask=t_valid)
                     if tb.memory_gate is not None:
                         h_op = h_op * tb.memory_gate(norm_in).sigmoid()
                     if tb.local is not None:
-                        loc, _ = tb.local(norm_in, valid_mask=valid_mask)
+                        loc, _ = tb.local(norm_in, valid_mask=t_valid)
                         h_op = h_op + loc
-                    if idx in target_set:
-                        teacher_pairs[idx] = (norm_in.detach(), h_op.detach())
-                    if tb.post_ln1 is not None:
-                        h_op = tb.post_ln1(h_op)
-                    h = h + h_op
-                    ffn = _mlp_forward(tb, tb.ln2(h), valid_mask)
-                    if tb.post_ln2 is not None:
-                        ffn = tb.post_ln2(ffn)
-                    h = h + ffn
-
-            opt.zero_grad(set_to_none=True)
-            total_loss = ids.new_zeros((), dtype=torch.float32)
-            for idx in indices:
-                norm_in, t_op = teacher_pairs[idx]
-                sb = s_dec.blocks[idx]
-                s_op, _ = sb.mem(norm_in, valid_mask=valid_mask)
-                if sb.memory_gate is not None:
-                    s_op = s_op * sb.memory_gate(norm_in).sigmoid()
-                if sb.local is not None:
-                    loc, _ = sb.local(norm_in, valid_mask=valid_mask)
-                    s_op = s_op + loc
-                aux = getattr(sb.mem, "last_aux", 0.0)
-                loss_l = (
-                    _masked_mse(s_op, t_op, valid_mask)
-                    + cosine_weight * _cosine_distance(s_op, t_op, valid_mask)
-                    + (aux.float() if isinstance(aux, Tensor) else float(aux))
-                )
-                # Backward per layer so memory scales with a single block instead of all L blocks.
-                (loss_l / len(indices)).backward()
-                total_loss = total_loss + loss_l.detach() / len(indices)
+                    t_op = h_op.detach() if idx in target_set else None
+                    if idx < max_target_idx:
+                        if tb.post_ln1 is not None:
+                            h_op = tb.post_ln1(h_op)
+                        h = h + h_op
+                        ffn = _mlp_forward(tb, tb.ln2(h), t_valid)
+                        if tb.post_ln2 is not None:
+                            ffn = tb.post_ln2(ffn)
+                        h = h + ffn
+                if t_op is not None:
+                    norm_in_s = norm_in.detach()
+                    t_op_s = t_op
+                    if t_device != s_device:
+                        norm_in_s = norm_in_s.to(s_device, non_blocking=True)
+                        t_op_s = t_op_s.to(s_device, non_blocking=True)
+                    sb = s_dec.blocks[idx]
+                    s_op, _ = sb.mem(norm_in_s, valid_mask=s_valid)
+                    if sb.memory_gate is not None:
+                        s_op = s_op * sb.memory_gate(norm_in_s).sigmoid()
+                    if sb.local is not None:
+                        loc_s, _ = sb.local(norm_in_s, valid_mask=s_valid)
+                        s_op = s_op + loc_s
+                    aux = getattr(sb.mem, "last_aux", 0.0)
+                    loss_l = (
+                        _masked_mse(s_op, t_op_s, s_valid)
+                        + cosine_weight * _cosine_distance(s_op, t_op_s, s_valid)
+                        + (aux.float() if isinstance(aux, Tensor) else float(aux))
+                    )
+                    (loss_l * inv_layers).backward()
+                    total_loss = total_loss + loss_l.detach() * inv_layers
+                    del norm_in_s, t_op_s, s_op, loss_l
+                del norm_in, h_op, t_op
+                if idx >= max_target_idx:
+                    break
+            del h
             torch.nn.utils.clip_grad_norm_(params, grad_clip)
             opt.step()
             last_loss = float(total_loss.item())
@@ -222,52 +327,83 @@ def distill_stage2_hidden_alignment(
     t_dec = _unwrap_decoder(teacher).eval()
     s_dec = _unwrap_decoder(student)
     indices = replaced_block_indices(t_dec, s_dec) if layer_indices is None else list(layer_indices)
-    if not indices or steps < 1:
+    has_decoder_aux = s_dec.episodic_bridge is not None or s_dec.ponder_halt is not None
+    if (not indices and not has_decoder_aux) or steps < 1:
         return {"stage2_loss": 0.0}
 
-    batch_list = _iter_batches(batches)
-    params = _set_trainable(s_dec, indices, train_all=False)
+    stream = _BatchStream(batches)
+    params = _set_trainable(s_dec, indices, train_all=False, include_post_norm=True, include_decoder_aux=True)
     if not params:
         return {"stage2_loss": 0.0}
 
     opt = torch.optim.AdamW(optimizer_param_groups(s_dec, weight_decay), lr=lr)
     s_dec.train()
+    t_device = t_dec.embed.weight.device
+    s_device = s_dec.embed.weight.device
+    offload_cpu = s_device.type == "cuda"
     target_set = set(indices)
+    num_terms = len(indices) + (1 if has_decoder_aux else 0)
     last_loss = 0.0
     with fast_mode(True):
-        for step in range(steps):
-            ids, mask = batch_list[step % len(batch_list)]
-            valid_mask = None if mask is None else mask.bool()
+        for _ in range(steps):
+            raw_ids, raw_mask = stream.next_batch()
+            t_ids, t_valid = _move_batch(raw_ids, raw_mask, t_device)
+            s_ids, s_valid = (
+                (t_ids, t_valid) if t_device == s_device else _move_batch(raw_ids, raw_mask, s_device)
+            )
             with torch.no_grad():
-                th = _embed_text(t_dec, ids)
+                th = _embed_text(t_dec, t_ids)
                 t_states: list[Tensor] = []
                 for idx, tb in enumerate(t_dec.blocks):
-                    th, _ = tb(th, valid_mask=valid_mask)
+                    th, _ = tb(th, valid_mask=t_valid)
                     if idx in target_set:
-                        t_states.append(th.detach())
+                        t_states.append(th.detach().cpu() if offload_cpu else th.detach())
+                t_final_h: Tensor | None = None
+                if has_decoder_aux:
+                    if t_dec.episodic_bridge is not None:
+                        th = t_dec.episodic_bridge(th, valid_mask=t_valid)
+                    if t_dec.ponder_halt is not None:
+                        th, _ = t_dec._apply_ponder(th, valid_mask=t_valid)
+                    t_final_h = th.detach().cpu() if offload_cpu else th.detach()
+                del th
 
             opt.zero_grad(set_to_none=True)
-            sh = _embed_text(s_dec, ids)
-            loss = ids.new_zeros((), dtype=torch.float32)
+            sh = _embed_text(s_dec, s_ids)
+            loss = torch.zeros((), device=s_device, dtype=torch.float32)
             t_ptr = 0
             for idx, sb in enumerate(s_dec.blocks):
                 if checkpoint_blocks:
                     sh, sb_aux = checkpoint(
-                        SHRFDecoder._train_block, sb, sh, None, valid_mask, True, use_reentrant=False
+                        SHRFDecoder._train_block, sb, sh, None, s_valid, True, use_reentrant=False
                     )
                 else:
-                    sh, _ = sb(sh, valid_mask=valid_mask)
+                    sh, _ = sb(sh, valid_mask=s_valid)
                     sb_aux = getattr(sb, "last_aux", 0.0)
                 if idx in target_set:
                     target_h = t_states[t_ptr]
+                    if target_h.device != s_device:
+                        target_h = target_h.to(s_device, non_blocking=True)
                     t_ptr += 1
                     loss = (
                         loss
-                        + _masked_mse(sh, target_h, valid_mask)
-                        + cosine_weight * _cosine_distance(sh, target_h, valid_mask)
+                        + _masked_mse(sh, target_h, s_valid)
+                        + cosine_weight * _cosine_distance(sh, target_h, s_valid)
                         + (sb_aux.float() if isinstance(sb_aux, Tensor) else float(sb_aux))
                     )
-            loss = loss / len(indices)
+            if has_decoder_aux and t_final_h is not None:
+                if s_dec.episodic_bridge is not None:
+                    sh = s_dec.episodic_bridge(sh, valid_mask=s_valid)
+                if s_dec.ponder_halt is not None:
+                    sh, ponder_cost = s_dec._apply_ponder(sh, valid_mask=s_valid)
+                    if s_dec.ponder_aux_weight > 0.0:
+                        loss = loss + s_dec.ponder_aux_weight * ponder_cost
+                target_final = t_final_h.to(s_device, non_blocking=True) if t_final_h.device != s_device else t_final_h
+                loss = (
+                    loss
+                    + _masked_mse(sh, target_final, s_valid)
+                    + cosine_weight * _cosine_distance(sh, target_final, s_valid)
+                )
+            loss = loss / num_terms
             loss.backward()
             torch.nn.utils.clip_grad_norm_(params, grad_clip)
             opt.step()
@@ -298,25 +434,37 @@ def distill_stage3_kl_logits(
     if steps < 1:
         return {"stage3_loss": 0.0}
 
-    batch_list = _iter_batches(batches)
-    params = _set_trainable(s_dec, indices, train_all=train_all)
+    stream = _BatchStream(batches)
+    params = _set_trainable(
+        s_dec, indices, train_all=train_all, include_post_norm=True, include_decoder_aux=True,
+    )
     if not params:
         return {"stage3_loss": 0.0}
 
     opt = torch.optim.AdamW(optimizer_param_groups(s_dec, weight_decay), lr=lr)
     s_dec.train()
+    t_device = t_dec.embed.weight.device
+    s_device = s_dec.embed.weight.device
     last_loss = 0.0
     with fast_mode(True):
-        for step in range(steps):
-            ids, mask = batch_list[step % len(batch_list)]
-            valid_mask = None if mask is None else mask.bool()
+        for _ in range(steps):
+            raw_ids, raw_mask = stream.next_batch()
+            t_ids, t_valid = _move_batch(raw_ids, raw_mask, t_device)
+            s_ids, valid_mask = (
+                (t_ids, t_valid) if t_device == s_device else _move_batch(raw_ids, raw_mask, s_device)
+            )
             with torch.no_grad():
-                t_hidden, _, _ = t_dec(ids, valid_mask=valid_mask, return_hidden=True)
+                t_hidden, _, _ = t_dec(t_ids, valid_mask=t_valid, return_hidden=True)
                 t_normed = t_dec.final(t_hidden).detach()
+                if t_device != s_device:
+                    t_normed = t_normed.to(s_device, non_blocking=True)
+            t_out_w = t_dec._output_weight()
+            if t_out_w.device != s_device:
+                t_out_w = t_out_w.to(s_device, non_blocking=True)
 
             opt.zero_grad(set_to_none=True)
             s_hidden, _, aux = s_dec(
-                ids,
+                s_ids,
                 valid_mask=valid_mask,
                 return_hidden=True,
                 checkpoint_blocks=checkpoint_blocks,
@@ -326,16 +474,16 @@ def distill_stage3_kl_logits(
                 s_normed,
                 s_dec._output_weight(),
                 t_normed,
-                t_dec._output_weight(),
+                t_out_w,
                 mask=valid_mask,
                 temperature=temperature,
                 chunk_tokens=chunk_tokens,
             )
             loss = kl + aux.float()
-            if ce_weight > 0.0 and ids.shape[1] > 1:
-                targets = ids[:, 1:]
+            if ce_weight > 0.0 and s_ids.shape[1] > 1:
+                targets = s_ids[:, 1:]
                 if valid_mask is not None:
-                    targets = targets.masked_fill(~valid_mask[:, 1:], -100)
+                    targets = targets.masked_fill(~(valid_mask[:, :-1] & valid_mask[:, 1:]), -100)
                 ce = chunked_cross_entropy(
                     s_normed[:, :-1],
                     s_dec._output_weight(),
@@ -358,12 +506,12 @@ def distill_cross_architecture(
 ) -> dict[str, float]:
     """Run full 3-stage cross-architecture distillation from teacher into SHRF student."""
     cfg = DistillationConfig() if config is None else config
-    batch_list = _iter_batches(batches)
+    stream = _BatchStream(batches)
     indices = replaced_block_indices(teacher, student)
     r1 = distill_stage1_operator_alignment(
         teacher,
         student,
-        batch_list,
+        stream,
         layer_indices=indices,
         steps=cfg.stage1_steps,
         lr=cfg.lr_stage1,
@@ -374,7 +522,7 @@ def distill_cross_architecture(
     r2 = distill_stage2_hidden_alignment(
         teacher,
         student,
-        batch_list,
+        stream,
         layer_indices=indices,
         steps=cfg.stage2_steps,
         lr=cfg.lr_stage2,
@@ -386,7 +534,7 @@ def distill_cross_architecture(
     r3 = distill_stage3_kl_logits(
         teacher,
         student,
-        batch_list,
+        stream,
         layer_indices=indices,
         steps=cfg.stage3_steps,
         lr=cfg.lr_stage3,

@@ -1,6 +1,7 @@
 """Cross-architecture config translation & weight transplant from Hugging Face models."""
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -8,10 +9,26 @@ from typing import Any
 import torch
 from torch import Tensor
 
-from .attention import AttentionLayer, LocalLayer
+from .attention import AttentionConfig, AttentionLayer, LocalLayer
 from .decoder import SHRFDecoder, resolve_layer_types
 from .delta import SHRFDeltaLayer
 from .hf import SHRFForCausalLM, SHRFUniversalConfig
+
+
+@functools.lru_cache(maxsize=1)
+def _supports_half_zerotail() -> bool:
+    try:
+        AttentionConfig(d_model=8, num_heads=2, rope_layout="half_zerotail")
+        return True
+    except ValueError:
+        return False
+
+
+def _get_first(src: Mapping[str, Tensor], *keys: str) -> Tensor | None:
+    for key in keys:
+        if key in src:
+            return src[key]
+    return None
 
 
 def shrf_from_hf_config(
@@ -57,6 +74,11 @@ def shrf_from_hf_config(
     tied = bool(cfg.get("tie_word_embeddings", True)) if tie_word_embeddings is None else bool(tie_word_embeddings)
     model_type = str(cfg.get("model_type", "")).lower()
     is_lfm3 = model_type == "lfm3" or "Lfm3ForCausalLM" in cfg.get("architectures", [])
+    use_attention_bias = bool(
+        cfg.get("attention_bias", False)
+        or cfg.get("qkv_bias", False)
+        or model_type in ("qwen2", "qwen2_moe", "qwen2_5")
+    )
     conv_lags = int(cfg.get("conv_L_cache", 7 if is_lfm3 else 3))
 
     if layer_types == "auto" and isinstance(cfg.get("layer_types"), list):
@@ -130,6 +152,11 @@ def shrf_from_hf_config(
         eos = eos[0]
     pad = cfg.get("pad_token_id")
 
+    rope_layout = ("half_zerotail" if _supports_half_zerotail() else "half") if is_lfm3 else "half"
+    extra_cfg_kwargs: dict[str, Any] = {}
+    if "attention_bias" in SHRFUniversalConfig.__dataclass_fields__:
+        extra_cfg_kwargs["attention_bias"] = use_attention_bias
+
     return SHRFUniversalConfig(
         vocab_size=vocab_size,
         hidden_size=hidden_size,
@@ -145,7 +172,7 @@ def shrf_from_hf_config(
         sliding_window=sliding_window,
         rope_theta=rope_theta,
         partial_rotary_factor=partial_rope,
-        rope_layout="half",
+        rope_layout=rope_layout,
         sliding_rope_theta=swa_rope_theta,
         sliding_partial_rotary_factor=swa_partial_rope,
         qk_norm=bool(cfg.get("qk_norm", False) or cfg.get("use_qk_norm", False) or is_lfm3),
@@ -158,6 +185,7 @@ def shrf_from_hf_config(
         bos_token_id=bos,
         eos_token_id=eos,
         pad_token_id=pad,
+        **extra_cfg_kwargs,
     )
 
 
@@ -178,15 +206,37 @@ def _copy_if_compatible(
     target_name: str,
     copied: list[str],
     skipped: list[str],
-) -> None:
+    *,
+    required: bool = True,
+) -> bool:
     if source_tensor is None:
-        return
+        if required:
+            skipped.append(f"{target_name} (missing)")
+        return False
     if target_param.shape != source_tensor.shape:
         skipped.append(f"{target_name} (shape {tuple(source_tensor.shape)} != {tuple(target_param.shape)})")
-        return
+        return False
     with torch.no_grad():
         target_param.copy_(source_tensor.to(device=target_param.device, dtype=target_param.dtype))
     copied.append(target_name)
+    return True
+
+
+def _copy_bias_or_zero(
+    target_bias: Tensor | None,
+    source_bias: Tensor | None,
+    target_name: str,
+    copied: list[str],
+    skipped: list[str],
+) -> None:
+    if target_bias is None:
+        return
+    if source_bias is None:
+        with torch.no_grad():
+            target_bias.zero_()
+        skipped.append(f"{target_name} (missing; zeroed)")
+        return
+    _copy_if_compatible(target_bias, source_bias, target_name, copied, skipped, required=True)
 
 
 def _project_rows_top_k(mat: Tensor, k: int) -> Tensor:
@@ -199,6 +249,39 @@ def _project_rows_top_k(mat: Tensor, k: int) -> Tensor:
         return torch.cat((mat, pad), dim=0)
     u, s, vh = torch.linalg.svd(mat.float(), full_matrices=False)
     return (s[:k].unsqueeze(-1) * vh[:k]).to(mat.dtype)
+
+
+def _svd_factor_product(og: Tensor, vg: Tensor, rank: int) -> tuple[Tensor, Tensor]:
+    """Exact Eckart-Young rank-`rank` factorization of `og @ vg` -> `(wo_g [D_out, rank], sv_g [rank, D_in])`."""
+    d_out, m = og.shape
+    _, d_in = vg.shape
+    if m < min(d_out, d_in):
+        # Thin QR acceleration: O = Q_o R_o, V^T = Q_v R_v => O @ V = Q_o (R_o @ R_v^T) Q_v^T.
+        q_o, r_o = torch.linalg.qr(og, mode="reduced")
+        q_v, r_v = torch.linalg.qr(vg.T, mode="reduced")
+        u_c, s, vh_c = torch.linalg.svd(r_o @ r_v.T, full_matrices=False)
+        u = q_o @ u_c
+        vh = vh_c @ q_v.T
+    else:
+        u, s, vh = torch.linalg.svd(og @ vg, full_matrices=False)
+    keep = min(rank, s.shape[0])
+    root_s = s[:keep].clamp_min(0.0).sqrt()
+    wo_g = u[:, :keep] * root_s.unsqueeze(0)
+    sv_g = root_s.unsqueeze(1) * vh[:keep]
+    if keep < rank:
+        wo_g = torch.cat((wo_g, wo_g.new_zeros((d_out, rank - keep))), dim=1)
+        sv_g = torch.cat((sv_g, sv_g.new_zeros((rank - keep, d_in))), dim=0)
+    return wo_g, sv_g
+
+
+def _init_short_conv_identity(delta: SHRFDeltaLayer) -> None:
+    """Initialize causal depthwise short_conv to identity [0, ..., 0, 1] with zero bias."""
+    if delta.short_conv is None:
+        return
+    delta.short_conv.weight.zero_()
+    delta.short_conv.weight[:, :, -1].fill_(1.0)
+    if delta.short_conv.bias is not None:
+        delta.short_conv.bias.zero_()
 
 
 def _warmstart_delta_from_attention(
@@ -264,7 +347,7 @@ def _warmstart_delta_from_attention(
         og = o_groups[i % len(o_groups)]
 
         # Optimal rank-r key/query bilinear projection: K_g = U S V^T -> project onto U[:, :r_k]^T.
-        if kg.shape[0] >= r_k:
+        if kg.shape[0] >= r_k and qg.shape[0] == kg.shape[0]:
             u_k, _, _ = torch.linalg.svd(kg, full_matrices=False)
             basis_k = u_k[:, :r_k]  # [m, r_k]
             sq_list.append(basis_k.T @ qg)
@@ -273,11 +356,11 @@ def _warmstart_delta_from_attention(
             sq_list.append(_project_rows_top_k(qg, r_k))
             sk_list.append(_project_rows_top_k(kg, r_k))
 
-        # Eckart-Young optimal rank-d_v factorization of O_g @ V_g.
-        if og.shape[1] >= d_v and vg.shape[0] == og.shape[1]:
-            u_o, s_o, vh_o = torch.linalg.svd(og, full_matrices=False)
-            wo_list.append(u_o[:, :d_v] * s_o[:d_v])
-            sv_list.append(vh_o[:d_v] @ vg)
+        # True Eckart-Young optimal rank-d_v factorization of O_g @ V_g.
+        if vg.shape[0] == og.shape[1]:
+            wo_g, sv_g = _svd_factor_product(og, vg, d_v)
+            wo_list.append(wo_g)
+            sv_list.append(sv_g)
         else:
             sv_list.append(_project_rows_top_k(vg, d_v))
             wo_g = og if og.shape[1] == d_v else (
@@ -297,6 +380,7 @@ def _warmstart_delta_from_attention(
         wo_sem = torch.cat(wo_list, dim=1)
         wo_ass = torch.cat([wo_list[i % h_s] for i in range(c.assoc_heads)], dim=1) * 0.01
         delta.W_o.weight.copy_(torch.cat((wo_sem, wo_ass), dim=1).to(dtype=delta.W_o.weight.dtype, device=delta.W_o.weight.device))
+        _init_short_conv_identity(delta)
     return True
 
 
@@ -329,13 +413,7 @@ def _warmstart_delta_from_conv(
         k_sub = _project_rows_top_k(kg, r_k)
         sq_list.append(k_sub)
         sk_list.append(k_sub)
-        u_o, s_o, vh_o = torch.linalg.svd(og, full_matrices=False)
-        keep_v = min(d_v, vh_o.shape[0])
-        sv_g = vh_o[:keep_v] @ vg
-        wo_g = u_o[:, :keep_v] * s_o[:keep_v]
-        if keep_v < d_v:
-            sv_g = torch.cat((sv_g, sv_g.new_zeros((d_v - keep_v, d_model))), dim=0)
-            wo_g = torch.cat((wo_g, wo_g.new_zeros((d_model, d_v - keep_v))), dim=1)
+        wo_g, sv_g = _svd_factor_product(og, vg, d_v)
         sv_list.append(sv_g)
         wo_list.append(wo_g)
 
@@ -350,6 +428,7 @@ def _warmstart_delta_from_conv(
         wo_sem = torch.cat(wo_list, dim=1)
         wo_ass = torch.cat([wo_list[i % h_s] for i in range(c.assoc_heads)], dim=1) * 0.01
         delta.W_o.weight.copy_(torch.cat((wo_sem, wo_ass), dim=1).to(dtype=delta.W_o.weight.dtype, device=delta.W_o.weight.device))
+        _init_short_conv_identity(delta)
     return True
 
 
@@ -371,23 +450,29 @@ def transplant_hf_weights(
     skipped: list[str] = []
     warmstarted_delta: list[int] = []
 
-    embed_src = src.get("model.embed_tokens.weight", src.get("embed_tokens.weight", src.get("embed.weight")))
+    embed_src = _get_first(
+        src, "model.embed_tokens.weight", "embed_tokens.weight", "model.embed.weight", "embed.weight",
+    )
     _copy_if_compatible(decoder.embed.weight, embed_src, "embed.weight", copied, skipped)
 
     if decoder.lm_head is not None:
-        lm_src = src.get("lm_head.weight")
+        lm_src = _get_first(src, "lm_head.weight", "model.lm_head.weight")
         if lm_src is None and embed_src is not None:
             lm_src = embed_src
         _copy_if_compatible(decoder.lm_head.weight, lm_src, "lm_head.weight", copied, skipped)
 
-    norm_src = src.get(
+    norm_src = _get_first(
+        src,
         "model.norm.weight",
-        src.get("model.embedding_norm.weight", src.get("norm.weight", src.get("final.weight"))),
+        "model.embedding_norm.weight",
+        "norm.weight",
+        "model.final.weight",
+        "final.weight",
     )
     _copy_if_compatible(decoder.final.weight, norm_src, "final.weight", copied, skipped)
 
     for idx, block in enumerate(decoder.blocks):
-        prefixes = (f"model.layers.{idx}", f"layers.{idx}", f"blocks.{idx}")
+        prefixes = (f"model.layers.{idx}", f"layers.{idx}", f"model.blocks.{idx}", f"blocks.{idx}")
         prefix = next((p for p in prefixes if any(k.startswith(p + ".") for k in src)), prefixes[0])
 
         _copy_if_compatible(
@@ -490,60 +575,157 @@ def transplant_hf_weights(
             )
 
         if isinstance(block.mem, AttentionLayer):
-            attn_p = f"{prefix}.self_attn"
+            attn_prefixes = (f"{prefix}.self_attn", f"{prefix}.mem")
             for hf_name, dst_attr in (
                 ("q_proj", "q_proj"), ("k_proj", "k_proj"), ("v_proj", "v_proj"), ("o_proj", "o_proj"),
             ):
                 dst_mod = getattr(block.mem, dst_attr)
                 _copy_if_compatible(
                     dst_mod.weight,
-                    src.get(f"{attn_p}.{hf_name}.weight"),
+                    _get_first(src, *(f"{ap}.{hf_name}.weight" for ap in attn_prefixes)),
                     f"blocks.{idx}.mem.{dst_attr}.weight", copied, skipped,
+                )
+                _copy_bias_or_zero(
+                    dst_mod.bias,
+                    _get_first(src, *(f"{ap}.{hf_name}.bias" for ap in attn_prefixes)),
+                    f"blocks.{idx}.mem.{dst_attr}.bias", copied, skipped,
                 )
             if block.mem.gate_proj is not None:
                 _copy_if_compatible(
                     block.mem.gate_proj.weight,
-                    src.get(f"{attn_p}.gate_proj.weight"),
+                    _get_first(src, *(f"{ap}.gate_proj.weight" for ap in attn_prefixes)),
                     f"blocks.{idx}.mem.gate_proj.weight", copied, skipped,
+                )
+                _copy_bias_or_zero(
+                    block.mem.gate_proj.bias,
+                    _get_first(src, *(f"{ap}.gate_proj.bias" for ap in attn_prefixes)),
+                    f"blocks.{idx}.mem.gate_proj.bias", copied, skipped,
                 )
             for norm_name in ("q_norm", "k_norm"):
                 dst_param = getattr(block.mem, norm_name)
                 if dst_param is not None:
                     _copy_if_compatible(
                         dst_param,
-                        src.get(f"{attn_p}.{norm_name}.weight", src.get(f"{attn_p}.{norm_name}")),
+                        _get_first(
+                            src,
+                            f"{prefix}.self_attn.{norm_name}.weight",
+                            f"{prefix}.self_attn.{norm_name}",
+                            f"{prefix}.mem.{norm_name}.weight",
+                            f"{prefix}.mem.{norm_name}",
+                        ),
                         f"blocks.{idx}.mem.{norm_name}", copied, skipped,
                     )
-        elif isinstance(block.mem, LocalLayer) and block.mem.cfg.gated:
-            conv_p = f"{prefix}.conv"
-            _copy_if_compatible(
-                block.mem.in_proj.weight,
-                src.get(f"{conv_p}.in_proj.weight"),
-                f"blocks.{idx}.mem.in_proj.weight", copied, skipped,
-            )
-            _copy_if_compatible(
-                block.mem.out_proj.weight,
-                src.get(f"{conv_p}.out_proj.weight"),
-                f"blocks.{idx}.mem.out_proj.weight", copied, skipped,
-            )
-            conv_w = src.get(f"{conv_p}.conv.weight")
-            if conv_w is not None:
-                if conv_w.ndim == 3 and conv_w.shape[1] == 1:
-                    conv_w = conv_w.squeeze(1).T.contiguous()
+        elif isinstance(block.mem, LocalLayer):
+            conv_prefixes = (f"{prefix}.conv", f"{prefix}.mem")
+            if block.mem.cfg.gated:
                 _copy_if_compatible(
-                    block.mem.taps,
-                    conv_w,
-                    f"blocks.{idx}.mem.taps", copied, skipped,
+                    block.mem.in_proj.weight,
+                    _get_first(src, *(f"{cp}.in_proj.weight" for cp in conv_prefixes)),
+                    f"blocks.{idx}.mem.in_proj.weight", copied, skipped,
                 )
-        elif isinstance(block.mem, SHRFDeltaLayer) and warmstart_delta:
-            kv_h = getattr(getattr(target, "config", None), "num_key_value_heads", None)
-            if (
-                _warmstart_delta_from_attention(block.mem, src, f"{prefix}.self_attn", num_kv_heads=kv_h)
-                or _warmstart_delta_from_attention(block.mem, src, f"{prefix}.mem", num_kv_heads=kv_h)
-                or _warmstart_delta_from_conv(block.mem, src, f"{prefix}.conv")
-                or _warmstart_delta_from_conv(block.mem, src, f"{prefix}.mem")
-            ):
-                warmstarted_delta.append(idx)
+                _copy_bias_or_zero(
+                    block.mem.in_proj.bias,
+                    _get_first(src, *(f"{cp}.in_proj.bias" for cp in conv_prefixes)),
+                    f"blocks.{idx}.mem.in_proj.bias", copied, skipped,
+                )
+                _copy_if_compatible(
+                    block.mem.out_proj.weight,
+                    _get_first(src, *(f"{cp}.out_proj.weight" for cp in conv_prefixes)),
+                    f"blocks.{idx}.mem.out_proj.weight", copied, skipped,
+                )
+                _copy_bias_or_zero(
+                    block.mem.out_proj.bias,
+                    _get_first(src, *(f"{cp}.out_proj.bias" for cp in conv_prefixes)),
+                    f"blocks.{idx}.mem.out_proj.bias", copied, skipped,
+                )
+                conv_w = _get_first(
+                    src,
+                    f"{prefix}.conv.conv.weight",
+                    f"{prefix}.mem.taps",
+                    f"{prefix}.conv.taps",
+                    f"{prefix}.mem.conv.weight",
+                )
+            else:
+                _copy_if_compatible(
+                    block.mem.reduce.weight,
+                    _get_first(src, f"{prefix}.mem.reduce.weight", f"{prefix}.conv.reduce.weight"),
+                    f"blocks.{idx}.mem.reduce.weight", copied, skipped,
+                )
+                _copy_bias_or_zero(
+                    block.mem.reduce.bias,
+                    _get_first(src, f"{prefix}.mem.reduce.bias", f"{prefix}.conv.reduce.bias"),
+                    f"blocks.{idx}.mem.reduce.bias", copied, skipped,
+                )
+                _copy_if_compatible(
+                    block.mem.expand.weight,
+                    _get_first(src, f"{prefix}.mem.expand.weight", f"{prefix}.conv.expand.weight"),
+                    f"blocks.{idx}.mem.expand.weight", copied, skipped,
+                )
+                _copy_bias_or_zero(
+                    block.mem.expand.bias,
+                    _get_first(src, f"{prefix}.mem.expand.bias", f"{prefix}.conv.expand.bias"),
+                    f"blocks.{idx}.mem.expand.bias", copied, skipped,
+                )
+                conv_w = _get_first(
+                    src,
+                    f"{prefix}.mem.taps",
+                    f"{prefix}.conv.taps",
+                    f"{prefix}.conv.conv.weight",
+                    f"{prefix}.mem.conv.weight",
+                )
+            if conv_w is not None and conv_w.ndim == 3 and conv_w.shape[1] == 1:
+                conv_w = conv_w.squeeze(1).T.contiguous()
+            _copy_if_compatible(
+                block.mem.taps,
+                conv_w,
+                f"blocks.{idx}.mem.taps", copied, skipped,
+            )
+        elif isinstance(block.mem, SHRFDeltaLayer):
+            if f"{prefix}.mem.sq.weight" in src:
+                for p_name, dst_param in block.mem.named_parameters():
+                    _copy_if_compatible(
+                        dst_param,
+                        src.get(f"{prefix}.mem.{p_name}"),
+                        f"blocks.{idx}.mem.{p_name}", copied, skipped,
+                    )
+            elif warmstart_delta:
+                kv_h = getattr(getattr(target, "config", None), "num_key_value_heads", None)
+                if (
+                    _warmstart_delta_from_attention(block.mem, src, f"{prefix}.self_attn", num_kv_heads=kv_h)
+                    or _warmstart_delta_from_attention(block.mem, src, f"{prefix}.mem", num_kv_heads=kv_h)
+                    or _warmstart_delta_from_conv(block.mem, src, f"{prefix}.conv")
+                    or _warmstart_delta_from_conv(block.mem, src, f"{prefix}.mem")
+                ):
+                    warmstarted_delta.append(idx)
+
+        if block.local is not None and f"{prefix}.local.reduce.weight" in src:
+            _copy_if_compatible(
+                block.local.reduce.weight,
+                src.get(f"{prefix}.local.reduce.weight"),
+                f"blocks.{idx}.local.reduce.weight", copied, skipped, required=False,
+            )
+            _copy_if_compatible(
+                block.local.expand.weight,
+                src.get(f"{prefix}.local.expand.weight"),
+                f"blocks.{idx}.local.expand.weight", copied, skipped, required=False,
+            )
+            _copy_if_compatible(
+                block.local.taps,
+                src.get(f"{prefix}.local.taps"),
+                f"blocks.{idx}.local.taps", copied, skipped, required=False,
+            )
+        if block.memory_gate is not None and f"{prefix}.memory_gate.weight" in src:
+            _copy_if_compatible(
+                block.memory_gate.weight,
+                src.get(f"{prefix}.memory_gate.weight"),
+                f"blocks.{idx}.memory_gate.weight", copied, skipped, required=False,
+            )
+            if block.memory_gate.bias is not None:
+                _copy_if_compatible(
+                    block.memory_gate.bias,
+                    src.get(f"{prefix}.memory_gate.bias"),
+                    f"blocks.{idx}.memory_gate.bias", copied, skipped, required=False,
+                )
 
     total_params = sum(p.numel() for p in decoder.parameters())
     state_map = dict(decoder.named_parameters())
