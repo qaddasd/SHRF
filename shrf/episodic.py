@@ -123,26 +123,68 @@ class EpisodicTier:
     Erase and eviction never silently replace a fact with an approximation.
     """
 
-    def __init__(self, capacity: int = 1024, *, revisions_per_key: int | None = None):
+    def __init__(
+        self,
+        capacity: int = 1024,
+        *,
+        revisions_per_key: int | None = None,
+        backend: str = "python",
+        seed: tuple[int, int] | int | None = None,
+    ):
         if isinstance(capacity, bool) or not isinstance(capacity, Integral) or capacity < 1:
             raise ValueError("capacity must be a positive integer")
         if revisions_per_key is not None:
             revisions_per_key = _integer(revisions_per_key, "revisions_per_key")
             if revisions_per_key < 1:
                 raise ValueError("revisions_per_key must be positive")
+        if backend not in ("python", "rust", "auto"):
+            raise ValueError("backend must be 'python', 'rust', or 'auto'")
         self.capacity = int(capacity)
         self.revisions_per_key = revisions_per_key
+        self._rust = None
+        if backend in ("rust", "auto"):
+            try:
+                from .rust_backend import RustEpisodicTier
+
+                self._rust = RustEpisodicTier(
+                    self.capacity, revisions_per_key=revisions_per_key, seed=seed,
+                )
+            except (FileNotFoundError, OSError, RuntimeError):
+                if backend == "rust":
+                    raise
+        self.backend = "rust" if self._rust is not None else "python"
         self._facts: dict[KeyId, _Fact] = {}
         self._buckets: dict[int, list[KeyId]] = {}
         self._order: OrderedDict[KeyId, None] = OrderedDict()
         self._next_sequence = 0
 
     def __len__(self) -> int:
+        if self._rust is not None:
+            return len(self._rust)
         return len(self._facts)
 
     @property
     def revision_count(self) -> int:
+        if self._rust is not None:
+            return self._rust.revision_count
         return sum(len(fact.revisions) for fact in self._facts.values())
+
+    def probe_stats(self) -> dict[str, int | float] | None:
+        """Return Robin-Hood SipHash probe telemetry when backed by Rust, else None."""
+        if self._rust is not None:
+            return self._rust.probe_stats()
+        return None
+
+    def close(self) -> None:
+        if self._rust is not None:
+            self._rust.close()
+            self._rust = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
 
     def _bucket(self, key_id: KeyId) -> list[KeyId]:
         return self._buckets.setdefault(_key_hash(key_id), [])
@@ -203,6 +245,8 @@ class EpisodicTier:
         are processed in order, so the last one is latest.  Input validation is
         completed before the tier is mutated; all input tensors are cloned.
         """
+        if self._rust is not None:
+            return self._rust.write(keys, values, timestamps=timestamps, versions=versions)
         if not isinstance(keys, torch.Tensor) or not isinstance(values, torch.Tensor):
             raise TypeError("keys and values must be torch.Tensor instances")
         if keys.ndim == 1:
@@ -253,6 +297,8 @@ class EpisodicTier:
 
     def query(self, key: torch.Tensor, *, occurrence: int = -1) -> Episode | None:
         """Return an exact key's latest or one-based nth retained revision."""
+        if self._rust is not None:
+            return self._rust.query(key, occurrence=occurrence)
         occurrence = self._occurrence(occurrence)
         vector = _cpu_vector(key, "key")
         fact = self._find(_key_id(vector))
@@ -274,6 +320,8 @@ class EpisodicTier:
         1. Approximate matching uses finite real vectors. This helper never creates or
         approximates a value: every result is a retained exact Episode.
         """
+        if self._rust is not None:
+            return self._rust.nearest(key, top_k=top_k, tolerance=tolerance, cosine=cosine)
         if isinstance(top_k, bool) or not isinstance(top_k, Integral) or top_k < 1:
             raise ValueError("top_k must be a positive integer")
         if tolerance is not None and (tolerance < 0 or not math.isfinite(tolerance)):
@@ -367,6 +415,8 @@ class EpisodicTier:
 
     def export_bank(self, dim: int, val_dim: int, device=None, dtype=torch.float32) -> tuple[torch.Tensor, torch.Tensor]:
         """Return matching-shape [N, dim] keys and [N, val_dim] latest values for neural retrieval."""
+        if self._rust is not None:
+            return self._rust.export_bank(dim, val_dim, device=device, dtype=dtype)
         ks, vs = [], []
         for key_id in self._order:
             fact = self._facts[key_id]
@@ -388,6 +438,8 @@ class EpisodicTier:
         Ordering is ``(timestamp, global write sequence)``.  An optional exact
         key restricts the result to that fact; unrelated facts are unaffected.
         """
+        if self._rust is not None:
+            return self._rust.time_range(start, end, key=key)
         if start is not None:
             start = _integer(start, "start")
         if end is not None:
@@ -408,6 +460,8 @@ class EpisodicTier:
 
     def erase(self, key: torch.Tensor, *, occurrence: int | None = None) -> tuple[Episode, ...]:
         """Erase one exact fact, or only its nth revision, returning what was removed."""
+        if self._rust is not None:
+            return self._rust.erase(key, occurrence=occurrence)
         vector = _cpu_vector(key, "key")
         key_id = _key_id(vector)
         fact = self._find(key_id)
@@ -431,6 +485,8 @@ class EpisodicTier:
 
     def clear(self) -> int:
         """Erase every fact and revision; return the number of distinct keys removed."""
+        if self._rust is not None:
+            return self._rust.clear()
         count = len(self)
         self._facts.clear()
         self._buckets.clear()
@@ -440,6 +496,8 @@ class EpisodicTier:
 
     def snapshot(self) -> dict:
         """Return an independent weights-only-safe snapshot (no tier objects)."""
+        if self._rust is not None:
+            return self._rust.snapshot()
         facts = []
         for key_id in self._order:
             fact = self._facts[key_id]
@@ -453,11 +511,32 @@ class EpisodicTier:
                 "next_sequence": self._next_sequence, "facts": facts}
 
     @classmethod
-    def restore(cls, snapshot: Mapping) -> "EpisodicTier":
+    def restore(cls, snapshot: Mapping, *, backend: str = "python", seed=None) -> "EpisodicTier":
         """Reconstruct and validate a snapshot without importing pickled objects."""
         if not isinstance(snapshot, Mapping) or snapshot.get("format") != 1:
             raise ValueError("unsupported episodic snapshot")
-        tier = cls(snapshot["capacity"], revisions_per_key=snapshot.get("revisions_per_key"))
+        if backend not in ("python", "rust", "auto"):
+            raise ValueError("backend must be 'python', 'rust', or 'auto'")
+        if backend in ("rust", "auto"):
+            try:
+                from .rust_backend import RustEpisodicTier
+
+                rust_tier = RustEpisodicTier.restore(snapshot, seed=seed)
+            except (FileNotFoundError, OSError, RuntimeError):
+                if backend == "rust":
+                    raise
+            else:
+                tier = cls.__new__(cls)
+                tier.capacity = rust_tier.capacity
+                tier.revisions_per_key = rust_tier.revisions_per_key
+                tier._rust = rust_tier
+                tier.backend = "rust"
+                tier._facts = {}
+                tier._buckets = {}
+                tier._order = OrderedDict()
+                tier._next_sequence = 0
+                return tier
+        tier = cls(snapshot["capacity"], revisions_per_key=snapshot.get("revisions_per_key"), backend="python")
         next_sequence = _integer(snapshot["next_sequence"], "next_sequence")
         if next_sequence < 0 or not isinstance(snapshot["facts"], list):
             raise ValueError("invalid episodic snapshot")

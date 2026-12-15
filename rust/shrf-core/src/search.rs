@@ -247,8 +247,14 @@ mod tests {
             let b: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.29 + 0.7).cos()).collect();
             let ref_dot: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
             let ref_l2: f32 = a.iter().zip(&b).map(|(x, y)| (x - y) * (x - y)).sum();
-            assert!((dot_f32(&a, &b) - ref_dot).abs() < 1e-4, "dot mismatch at len={len}");
-            assert!((l2_sq_f32(&a, &b) - ref_l2).abs() < 1e-4, "l2 mismatch at len={len}");
+            assert!(
+                (dot_f32(&a, &b) - ref_dot).abs() < 1e-4,
+                "dot mismatch at len={len}"
+            );
+            assert!(
+                (l2_sq_f32(&a, &b) - ref_l2).abs() < 1e-4,
+                "l2 mismatch at len={len}"
+            );
         }
     }
 
@@ -293,8 +299,14 @@ mod tests {
             let r_norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
             let dot: f32 = row.iter().zip(&query).map(|(a, b)| a * b).sum();
             let expected_cos = (1.0 - (dot / (r_norm * q_norm)).clamp(-1.0, 1.0)).clamp(0.0, 2.0);
-            assert!((out_l2[r] - expected_l2).abs() < 1e-4, "row={r} l2 mismatch");
-            assert!((out_cos[r] - expected_cos).abs() < 1e-4, "row={r} cos mismatch");
+            assert!(
+                (out_l2[r] - expected_l2).abs() < 1e-4,
+                "row={r} l2 mismatch"
+            );
+            assert!(
+                (out_cos[r] - expected_cos).abs() < 1e-4,
+                "row={r} cos mismatch"
+            );
         }
 
         // Zero query cosine returns 1.0

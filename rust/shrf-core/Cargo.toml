@@ -11,6 +11,14 @@ crate-type = ["cdylib", "rlib"]
 name = "shrf-cli"
 path = "src/bin/shrf_cli.rs"
 
+[[bin]]
+name = "shrf-serve"
+path = "src/bin/shrf_serve.rs"
+
+[[bin]]
+name = "shrf-bench"
+path = "src/bin/shrf_bench.rs"
+
 [profile.release]
 opt-level = 3
 lto = true

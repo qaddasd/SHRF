@@ -1,8 +1,15 @@
-//! Batch-one CPU decoder for the Python SHRF equations. No external dependencies.
+//! Native zero-dependency SHRF Rust Core: Tree-SHRF, SHRF-Omega (v1/v2/v3),
+//! Quantized CPU DecoderEngine (FP32/Q8_0/Q4_0), Keyed SipHash-1-3 EpisodicStore,
+//! and Native ByteLevel BPE Tokenizer.
 pub mod engine;
+pub mod episodic;
+pub mod json;
+pub mod loader;
 pub mod omega;
 pub(crate) mod pool;
+pub mod quant;
 pub mod search;
+pub mod tokenizer;
 
 use std::alloc::{alloc, dealloc, Layout as AllocationLayout};
 use std::slice;
