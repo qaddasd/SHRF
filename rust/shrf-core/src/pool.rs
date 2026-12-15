@@ -128,10 +128,8 @@ impl MatvecPool {
                                 if st != STATE_SLEEPING {
                                     break;
                                 }
-                                guard = slot
-                                    .sleep_cv
-                                    .wait(guard)
-                                    .unwrap_or_else(|e| e.into_inner());
+                                guard =
+                                    slot.sleep_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
                             },
                             Err(cur) => {
                                 st = cur;
