@@ -1,6 +1,7 @@
 //! High-speed SIMD-friendly vector distance search and greedy tokenization helpers.
 use std::slice;
 
+use crate::omega::buffers_disjoint;
 use crate::pool::MatvecPool;
 
 #[cfg(target_arch = "x86_64")]
@@ -188,6 +189,20 @@ pub unsafe extern "C" fn shrf_episodic_distances_f32(
     let Some(total) = n.checked_mul(dim) else {
         return false;
     };
+    let Some(bank_bytes) = total.checked_mul(std::mem::size_of::<f32>()) else {
+        return false;
+    };
+    let Some(query_bytes) = dim.checked_mul(std::mem::size_of::<f32>()) else {
+        return false;
+    };
+    let Some(out_bytes) = n.checked_mul(std::mem::size_of::<f32>()) else {
+        return false;
+    };
+    if !buffers_disjoint(bank as usize, bank_bytes, out as usize, out_bytes)
+        || !buffers_disjoint(query as usize, query_bytes, out as usize, out_bytes)
+    {
+        return false;
+    }
     let bank_s = slice::from_raw_parts(bank, total);
     let query_s = slice::from_raw_parts(query, dim);
     let out_s = slice::from_raw_parts_mut(out, n);
@@ -219,4 +234,120 @@ pub unsafe extern "C" fn shrf_episodic_distances_f32(
         compute_distances_slice(bank_s, dim, query_s, q_norm, cosine, out_s);
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dot_and_l2_match_scalar_across_lengths() {
+        for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 129, 513] {
+            let a: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.13 - 2.1).sin()).collect();
+            let b: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.29 + 0.7).cos()).collect();
+            let ref_dot: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            let ref_l2: f32 = a.iter().zip(&b).map(|(x, y)| (x - y) * (x - y)).sum();
+            assert!((dot_f32(&a, &b) - ref_dot).abs() < 1e-4, "dot mismatch at len={len}");
+            assert!((l2_sq_f32(&a, &b) - ref_l2).abs() < 1e-4, "l2 mismatch at len={len}");
+        }
+    }
+
+    #[test]
+    fn episodic_distances_l2_cosine_parallel_and_ffi_guards() {
+        // Large parallel path (total >= 32768, n >= 64)
+        let n = 128usize;
+        let dim = 260usize; // non-multiple of 16 to exercise scalar tails in parallel
+        let bank: Vec<f32> = (0..n * dim).map(|i| ((i as f32) * 0.017).sin()).collect();
+        let query: Vec<f32> = (0..dim).map(|i| ((i as f32) * 0.031).cos()).collect();
+        let mut out_l2 = vec![0.0f32; n];
+        let mut out_cos = vec![0.0f32; n];
+
+        unsafe {
+            assert!(shrf_episodic_distances_f32(
+                bank.as_ptr(),
+                n,
+                dim,
+                query.as_ptr(),
+                out_l2.as_mut_ptr(),
+                false
+            ));
+            assert!(shrf_episodic_distances_f32(
+                bank.as_ptr(),
+                n,
+                dim,
+                query.as_ptr(),
+                out_cos.as_mut_ptr(),
+                true
+            ));
+        }
+
+        let q_norm = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for r in 0..n {
+            let row = &bank[r * dim..(r + 1) * dim];
+            let expected_l2 = row
+                .iter()
+                .zip(&query)
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum::<f32>()
+                .sqrt();
+            let r_norm = row.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let dot: f32 = row.iter().zip(&query).map(|(a, b)| a * b).sum();
+            let expected_cos = (1.0 - (dot / (r_norm * q_norm)).clamp(-1.0, 1.0)).clamp(0.0, 2.0);
+            assert!((out_l2[r] - expected_l2).abs() < 1e-4, "row={r} l2 mismatch");
+            assert!((out_cos[r] - expected_cos).abs() < 1e-4, "row={r} cos mismatch");
+        }
+
+        // Zero query cosine returns 1.0
+        let zero_q = vec![0.0f32; dim];
+        let mut z_out = vec![0.0f32; 4];
+        unsafe {
+            assert!(shrf_episodic_distances_f32(
+                bank.as_ptr(),
+                4,
+                dim,
+                zero_q.as_ptr(),
+                z_out.as_mut_ptr(),
+                true
+            ));
+        }
+        assert!(z_out.iter().all(|&v| (v - 1.0).abs() < 1e-6));
+
+        // Guard checks: null, overlap, overflow, misalignment
+        let mut buf = vec![1.0f32; 16];
+        unsafe {
+            assert!(!shrf_episodic_distances_f32(
+                std::ptr::null(),
+                4,
+                4,
+                query.as_ptr(),
+                z_out.as_mut_ptr(),
+                false
+            ));
+            assert!(!shrf_episodic_distances_f32(
+                buf.as_ptr(),
+                4,
+                4,
+                query.as_ptr(),
+                buf.as_mut_ptr(),
+                false
+            ));
+            assert!(!shrf_episodic_distances_f32(
+                bank.as_ptr(),
+                usize::MAX,
+                2,
+                query.as_ptr(),
+                z_out.as_mut_ptr(),
+                false
+            ));
+            let bad_ptr = (buf.as_mut_ptr() as *mut u8).add(1) as *mut f32;
+            assert!(!shrf_episodic_distances_f32(
+                bank.as_ptr(),
+                2,
+                4,
+                query.as_ptr(),
+                bad_ptr,
+                false
+            ));
+        }
+    }
 }

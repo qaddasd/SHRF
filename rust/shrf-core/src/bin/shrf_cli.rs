@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use shrf_core::engine::{
@@ -308,6 +308,9 @@ impl SafetensorsReader {
                 .get(1)
                 .and_then(JsonVal::as_usize)
                 .ok_or("bad offset")? as u64;
+            if end < start {
+                return Err(format!("invalid data_offsets [{start}, {end}] for {name}"));
+            }
             tensors.insert(name, (dtype, start, end));
         }
         Ok(Self {
@@ -327,30 +330,176 @@ impl SafetensorsReader {
             .get(name)
             .ok_or_else(|| format!("missing tensor {name}"))?
             .clone();
-        let nbytes = (end - start) as usize;
+        let nbytes = usize::try_from(end - start)
+            .map_err(|_| format!("tensor {name} size overflows usize"))?;
+        let seek_pos = self
+            .data_offset
+            .checked_add(start)
+            .ok_or_else(|| format!("offset overflow for {name}"))?;
         self.file
-            .seek(SeekFrom::Start(self.data_offset + start))
+            .seek(SeekFrom::Start(seek_pos))
             .map_err(|e| format!("seek {name}: {e}"))?;
         let mut raw = vec![0u8; nbytes];
         self.file
             .read_exact(&mut raw)
             .map_err(|e| format!("read {name}: {e}"))?;
         match dtype.as_str() {
-            "F32" => Ok(raw
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect()),
-            "BF16" => Ok(raw
-                .chunks_exact(2)
-                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect()),
-            "F16" => Ok(raw
-                .chunks_exact(2)
-                .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect()),
+            "F32" => {
+                if !nbytes.is_multiple_of(4) {
+                    return Err(format!("unaligned F32 byte length {nbytes} for {name}"));
+                }
+                Ok(raw
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect())
+            }
+            "F64" => {
+                if !nbytes.is_multiple_of(8) {
+                    return Err(format!("unaligned F64 byte length {nbytes} for {name}"));
+                }
+                Ok(raw
+                    .chunks_exact(8)
+                    .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32)
+                    .collect())
+            }
+            "BF16" => {
+                if !nbytes.is_multiple_of(2) {
+                    return Err(format!("unaligned BF16 byte length {nbytes} for {name}"));
+                }
+                Ok(raw
+                    .chunks_exact(2)
+                    .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect())
+            }
+            "F16" => {
+                if !nbytes.is_multiple_of(2) {
+                    return Err(format!("unaligned F16 byte length {nbytes} for {name}"));
+                }
+                Ok(raw
+                    .chunks_exact(2)
+                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                    .collect())
+            }
             other => Err(format!("unsupported safetensors dtype {other} for {name}")),
         }
     }
+}
+
+struct SafetensorsStore {
+    shards: Vec<SafetensorsReader>,
+    index: HashMap<String, usize>,
+}
+
+impl SafetensorsStore {
+    fn open_dir(dir: &Path) -> Result<Self, String> {
+        let single_path = dir.join("model.safetensors");
+        if single_path.is_file() {
+            let reader = SafetensorsReader::open(&single_path)?;
+            let index = reader
+                .tensors
+                .keys()
+                .map(|name| (name.clone(), 0usize))
+                .collect();
+            return Ok(Self {
+                shards: vec![reader],
+                index,
+            });
+        }
+
+        let index_path = dir.join("model.safetensors.index.json");
+        if index_path.is_file() {
+            let idx_bytes = std::fs::read(&index_path)
+                .map_err(|e| format!("read {}: {e}", index_path.display()))?;
+            let idx_json = parse_json(&idx_bytes)?;
+            let Some(JsonVal::Obj(weight_map)) = idx_json.get("weight_map") else {
+                return Err("model.safetensors.index.json missing weight_map object".into());
+            };
+            if weight_map.is_empty() {
+                return Err("model.safetensors.index.json weight_map is empty".into());
+            }
+
+            let mut shard_ids: HashMap<String, usize> = HashMap::new();
+            let mut shards: Vec<SafetensorsReader> = Vec::new();
+            let mut index: HashMap<String, usize> = HashMap::with_capacity(weight_map.len());
+            for (tensor_name, shard_val) in weight_map {
+                let shard_rel = shard_val
+                    .as_str()
+                    .ok_or_else(|| format!("non-string shard name for {tensor_name}"))?;
+                let rel_path = Path::new(shard_rel);
+                if rel_path.is_absolute()
+                    || rel_path.components().any(|c| {
+                        matches!(
+                            c,
+                            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                        )
+                    })
+                {
+                    return Err(format!("unsafe shard path {shard_rel:?} in safetensors index"));
+                }
+                let shard_idx = if let Some(&existing) = shard_ids.get(shard_rel) {
+                    existing
+                } else {
+                    let full_path = dir.join(rel_path);
+                    if !full_path.is_file() {
+                        return Err(format!(
+                            "missing safetensors shard {} referenced by model.safetensors.index.json",
+                            full_path.display()
+                        ));
+                    }
+                    let reader = SafetensorsReader::open(&full_path)?;
+                    let id = shards.len();
+                    shards.push(reader);
+                    shard_ids.insert(shard_rel.to_string(), id);
+                    id
+                };
+                if !shards[shard_idx].has(tensor_name) {
+                    return Err(format!(
+                        "tensor {tensor_name} not found in indexed shard {shard_rel}"
+                    ));
+                }
+                index.insert(tensor_name.clone(), shard_idx);
+            }
+            return Ok(Self { shards, index });
+        }
+
+        Err(
+            "neither model.safetensors nor model.safetensors.index.json found (export with save_pretrained(..., use_safetensors=True))"
+                .into(),
+        )
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.index.contains_key(name)
+    }
+
+    fn read_f32(&mut self, name: &str) -> Result<Vec<f32>, String> {
+        let &shard_idx = self
+            .index
+            .get(name)
+            .ok_or_else(|| format!("missing tensor {name}"))?;
+        self.shards[shard_idx].read_f32(name)
+    }
+}
+
+fn resolve_swa_window(cfg: &JsonVal) -> usize {
+    if let Some(win) = cfg
+        .get("sliding_window")
+        .and_then(JsonVal::as_usize)
+        .filter(|&w| w > 0)
+    {
+        return win;
+    }
+    let max_pos = cfg
+        .get("max_position_embeddings")
+        .and_then(JsonVal::as_usize)
+        .filter(|&v| v > 0)
+        .unwrap_or(4096);
+    let effective_chunk = cfg
+        .get("chunk_size")
+        .and_then(JsonVal::as_usize)
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| max_pos.min(512));
+    effective_chunk.clamp(4, 256)
 }
 
 fn pseudo_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
@@ -613,14 +762,7 @@ fn run_model_dir(
     let cfg_bytes =
         std::fs::read(dir.join("config.json")).map_err(|e| format!("config.json: {e}"))?;
     let cfg = parse_json(&cfg_bytes)?;
-    let sf_path = dir.join("model.safetensors");
-    if !sf_path.is_file() {
-        return Err(
-            "model.safetensors not found (export with save_pretrained(..., use_safetensors=True))"
-                .into(),
-        );
-    }
-    let mut sf = SafetensorsReader::open(&sf_path)?;
+    let mut sf = SafetensorsStore::open_dir(dir)?;
     if cfg
         .get("episodic_retrieval")
         .and_then(JsonVal::as_bool)
@@ -954,16 +1096,25 @@ fn run_model_dir(
                 let kw = sf.read_f32(&format!("{pfx}.mem.k_proj.weight"))?;
                 let vw = sf.read_f32(&format!("{pfx}.mem.v_proj.weight"))?;
                 let ow = sf.read_f32(&format!("{pfx}.mem.o_proj.weight"))?;
-                let has_bias = sf.has(&format!("{pfx}.mem.q_proj.bias"));
-                let (qb, kb, vb, ob) = if has_bias {
-                    (
-                        sf.read_f32(&format!("{pfx}.mem.q_proj.bias"))?,
-                        sf.read_f32(&format!("{pfx}.mem.k_proj.bias"))?,
-                        sf.read_f32(&format!("{pfx}.mem.v_proj.bias"))?,
-                        sf.read_f32(&format!("{pfx}.mem.o_proj.bias"))?,
-                    )
+                let qb = if sf.has(&format!("{pfx}.mem.q_proj.bias")) {
+                    sf.read_f32(&format!("{pfx}.mem.q_proj.bias"))?
                 } else {
-                    (Vec::new(), Vec::new(), Vec::new(), Vec::new())
+                    Vec::new()
+                };
+                let kb = if sf.has(&format!("{pfx}.mem.k_proj.bias")) {
+                    sf.read_f32(&format!("{pfx}.mem.k_proj.bias"))?
+                } else {
+                    Vec::new()
+                };
+                let vb = if sf.has(&format!("{pfx}.mem.v_proj.bias")) {
+                    sf.read_f32(&format!("{pfx}.mem.v_proj.bias"))?
+                } else {
+                    Vec::new()
+                };
+                let ob = if sf.has(&format!("{pfx}.mem.o_proj.bias")) {
+                    sf.read_f32(&format!("{pfx}.mem.o_proj.bias"))?
+                } else {
+                    Vec::new()
                 };
                 let qn = sf.has(&format!("{pfx}.mem.q_norm"));
                 let (qnw, knw) = if qn {
@@ -978,7 +1129,7 @@ fn run_model_dir(
                 let (gw, gb) = if hg {
                     (
                         sf.read_f32(&format!("{pfx}.mem.gate_proj.weight"))?,
-                        if has_bias {
+                        if sf.has(&format!("{pfx}.mem.gate_proj.bias")) {
                             sf.read_f32(&format!("{pfx}.mem.gate_proj.bias"))?
                         } else {
                             Vec::new()
@@ -987,8 +1138,13 @@ fn run_model_dir(
                 } else {
                     (Vec::new(), Vec::new())
                 };
+                let has_bias = !qb.is_empty()
+                    || !kb.is_empty()
+                    || !vb.is_empty()
+                    || !ob.is_empty()
+                    || !gb.is_empty();
                 let sw = if kind == "swa" {
-                    cfg.get("sliding_window").and_then(JsonVal::as_usize)
+                    Some(resolve_swa_window(&cfg))
                 } else {
                     None
                 };
@@ -1012,8 +1168,11 @@ fn run_model_dir(
                         .and_then(JsonVal::as_f64)
                         .unwrap_or(1.0)
                 };
-                let rhalf =
-                    usize::from(cfg.get("rope_layout").and_then(JsonVal::as_str) == Some("half"));
+                let rhalf = match cfg.get("rope_layout").and_then(JsonVal::as_str) {
+                    Some("half") => 1,
+                    Some("half_zerotail") => 2,
+                    _ => 0,
+                };
                 let spec = EngineAttnSpec {
                     num_heads: nh,
                     num_kv_heads: nkv,
@@ -1242,5 +1401,88 @@ fn main() {
     if let Err(err) = res {
         eprintln!("Error: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn write_minimal_safetensors(path: &Path, tensors: &[(&str, &[f32])]) {
+        let mut offset = 0usize;
+        let mut entries = Vec::new();
+        let mut payload = Vec::new();
+        for &(name, vals) in tensors {
+            let nbytes = vals.len() * 4;
+            let end = offset + nbytes;
+            entries.push(format!(
+                "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{offset},{end}]}}",
+                vals.len()
+            ));
+            for &v in vals {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+            offset = end;
+        }
+        let header = format!("{{{}}}", entries.join(","));
+        let hdr_bytes = header.as_bytes();
+        let mut f = File::create(path).unwrap();
+        f.write_all(&(hdr_bytes.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(hdr_bytes).unwrap();
+        f.write_all(&payload).unwrap();
+    }
+
+    #[test]
+    fn swa_window_fallback_matches_python() {
+        let c_null = parse_json(br#"{"sliding_window": null, "max_position_embeddings": 4096}"#).unwrap();
+        assert_eq!(resolve_swa_window(&c_null), 256);
+
+        let c_small_ctx = parse_json(br#"{"sliding_window": null, "max_position_embeddings": 64}"#).unwrap();
+        assert_eq!(resolve_swa_window(&c_small_ctx), 64);
+
+        let c_chunk = parse_json(br#"{"sliding_window": null, "chunk_size": 32, "max_position_embeddings": 4096}"#).unwrap();
+        assert_eq!(resolve_swa_window(&c_chunk), 32);
+
+        let c_tiny = parse_json(br#"{"sliding_window": null, "chunk_size": 2, "max_position_embeddings": 2}"#).unwrap();
+        assert_eq!(resolve_swa_window(&c_tiny), 4);
+
+        let c_explicit = parse_json(br#"{"sliding_window": 12, "chunk_size": 64}"#).unwrap();
+        assert_eq!(resolve_swa_window(&c_explicit), 12);
+    }
+
+    #[test]
+    fn safetensors_store_loads_single_and_sharded_and_rejects_traversal() {
+        let base = std::env::temp_dir().join(format!("shrf_cli_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        // Sharded store
+        let sharded = base.join("sharded");
+        std::fs::create_dir_all(&sharded).unwrap();
+        write_minimal_safetensors(&sharded.join("shard-1.safetensors"), &[("a", &[1.5, -2.0])]);
+        write_minimal_safetensors(&sharded.join("shard-2.safetensors"), &[("b", &[3.25, 4.5, 5.0])]);
+        std::fs::write(
+            sharded.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"a":"shard-1.safetensors","b":"shard-2.safetensors"}}"#,
+        )
+        .unwrap();
+
+        let mut store = SafetensorsStore::open_dir(&sharded).unwrap();
+        assert!(store.has("a") && store.has("b") && !store.has("c"));
+        assert_eq!(store.read_f32("a").unwrap(), vec![1.5, -2.0]);
+        assert_eq!(store.read_f32("b").unwrap(), vec![3.25, 4.5, 5.0]);
+
+        // Reject path traversal
+        let bad = base.join("bad_index");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(
+            bad.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"a":"../sharded/shard-1.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(SafetensorsStore::open_dir(&bad).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

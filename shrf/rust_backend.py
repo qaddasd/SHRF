@@ -19,6 +19,7 @@ class _Config(ctypes.Structure):
 _PTR = ctypes.POINTER(ctypes.c_double)
 _F32_PTR = ctypes.POINTER(ctypes.c_float)
 _U32_PTR = ctypes.POINTER(ctypes.c_uint32)
+_U64_PTR = ctypes.POINTER(ctypes.c_uint64)
 _U8_PTR = ctypes.POINTER(ctypes.c_uint8)
 _NATIVE = {"win32": "shrf_core.dll", "darwin": "libshrf_core.dylib"}
 _EPISODIC_LIB = None
@@ -490,8 +491,30 @@ class RustOmega:
         for fn in (lib.shrf_omega_reset, lib.shrf_omega_free):
             fn.argtypes = [ctypes.c_void_p]
             fn.restype = None
+        self._has_state_v2 = (
+            hasattr(lib, "shrf_omega_export_state_v2")
+            and hasattr(lib, "shrf_omega_import_state_v2")
+        )
+        if self._has_state_v2:
+            lib.shrf_omega_export_state_v2.argtypes = [
+                ctypes.c_void_p,
+                _F32_PTR, ctypes.c_size_t,
+                _F32_PTR, ctypes.c_size_t,
+                _F32_PTR, ctypes.c_size_t,
+                _U64_PTR, ctypes.c_size_t,
+            ]
+            lib.shrf_omega_export_state_v2.restype = ctypes.c_bool
+            lib.shrf_omega_import_state_v2.argtypes = [
+                ctypes.c_void_p,
+                _F32_PTR, ctypes.c_size_t,
+                _F32_PTR, ctypes.c_size_t,
+                _F32_PTR, ctypes.c_size_t,
+                _U64_PTR, ctypes.c_size_t,
+            ]
+            lib.shrf_omega_import_state_v2.restype = ctypes.c_bool
 
         self._lock = Lock()
+        self.cfg = layer.cfg
         self.batch = int(batch)
         self.d = int(layer.cfg.d_model)
         self._handle = lib.shrf_omega_new(_omega_c_cfg(layer), self.batch)
@@ -566,6 +589,95 @@ class RustOmega:
     def reset(self):
         with self._lock:
             self.lib.shrf_omega_reset(self._live_handle())
+
+    def export_state(self) -> dict[str, torch.Tensor | None]:
+        """Export full recurrent state (including conv_state) as CPU tensors matching SHRFDeltaState."""
+        if not self._has_state_v2:
+            raise RuntimeError("Rebuild the native library for shrf_omega_export_state_v2 support")
+        c = self.cfg
+        mem = torch.empty((self.batch, c.total_heads, c.r_key, c.d_value), dtype=torch.float32)
+        prev = torch.empty((self.batch, c.assoc_heads, c.r_key), dtype=torch.float32)
+        has_conv = bool(c.use_short_conv and c.short_conv_size > 1)
+        conv = (
+            torch.empty((self.batch, 2 * c.sem_heads * c.r_key, c.short_conv_size - 1), dtype=torch.float32)
+            if has_conv else None
+        )
+        cnt_np = np.empty(self.batch, dtype=np.uint64)
+        mem_np = mem.numpy()
+        prev_np = prev.numpy()
+        conv_np = None if conv is None else conv.numpy()
+        with self._lock:
+            ok = self.lib.shrf_omega_export_state_v2(
+                self._live_handle(),
+                mem_np.ctypes.data_as(_F32_PTR),
+                mem_np.size,
+                prev_np.ctypes.data_as(_F32_PTR),
+                prev_np.size,
+                None if conv_np is None else conv_np.ctypes.data_as(_F32_PTR),
+                0 if conv_np is None else conv_np.size,
+                cnt_np.ctypes.data_as(_U64_PTR),
+                cnt_np.size,
+            )
+            if not ok:
+                raise RuntimeError("Native Omega export_state_v2 failed")
+        return {
+            "memory": mem,
+            "previous_key": prev,
+            "conv_state": conv,
+            "count": torch.from_numpy(cnt_np.astype(np.int64, copy=True)),
+        }
+
+    def import_state(self, state) -> None:
+        """Import full recurrent state (dict or SHRFDeltaState, including conv_state)."""
+        if not self._has_state_v2:
+            raise RuntimeError("Rebuild the native library for shrf_omega_import_state_v2 support")
+        c = self.cfg
+        getter = state.__getitem__ if isinstance(state, dict) else lambda k: getattr(state, k)
+        mem_t = getter("memory")
+        prev_t = getter("previous_key")
+        conv_t = state.get("conv_state") if isinstance(state, dict) else getattr(state, "conv_state", None)
+        cnt_t = getter("count")
+
+        exp_mem = (self.batch, c.total_heads, c.r_key, c.d_value)
+        exp_prev = (self.batch, c.assoc_heads, c.r_key)
+        has_conv = bool(c.use_short_conv and c.short_conv_size > 1)
+        exp_conv = (self.batch, 2 * c.sem_heads * c.r_key, c.short_conv_size - 1) if has_conv else None
+
+        if tuple(mem_t.shape) != exp_mem:
+            raise ValueError(f"Expected memory shape {exp_mem}, got {tuple(mem_t.shape)}")
+        if tuple(prev_t.shape) != exp_prev:
+            raise ValueError(f"Expected previous_key shape {exp_prev}, got {tuple(prev_t.shape)}")
+        if tuple(cnt_t.shape) != (self.batch,):
+            raise ValueError(f"Expected count shape {(self.batch,)}, got {tuple(cnt_t.shape)}")
+        if has_conv:
+            if conv_t is None or tuple(conv_t.shape) != exp_conv:
+                raise ValueError(f"Expected conv_state shape {exp_conv}")
+            conv_np = np.ascontiguousarray(conv_t.detach().to(device="cpu", dtype=torch.float32).numpy())
+        else:
+            if conv_t is not None and conv_t.numel() > 0:
+                raise ValueError("Unexpected non-empty conv_state for layer without short_conv")
+            conv_np = None
+
+        cnt_i64 = np.ascontiguousarray(cnt_t.detach().to(device="cpu", dtype=torch.int64).numpy())
+        if (cnt_i64 < 0).any():
+            raise ValueError("count entries must be non-negative")
+        cnt_np = np.ascontiguousarray(cnt_i64, dtype=np.uint64)
+        mem_np = np.ascontiguousarray(mem_t.detach().to(device="cpu", dtype=torch.float32).numpy())
+        prev_np = np.ascontiguousarray(prev_t.detach().to(device="cpu", dtype=torch.float32).numpy())
+        with self._lock:
+            ok = self.lib.shrf_omega_import_state_v2(
+                self._live_handle(),
+                mem_np.ctypes.data_as(_F32_PTR),
+                mem_np.size,
+                prev_np.ctypes.data_as(_F32_PTR),
+                prev_np.size,
+                None if conv_np is None else conv_np.ctypes.data_as(_F32_PTR),
+                0 if conv_np is None else conv_np.size,
+                cnt_np.ctypes.data_as(_U64_PTR),
+                cnt_np.size,
+            )
+            if not ok:
+                raise ValueError("Native Omega import_state_v2 rejected state tensors")
 
     def close(self):
         with self._lock:
@@ -758,16 +870,19 @@ class RustDecoderEngine:
                         else _f32_arr(blk.mem.gate_proj.bias)
                     )
                     keep_alive.extend((qw, kw, vw, ow, qb, kb, vb, ob, qnw, knw, gw, gb))
+                    rope_mode = {"interleaved": 0, "half": 1, "half_zerotail": 2}.get(ac.rope_layout)
+                    if rope_mode is None:
+                        raise ValueError(f"Unsupported native rope_layout {ac.rope_layout!r}")
                     spec = _EngineAttnSpec(
                         num_heads=ac.num_heads,
                         num_kv_heads=ac.num_kv_heads,
                         head_dim=ac.head_dim,
                         window_size=0 if ac.window_size is None else int(ac.window_size),
                         has_window=int(ac.window_size is not None),
-                        has_bias=int(qb is not None),
+                        has_bias=int(any(b is not None for b in (qb, kb, vb, ob, gb))),
                         has_qk_norm=int(qnw is not None),
                         has_gate=int(gw is not None),
-                        rope_half=int(ac.rope_layout == "half"),
+                        rope_half=rope_mode,
                         norm_eps=float(ac.norm_eps),
                         rope_theta=float(ac.rope_theta),
                         partial_rotary_factor=float(ac.partial_rotary_factor),
@@ -851,6 +966,10 @@ class RustDecoderEngine:
         temperature: float = 0.0,
         top_k: int = 0,
     ) -> list[int]:
+        if not math.isfinite(temperature) or temperature < 0.0:
+            raise ValueError("temperature must be finite and non-negative")
+        if top_k < 0:
+            raise ValueError("top_k must be non-negative")
         if max_new_tokens < 1:
             return []
         ids = np.ascontiguousarray(np.asarray(prompt_ids, dtype=np.uint32).reshape(-1))
