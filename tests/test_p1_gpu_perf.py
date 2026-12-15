@@ -196,6 +196,78 @@ def test_cuda_graph_decode_clean_fallback():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize(
+    ("layer_types", "extra_cfg"),
+    [
+        ("omega_v2", {}),
+        ("omega_v3", {}),
+        ("omega_v2", {"delta_config": {"assoc_heads": 1, "prior_surprise": True}}),
+        ("hybrid_4_1", {}),
+        ("gqa", {"qk_norm": True, "head_gate": True}),
+        ("swa", {"sliding_window": 8, "qk_norm": True, "head_gate": True}),
+        ("foundation", {"sliding_window": 8}),
+    ],
+)
+def test_cuda_graph_decode_fp32_under_fp16_autocast(layer_types: str, extra_cfg: dict):
+    """Regression test: FP32 weights under torch.amp.autocast('cuda', dtype=float16) for eager and CUDA Graph."""
+    torch.manual_seed(114)
+    device = torch.device("cuda")
+    cfg = SHRFUniversalConfig(
+        vocab_size=256,
+        hidden_size=128,
+        num_hidden_layers=4,
+        intermediate_size=256,
+        layer_types=layer_types,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=False,
+        eos_token_id=None,
+        pad_token_id=0,
+        **extra_cfg,
+    )
+    model = SHRFForCausalLM(cfg, dtype=torch.float32).to(device).eval()
+    prompt = torch.randint(0, 256, (1, 12), device=device)
+
+    with torch.amp.autocast("cuda", dtype=torch.float16):
+        out_eager = model.generate(prompt, max_new_tokens=16, temperature=0.0, fast=True, use_cuda_graph=False)
+        assert not model._last_generate_used_cuda_graph
+
+        out_graph = model.generate(prompt, max_new_tokens=16, temperature=0.0, fast=True, use_cuda_graph=True)
+        assert model._last_generate_used_cuda_graph
+        assert torch.equal(out_graph, out_eager)
+
+        out_auto = model.generate(prompt, max_new_tokens=16, temperature=0.0, fast=True)
+        assert model._last_generate_used_cuda_graph
+        assert torch.equal(out_auto, out_eager)
+
+        with torch.inference_mode(), fast_mode(True):
+            l_pre, cache_e = model.model.prefill(prompt)
+            runner = model._get_or_capture_cuda_graph_runner(cache_e, 1, prompt.shape[1], 16, device)
+            runner.load_from_cache(cache_e)
+            tok = l_pre[:, -1:].argmax(dim=-1)
+            max_diff = 0.0
+            for _ in range(12):
+                le, _, _ = model.model(tok, cache_e, return_last_logits=True)
+                lg = runner.replay(tok)
+                max_diff = max(max_diff, float((le.float() - lg.float()).abs().max().item()))
+                tok = le[:, -1:].argmax(dim=-1)
+
+    tol = 5e-3 if layer_types == "swa" else 1e-4
+    assert max_diff < tol, f"{layer_types} FP32+AMP logit max_diff={max_diff:.2e}"
+
+    # Toggling autocast OFF -> ON on the same model must separate graph caches cleanly and match eager.
+    out_fp32_eager = model.generate(prompt, max_new_tokens=12, temperature=0.0, fast=True, use_cuda_graph=False)
+    out_fp32_graph = model.generate(prompt, max_new_tokens=12, temperature=0.0, fast=True, use_cuda_graph=True)
+    assert model._last_generate_used_cuda_graph
+    assert torch.equal(out_fp32_graph, out_fp32_eager)
+
+    with torch.amp.autocast("cuda", dtype=torch.float16):
+        out_amp_again = model.generate(prompt, max_new_tokens=16, temperature=0.0, fast=True, use_cuda_graph=True)
+        assert model._last_generate_used_cuda_graph
+        assert torch.equal(out_amp_again, out_eager)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
     ("prior_surprise", "write_lag", "assoc_decay", "short_conv_size"),
     [
         (False, 1, False, 4),
