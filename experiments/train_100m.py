@@ -3,6 +3,7 @@
 import argparse
 import gzip
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -13,11 +14,14 @@ import time
 from collections import Counter
 from pathlib import Path
 from pickle import UnpicklingError
+from typing import NamedTuple
 from uuid import uuid4
 
 import torch
 from torch.nn import functional as F
 
+from shrf._stream import fast_mode
+from shrf.data import BinaryMmapCorpus
 from shrf.decoder import SHRFDecoder, chunked_cross_entropy
 from shrf.integration import optimizer_param_groups
 
@@ -199,23 +203,54 @@ class StreamingCorpus:
         return sources, rows
 
 
+class _PackedBatch(NamedTuple):
+    input_ids: torch.Tensor
+    labels: torch.Tensor
+    reset_mask: torch.Tensor
+
+
+def _model_accepts_reset_mask(base_model) -> bool:
+    cls = type(base_model)
+    cached = getattr(cls, "_shrf_accepts_reset_mask", None)
+    if cached is None:
+        try:
+            cached = "reset_mask" in inspect.signature(base_model.forward).parameters
+        except (TypeError, ValueError):
+            cached = False
+        try:
+            cls._shrf_accepts_reset_mask = cached
+        except TypeError:
+            pass
+    return cached
+
+
 def batch_loss(model, rows, device, amp, *, training, dtype=torch.float16):
     pixels = None
-    if len(rows[0]) == 4:
-        pixels = torch.stack([image_tensor(Path(row[3])) for row in rows]).to(device)
-    ids, labels, weights, valid = make_batch([row[:3] for row in rows], device)
+    reset_mask = None
+    if isinstance(rows, _PackedBatch):
+        ids = rows.input_ids.to(device, non_blocking=True)
+        labels = rows.labels.to(device, non_blocking=True)
+        reset_mask = rows.reset_mask.to(device, non_blocking=True)
+        weights = None
+        valid = None
+    else:
+        if len(rows[0]) == 4:
+            pixels = torch.stack([image_tensor(Path(row[3])) for row in rows]).to(device)
+        ids, labels, weights, valid = make_batch([row[:3] for row in rows], device)
     base_model = getattr(model, "module", model)
     use_chunked = hasattr(type(base_model), "compute_loss") and hasattr(base_model, "final") and hasattr(base_model, "_output_weight")
+    valid_arg = None if valid is None else valid.to(torch.bool)
+    extra_kwargs = {"reset_mask": reset_mask} if (reset_mask is not None and _model_accepts_reset_mask(base_model)) else {}
     with torch.autocast(device.type, dtype=dtype, enabled=amp):
         if use_chunked:
             hidden, _, aux = model(
-                ids, valid_mask=valid.to(torch.bool), checkpoint_blocks=training,
-                pixels=pixels, return_hidden=True,
+                ids, valid_mask=valid_arg, checkpoint_blocks=training,
+                pixels=pixels, return_hidden=True, **extra_kwargs,
             )
             normed = base_model.final(hidden)
         else:
             logits, _, aux = model(
-                ids, valid_mask=valid.to(torch.bool), checkpoint_blocks=training, pixels=pixels,
+                ids, valid_mask=valid_arg, checkpoint_blocks=training, pixels=pixels, **extra_kwargs,
             )
     if use_chunked:
         out_w = base_model._output_weight()
@@ -229,7 +264,7 @@ def batch_loss(model, rows, device, amp, *, training, dtype=torch.float16):
     nll = F.cross_entropy(logits.float().flatten(0, 1), labels.flatten(),
                           ignore_index=IGNORE, reduction="none")
     if training:
-        return (nll * weights.flatten()).sum(), aux
+        return (nll.sum() if weights is None else (nll * weights.flatten()).sum()), aux
     return nll.sum().item(), int(labels.ne(IGNORE).sum().item())
 
 
@@ -241,6 +276,7 @@ def backward_microbatches(model, batches, device, amp, scaler, weight_sum, dtype
     numerators, auxiliary = [], []
     n_micro = len(batches)
     denom = float(weight_sum)
+    scaler_enabled = bool(getattr(scaler, "is_enabled", lambda: False)())
     if distributed and torch.distributed.is_initialized():
         w_t = torch.tensor([denom], device=device, dtype=torch.float64)
         torch.distributed.all_reduce(w_t, op=torch.distributed.ReduceOp.SUM)
@@ -252,12 +288,13 @@ def backward_microbatches(model, batches, device, amp, scaler, weight_sum, dtype
         with sync_ctx:
             numerator, aux = batch_loss(model, rows, device, amp, training=True, dtype=dtype)
             loss = numerator / max(denom, 1e-8) + aux / n_micro
-            if not torch.isfinite(loss):
-                raise FloatingPointError("Training loss is non-finite")
             scaler.scale(loss).backward()
         numerators.append(numerator.detach())
         auxiliary.append(aux.detach())
-    return torch.stack(numerators).sum().item() / max(denom, 1e-8) + torch.stack(auxiliary).mean().item()
+    total_loss = torch.stack(numerators).sum().item() / max(denom, 1e-8) + torch.stack(auxiliary).mean().item()
+    if not scaler_enabled and not math.isfinite(total_loss):
+        raise FloatingPointError("Training loss is non-finite")
+    return total_loss
 
 
 def precision_settings(args, device):
@@ -279,16 +316,17 @@ def image_tensor(path):
 def evaluate(model, validation, device, amp, limit, dtype=torch.float16):
     model.eval()
     result = {}
-    for source, examples in validation.items():
-        loss, ntokens = 0., 0
-        selected = examples[:limit]
-        for row in selected:
-            total, tokens = batch_loss(model, [row], device, amp, training=False, dtype=dtype)
-            loss += total
-            ntokens += tokens
-        if ntokens == 0:
-            raise ValueError(f"Validation source {source!r} has no supervised tokens")
-        result[source] = {"nll": loss/ntokens, "target_tokens": ntokens, "examples": len(selected)}
+    with fast_mode(True):
+        for source, examples in validation.items():
+            loss, ntokens = 0., 0
+            selected = examples[:limit]
+            for row in selected:
+                total, tokens = batch_loss(model, [row], device, amp, training=False, dtype=dtype)
+                loss += total
+                ntokens += tokens
+            if ntokens == 0:
+                raise ValueError(f"Validation source {source!r} has no supervised tokens")
+            result[source] = {"nll": loss/ntokens, "target_tokens": ntokens, "examples": len(selected)}
     return result
 
 
@@ -388,22 +426,38 @@ def publish_best_checkpoint(output, report):
 
 
 def save_checkpoint(args, model, optimizer, scaler, scheduler, rng, metadata, report, words, step, unique,
-                    *, stream_state=None):
+                    *, stream_state=None, rank_states=None, world_size=1):
     weights = model.state_dict()
     latest = args.output/"training.pt"
     if latest.exists():
         copy_training_checkpoint(latest, args.output/"training.previous.pt")
+    r0 = rank_states.get(0) if isinstance(rank_states, dict) else None
+    top_rng = r0["rng"] if isinstance(r0, dict) and "rng" in r0 else rng.getstate()
+    top_torch_rng = r0["torch_rng"] if isinstance(r0, dict) and "torch_rng" in r0 else torch.get_rng_state()
+    top_cuda_rng = (
+        r0["cuda_rng"]
+        if isinstance(r0, dict) and "cuda_rng" in r0
+        else (torch.cuda.get_rng_state() if args.device == "cuda" else None)
+    )
+    top_stream_state = (
+        r0["stream_state"]
+        if isinstance(r0, dict) and r0.get("stream_state") is not None
+        else stream_state
+    )
     payload = {
         "format": "shrf-100m-training-1", "step": step, "model": weights,
         "optimizer": optimizer.state_dict(), "scaler": scaler.state_dict(),
         "scheduler": scheduler.state_dict() if scheduler is not None else None,
-        "rng": rng.getstate(), "metadata": metadata, "report": report,
-        "torch_rng": torch.get_rng_state(),
-        "cuda_rng": torch.cuda.get_rng_state() if args.device == "cuda" else None,
+        "rng": top_rng, "metadata": metadata, "report": report,
+        "torch_rng": top_torch_rng,
+        "cuda_rng": top_cuda_rng,
         "unique": {source: sorted(indices) for source, indices in unique.items()},
+        "world_size": int(world_size),
     }
-    if stream_state is not None:
-        payload["stream_state"] = stream_state
+    if top_stream_state is not None:
+        payload["stream_state"] = top_stream_state
+    if rank_states is not None:
+        payload["rank_states"] = rank_states
     with atomic_write(latest) as path:
         torch.save(payload, path)
     if step == args.steps:
@@ -454,7 +508,7 @@ def load_training_checkpoint(path, *, mmap=False):
     return saved
 
 
-def validate_training_state(saved, model, optimizer, scaler, scheduler, args):
+def validate_training_state(saved, model, optimizer, scaler, scheduler, args, *, rank=0):
     weights = model.state_dict()
     if saved["model"].keys() != weights.keys() or any(
         not isinstance(saved["model"][name], torch.Tensor)
@@ -507,6 +561,22 @@ def validate_training_state(saved, model, optimizer, scaler, scheduler, args):
             torch.Generator(device="cuda").set_state(cuda_rng)
         elif cuda_rng is not None:
             raise ValueError("Unexpected CUDA RNG state for CPU training")
+    if "rank_states" in saved:
+        rank_states = saved["rank_states"]
+        if not isinstance(rank_states, dict):
+            raise ValueError("Invalid checkpoint rank_states structure")
+        rstate = rank_states.get(rank, rank_states.get(str(rank)))
+        if rstate is not None:
+            if not isinstance(rstate, dict) or "rng" not in rstate:
+                raise ValueError("Invalid per-rank checkpoint state")
+            random.Random().setstate(rstate["rng"])
+            if rstate.get("torch_rng") is not None:
+                torch.Generator().set_state(rstate["torch_rng"])
+            r_cuda = rstate.get("cuda_rng")
+            if args.device == "cuda" and r_cuda is not None:
+                torch.Generator(device="cuda").set_state(r_cuda)
+            elif args.device != "cuda" and r_cuda is not None:
+                raise ValueError("Unexpected per-rank CUDA RNG state for CPU training")
     report = saved["report"]
     if not isinstance(report.get("curve"), list) or type(report.get("skipped_updates")) is not int:
         raise ValueError("Invalid checkpoint training report")
@@ -515,7 +585,7 @@ def validate_training_state(saved, model, optimizer, scaler, scheduler, args):
     return {source: set(indices) for source, indices in saved.get("unique", {}).items()}
 
 
-def recover_training_checkpoint(path, args, metadata, model, optimizer, scaler, scheduler):
+def recover_training_checkpoint(path, args, metadata, model, optimizer, scaler, scheduler, *, rank=0):
     previous = path.with_name("training.previous.pt")
     expected_run = None
     failures = []
@@ -536,7 +606,7 @@ def recover_training_checkpoint(path, args, metadata, model, optimizer, scaler, 
             raise ValueError("Resume with the same run, corpus, model, precision, and optimizer settings")
         expected_run = candidate_metadata.get("run_id")
         try:
-            unique = validate_training_state(saved, model, optimizer, scaler, scheduler, args)
+            unique = validate_training_state(saved, model, optimizer, scaler, scheduler, args, rank=rank)
         except (RuntimeError, TypeError, AttributeError, KeyError, ValueError) as error:
             failures.append(error)
             del saved
@@ -590,13 +660,36 @@ def _train(args):
         torch.distributed.barrier()
     torch.manual_seed(args.seed + rank)
     rng = random.Random(args.seed + rank)
+    use_binary = (
+        getattr(args, "binary_shards", False)
+        or (args.corpus.is_dir() and (args.corpus / "manifest.json").is_file())
+        or args.corpus.name == "manifest.json"
+    )
     use_streaming = (
-        getattr(args, "streaming", False)
-        or args.corpus.is_dir()
-        or str(args.corpus).endswith((".jsonl", ".jsonl.gz"))
+        not use_binary
+        and (
+            getattr(args, "streaming", False)
+            or args.corpus.is_dir()
+            or str(args.corpus).endswith((".jsonl", ".jsonl.gz"))
+        )
     )
     stream_ds = None
-    if use_streaming:
+    if use_binary:
+        stream_ds = BinaryMmapCorpus(
+            args.corpus,
+            seq_len=getattr(args, "seq_len", None),
+            rank=rank,
+            world_size=world_size,
+            seed=args.seed,
+            shuffle=True,
+        )
+        corpus = {
+            "metadata": stream_ds.metadata,
+            "words": stream_ds.words,
+            "validation": stream_ds.validation,
+            "train": {},
+        }
+    elif use_streaming:
         stream_ds = StreamingCorpus(
             args.corpus,
             rank=rank,
@@ -613,6 +706,14 @@ def _train(args):
     else:
         with gzip.open(args.corpus, "rt", encoding="utf-8") as stream:
             corpus = json.load(stream)
+    try:
+        _train_loaded(args, corpus, stream_ds, rank, local_rank, world_size, distributed, is_main, device, amp, autocast_dtype, resume_path, rng)
+    finally:
+        if stream_ds is not None:
+            stream_ds.close()
+
+
+def _train_loaded(args, corpus, stream_ds, rank, local_rank, world_size, distributed, is_main, device, amp, autocast_dtype, resume_path, rng):
     validation = {source: rows for source, rows in validation_for_selection(
         corpus, args.benchmark_external).items() if rows}
     if args.benchmark_external and not validation:
@@ -650,7 +751,7 @@ def _train(args):
         "architecture": architecture, "parameters": parameters,
         "corpus": corpus["metadata"], "corpus_sha256": corpus_digest(args.corpus),
         "seed": args.seed, "learning_rate": args.lr, "microbatch": args.microbatch,
-        "accumulate": args.accumulate, "amp": amp, "device": str(device),
+        "accumulate": args.accumulate, "amp": amp, "device": args.device,
     }
     if args.bf16:
         metadata["bf16"] = True
@@ -713,7 +814,7 @@ def _train(args):
     first_step = 1
     if args.resume:
         resume_path, saved, metadata, unique = recover_training_checkpoint(
-            resume_path, args, metadata, raw_model, optimizer, scaler, scheduler,
+            resume_path, args, metadata, raw_model, optimizer, scaler, scheduler, rank=rank,
         )
         first_step = saved["step"]+1
         raw_model.load_state_dict(saved["model"])
@@ -724,14 +825,54 @@ def _train(args):
             scheduler.load_state_dict(saved_scheduler)
         optimizer.load_state_dict(saved["optimizer"])
         scaler.load_state_dict(saved["scaler"])
-        rng.setstate(saved["rng"])
-        if "torch_rng" in saved:
-            torch.set_rng_state(saved["torch_rng"])
-            if saved["cuda_rng"] is not None:
-                torch.cuda.set_rng_state(saved["cuda_rng"], device)
         report = saved["report"]
-        if stream_ds is not None and "stream_state" in saved:
-            stream_ds.load_state_dict(saved["stream_state"])
+
+        rank_states = saved.get("rank_states")
+        saved_world_size = int(saved.get("world_size", len(rank_states) if isinstance(rank_states, dict) else 1))
+        rstate = (
+            rank_states.get(rank, rank_states.get(str(rank)))
+            if isinstance(rank_states, dict)
+            else None
+        )
+        if rstate is not None and saved_world_size == world_size:
+            rng.setstate(rstate["rng"])
+            if rstate.get("torch_rng") is not None:
+                torch.set_rng_state(rstate["torch_rng"])
+            if device.type == "cuda" and rstate.get("cuda_rng") is not None:
+                torch.cuda.set_rng_state(rstate["cuda_rng"], device)
+            if stream_ds is not None and rstate.get("stream_state") is not None:
+                stream_ds.load_state_dict(rstate["stream_state"])
+        else:
+            if is_main:
+                rng.setstate(saved["rng"])
+                if "torch_rng" in saved and saved["torch_rng"] is not None:
+                    torch.set_rng_state(saved["torch_rng"])
+                if device.type == "cuda" and saved.get("cuda_rng") is not None:
+                    torch.cuda.set_rng_state(saved["cuda_rng"], device)
+            else:
+                fallback_seed = args.seed + rank + saved["step"] * 1009
+                torch.manual_seed(fallback_seed)
+                rng.seed(fallback_seed)
+            if stream_ds is not None:
+                r0_state = (
+                    rank_states.get(0, rank_states.get("0"))
+                    if isinstance(rank_states, dict)
+                    else None
+                )
+                fallback_stream = (
+                    r0_state.get("stream_state")
+                    if isinstance(r0_state, dict) and r0_state.get("stream_state") is not None
+                    else saved.get("stream_state")
+                )
+                if fallback_stream is not None:
+                    if isinstance(stream_ds, BinaryMmapCorpus):
+                        stream_ds.load_state_dict(fallback_stream)
+                    elif is_main and saved_world_size == world_size:
+                        stream_ds.load_state_dict(fallback_stream)
+                    else:
+                        next_epoch = int(fallback_stream.get("epoch", 0)) + 1
+                        stream_ds._prepare_epoch(next_epoch)
+                        stream_ds.rng.seed(args.seed + rank + saved["step"] * 1009)
         del saved
         if is_main and args.benchmark_external:
             publish_best_checkpoint(args.output, report)
@@ -808,111 +949,134 @@ def _train(args):
                         if WORK in row[1]] if args.smoke else []
     else:
         sources, weights, smoke_text, smoke_charts = [], [], "", []
-    for step in range(first_step, args.steps+1):
-        model.train()
-        while True:
-            optimizer.zero_grad(set_to_none=True)
-            batch_counts, batch_tokens, batch_unique = Counter(), Counter(), set()
-            batches, batch_weight = [], 0.
-            for accumulation in range(args.accumulate):
-                if stream_ds is not None:
-                    drawn, rows = stream_ds.next_rows(args.microbatch)
-                    indices = ()
-                else:
-                    # Keep a batch homogeneous so text examples have no dummy image prefix.
-                    vision_source = rng.choices(sources, weights, k=1)[0] if args.vision else None
-                    if args.smoke and args.vision:
-                        vision_source = "chartqa" if accumulation % 2 == 0 else smoke_text
-                    drawn = ([vision_source]*args.microbatch if vision_source
-                             else rng.choices(sources, weights, k=args.microbatch))
-                    indices = [rng.choice(smoke_charts) if source == "chartqa" and smoke_charts
-                               else rng.randrange(len(corpus["train"][source])) for source in drawn]
-                    rows = [corpus["train"][source][index] for source, index in zip(drawn, indices, strict=True)]
-                batches.append(rows)
-                batch_weight += sum(sum(row[2]) for row in rows)
-                if indices:
-                    batch_unique.update(zip(drawn, indices, strict=True))
-                batch_tokens["input"] += sum(len(row[0]) for row in rows)
-                batch_tokens["supervised"] += sum(sum(label != IGNORE for label in row[1]) for row in rows)
-                batch_tokens["image_prefix"] += 64 * sum(len(row) == 4 for row in rows)
-                batch_counts.update(drawn)
-            loss = backward_microbatches(model, batches, device, amp, scaler, batch_weight,
-                                         autocast_dtype, distributed=distributed)
-            previous_scale = scaler.get_scale()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=not amp or args.bf16)
-            scaler.step(optimizer)
-            scaler.update()
-            if scaler.get_scale() >= previous_scale:
-                break
-            report["skipped_updates"] += 1
-            if is_main:
-                print(json.dumps({"event": "amp_overflow", "step": step, "scale": scaler.get_scale()}), flush=True)
-            if scaler.get_scale() < 1.:
-                raise FloatingPointError("AMP repeatedly overflowed. Retry with --fp32 or BF16")
-        if scheduler is not None:
-            scheduler.step()
-        samples.update(batch_counts)
-        tokens.update(batch_tokens)
-        for source, index in batch_unique:
-            unique.setdefault(source, set()).add(index)
-        if is_main and (step == 1 or step % args.log_every == 0 or step == args.steps):
-            now = time.perf_counter()
-            row = {"step": step, "loss": loss,
-                   "seconds": prior_seconds+now-started, "samples": sum(samples.values()),
-                   "tokens": dict(tokens), "text_tokens_per_second": (tokens["input"]-last_log_tokens)/(now-last_log_time)}
-            if device.type == "cuda":
-                row["cuda_allocated_bytes"] = torch.cuda.memory_allocated()
-                row["cuda_peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
-            last_log_tokens, last_log_time = tokens["input"], now
-            report["curve"].append(row)
-            print(json.dumps(row), flush=True)
-        if is_main and (step % args.save_every == 0 or step == args.steps):
-            improved = False
-            report["samples"] = dict(samples)
-            report["tokens"] = dict(tokens)
-            report["unique_samples"] = {source: len(indices) for source, indices in unique.items()}
-            if device.type == "cuda":
-                report["peak_cuda_allocated_bytes"] = torch.cuda.max_memory_allocated()
-                report["peak_cuda_reserved_bytes"] = torch.cuda.max_memory_reserved()
-            if args.benchmark_external:
-                scores = evaluate(raw_model, validation, device, amp, args.eval_examples, autocast_dtype)
-                nll = sum(row["nll"]*row["target_tokens"] for row in scores.values()) / sum(
-                    row["target_tokens"] for row in scores.values())
-                report.setdefault("checkpoints", []).append({"step": step, "validation_nll": nll})
-                if nll < report.get("best_validation", {}).get("nll", math.inf):
-                    report["best_validation"] = {"step": step, "nll": nll, "sources": scores}
-                    export_weights(
-                        args.output/"best.pending.pt", raw_model.state_dict(), metadata, corpus["words"], step,
-                        fp16=not getattr(args, "export_fp32", False),
+    with fast_mode(True):
+        for step in range(first_step, args.steps+1):
+            model.train()
+            while True:
+                optimizer.zero_grad(set_to_none=True)
+                batch_counts, batch_tokens, batch_unique = Counter(), Counter(), set()
+                batches, batch_weight = [], 0.
+                for accumulation in range(args.accumulate):
+                    if isinstance(stream_ds, BinaryMmapCorpus):
+                        p_ids, p_labels, p_reset = stream_ds.next_batch(args.microbatch)
+                        batches.append(_PackedBatch(p_ids, p_labels, p_reset))
+                        n_sup = int((p_labels != IGNORE).sum().item())
+                        batch_weight += n_sup
+                        batch_tokens["input"] += int(p_ids.numel())
+                        batch_tokens["supervised"] += n_sup
+                        batch_counts["binary"] += int(p_ids.shape[0])
+                        continue
+                    if stream_ds is not None:
+                        drawn, rows = stream_ds.next_rows(args.microbatch)
+                        indices = ()
+                    else:
+                        # Keep a batch homogeneous so text examples have no dummy image prefix.
+                        vision_source = rng.choices(sources, weights, k=1)[0] if args.vision else None
+                        if args.smoke and args.vision:
+                            vision_source = "chartqa" if accumulation % 2 == 0 else smoke_text
+                        drawn = ([vision_source]*args.microbatch if vision_source
+                                 else rng.choices(sources, weights, k=args.microbatch))
+                        indices = [rng.choice(smoke_charts) if source == "chartqa" and smoke_charts
+                                   else rng.randrange(len(corpus["train"][source])) for source in drawn]
+                        rows = [corpus["train"][source][index] for source, index in zip(drawn, indices, strict=True)]
+                    batches.append(rows)
+                    batch_weight += sum(sum(row[2]) for row in rows)
+                    if indices:
+                        batch_unique.update(zip(drawn, indices, strict=True))
+                    batch_tokens["input"] += sum(len(row[0]) for row in rows)
+                    batch_tokens["supervised"] += sum(sum(label != IGNORE for label in row[1]) for row in rows)
+                    batch_tokens["image_prefix"] += 64 * sum(len(row) == 4 for row in rows)
+                    batch_counts.update(drawn)
+                loss = backward_microbatches(model, batches, device, amp, scaler, batch_weight,
+                                             autocast_dtype, distributed=distributed)
+                previous_scale = scaler.get_scale()
+                scaler.unscale_(optimizer)
+                torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=not amp or args.bf16)
+                scaler.step(optimizer)
+                scaler.update()
+                if scaler.get_scale() >= previous_scale:
+                    break
+                report["skipped_updates"] += 1
+                if is_main:
+                    print(json.dumps({"event": "amp_overflow", "step": step, "scale": scaler.get_scale()}), flush=True)
+                if scaler.get_scale() < 1.:
+                    raise FloatingPointError("AMP repeatedly overflowed. Retry with --fp32 or BF16")
+            if scheduler is not None:
+                scheduler.step()
+            samples.update(batch_counts)
+            tokens.update(batch_tokens)
+            for source, index in batch_unique:
+                unique.setdefault(source, set()).add(index)
+            if is_main and (step == 1 or step % args.log_every == 0 or step == args.steps):
+                now = time.perf_counter()
+                row = {"step": step, "loss": loss,
+                       "seconds": prior_seconds+now-started, "samples": sum(samples.values()),
+                       "tokens": dict(tokens), "text_tokens_per_second": (tokens["input"]-last_log_tokens)/(now-last_log_time)}
+                if device.type == "cuda":
+                    row["cuda_allocated_bytes"] = torch.cuda.memory_allocated()
+                    row["cuda_peak_allocated_bytes"] = torch.cuda.max_memory_allocated()
+                last_log_tokens, last_log_time = tokens["input"], now
+                report["curve"].append(row)
+                print(json.dumps(row), flush=True)
+            if step % args.save_every == 0 or step == args.steps:
+                rank_states = None
+                if distributed:
+                    local_rank_state = {
+                        "rng": rng.getstate(),
+                        "torch_rng": torch.get_rng_state(),
+                        "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
+                        "stream_state": stream_ds.state_dict() if stream_ds is not None else None,
+                    }
+                    gathered = [None] * world_size
+                    torch.distributed.all_gather_object(gathered, local_rank_state)
+                    if is_main:
+                        rank_states = dict(enumerate(gathered))
+                if is_main:
+                    improved = False
+                    report["samples"] = dict(samples)
+                    report["tokens"] = dict(tokens)
+                    report["unique_samples"] = {source: len(indices) for source, indices in unique.items()}
+                    if device.type == "cuda":
+                        report["peak_cuda_allocated_bytes"] = torch.cuda.max_memory_allocated()
+                        report["peak_cuda_reserved_bytes"] = torch.cuda.max_memory_reserved()
+                    if args.benchmark_external:
+                        scores = evaluate(raw_model, validation, device, amp, args.eval_examples, autocast_dtype)
+                        nll = sum(row["nll"]*row["target_tokens"] for row in scores.values()) / sum(
+                            row["target_tokens"] for row in scores.values())
+                        report.setdefault("checkpoints", []).append({"step": step, "validation_nll": nll})
+                        if nll < report.get("best_validation", {}).get("nll", math.inf):
+                            report["best_validation"] = {"step": step, "nll": nll, "sources": scores}
+                            export_weights(
+                                args.output/"best.pending.pt", raw_model.state_dict(), metadata, corpus["words"], step,
+                                fp16=not getattr(args, "export_fp32", False),
+                            )
+                            improved = True
+                        if step == args.steps:
+                            report["after"] = scores
+                    elif step == args.steps:
+                        report["after"] = evaluate(raw_model, validation, device, amp, args.eval_examples, autocast_dtype)
+                        if args.gsm_generation_examples:
+                            report["gsm_generation_after"] = gsm_generation(
+                                raw_model, exam_rows, tokenizer, device, amp, architecture["context"],
+                                args.gsm_generation_examples, max_new_tokens, autocast_dtype,
+                            )
+                        if args.vision:
+                            report["chart_generation_after"] = chart_generation(
+                                raw_model, corpus["validation"]["chartqa"], tokenizer, device, amp, architecture["context"],
+                                args.chart_generation_examples, autocast_dtype,
+                            )
+                    save_checkpoint(
+                        args, raw_model, optimizer, scaler, scheduler, rng, metadata, report,
+                        corpus["words"], step, unique,
+                        stream_state=stream_ds.state_dict() if stream_ds is not None else None,
+                        rank_states=rank_states,
+                        world_size=world_size,
                     )
-                    improved = True
-                if step == args.steps:
-                    report["after"] = scores
-            elif step == args.steps:
-                report["after"] = evaluate(raw_model, validation, device, amp, args.eval_examples, autocast_dtype)
-                if args.gsm_generation_examples:
-                    report["gsm_generation_after"] = gsm_generation(
-                        raw_model, exam_rows, tokenizer, device, amp, architecture["context"],
-                        args.gsm_generation_examples, max_new_tokens, autocast_dtype,
-                    )
-                if args.vision:
-                    report["chart_generation_after"] = chart_generation(
-                        raw_model, corpus["validation"]["chartqa"], tokenizer, device, amp, architecture["context"],
-                        args.chart_generation_examples, autocast_dtype,
-                    )
-            save_checkpoint(
-                args, raw_model, optimizer, scaler, scheduler, rng, metadata, report,
-                corpus["words"], step, unique,
-                stream_state=stream_ds.state_dict() if stream_ds is not None else None,
-            )
-            if improved:
-                publish_best_checkpoint(args.output, report)
-            save_json(args.output/"metrics.json", report)
-        if distributed and (step % args.save_every == 0 or step == args.steps):
-            torch.distributed.barrier()
-    if stream_ds is not None:
-        stream_ds.close()
+                    if improved:
+                        publish_best_checkpoint(args.output, report)
+                    save_json(args.output/"metrics.json", report)
+                if distributed:
+                    torch.distributed.barrier()
 
 
 def generate(args):
@@ -964,6 +1128,10 @@ def main():
                           help="Stream JSONL/.jsonl.gz shards without loading the full corpus into RAM")
     training.add_argument("--stream-buffer", type=int, default=1024,
                           help="Reservoir shuffle buffer size for streaming corpora")
+    training.add_argument("--binary-shards", action="store_true",
+                          help="Stream packed uint16/uint32 binary mmap shards via shrf.data.BinaryMmapCorpus")
+    training.add_argument("--seq-len", type=int, default=None,
+                          help="Sequence length override for binary mmap shards")
     precision = training.add_mutually_exclusive_group()
     precision.add_argument("--fp32", action="store_true")
     precision.add_argument("--bf16", action="store_true", help="Use BF16 autocast without FP16 loss scaling")
@@ -994,6 +1162,8 @@ def main():
                          "and minimum LR scale in [0, 1]")
         if args.widen_ffn and args.parent is None:
             parser.error("--widen-ffn requires --parent")
+        if args.seq_len is not None and args.seq_len < 1:
+            parser.error("--seq-len must be positive")
         train(args)
     else:
         if args.max_tokens < 1:

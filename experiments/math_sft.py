@@ -653,27 +653,400 @@ def _resolve_layer_spec(spec: str, layers: int) -> str | list[str]:
     return spec
 
 
-def _make_length_bucketed_batches(
+def _make_length_bucketed_batch_indices(
     encoded: list[tuple[list[int], list[int]]],
     batch_size: int,
     rng: random.Random,
-) -> list[list[tuple[list[int], list[int]]]]:
+) -> list[list[int]]:
     indices = list(range(len(encoded)))
     rng.shuffle(indices)
     pool_size = batch_size * 16
-    batches: list[list[tuple[list[int], list[int]]]] = []
+    batch_indices: list[list[int]] = []
     for start in range(0, len(indices), pool_size):
         pool = indices[start : start + pool_size]
         pool.sort(key=lambda idx: len(encoded[idx][0]))
         for b_start in range(0, len(pool), batch_size):
             chunk = pool[b_start : b_start + batch_size]
             if len(chunk) == batch_size:
-                batches.append([encoded[i] for i in chunk])
-    rng.shuffle(batches)
-    return batches
+                batch_indices.append(list(chunk))
+    rng.shuffle(batch_indices)
+    return batch_indices
 
 
-def main():
+def _make_length_bucketed_batches(
+    encoded: list[tuple[list[int], list[int]]],
+    batch_size: int,
+    rng: random.Random,
+) -> list[list[tuple[list[int], list[int]]]]:
+    return [
+        [encoded[i] for i in chunk]
+        for chunk in _make_length_bucketed_batch_indices(encoded, batch_size, rng)
+    ]
+
+
+def _count_valid_shifted_tokens(labels: torch.Tensor, mask: torch.Tensor) -> int:
+    """Count supervised next-token transitions where BOTH source and target tokens are valid."""
+    if labels.shape[1] <= 1:
+        return 0
+    return int(((labels[:, 1:] != -100) & mask[:, :-1] & mask[:, 1:]).sum().item())
+
+
+def _collate_sft_batch(
+    batch_items: list[tuple[list[int], list[int]]],
+    pad_id: int,
+    device: torch.device | str,
+    *,
+    left_pad: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Construct padded SFT batch tensors on CPU once and transfer asynchronously."""
+    dev = torch.device(device)
+    max_t = max(len(x[0]) for x in batch_items)
+    if left_pad:
+        ids_rows = [[pad_id] * (max_t - len(x_ids)) + list(x_ids) for x_ids, _ in batch_items]
+        lbl_rows = [[-100] * (max_t - len(y_ids)) + list(y_ids) for _, y_ids in batch_items]
+        msk_rows = [[False] * (max_t - len(x_ids)) + [True] * len(x_ids) for x_ids, _ in batch_items]
+    else:
+        ids_rows = [list(x_ids) + [pad_id] * (max_t - len(x_ids)) for x_ids, _ in batch_items]
+        lbl_rows = [list(y_ids) + [-100] * (max_t - len(y_ids)) for _, y_ids in batch_items]
+        msk_rows = [[True] * len(x_ids) + [False] * (max_t - len(x_ids)) for x_ids, _ in batch_items]
+    ids_cpu = torch.tensor(ids_rows, dtype=torch.long)
+    labels_cpu = torch.tensor(lbl_rows, dtype=torch.long)
+    mask_cpu = torch.tensor(msk_rows, dtype=torch.bool)
+    n_valid = _count_valid_shifted_tokens(labels_cpu, mask_cpu)
+    if dev.type == "cuda":
+        ids_cpu = ids_cpu.pin_memory()
+        labels_cpu = labels_cpu.pin_memory()
+        mask_cpu = mask_cpu.pin_memory()
+    ids = ids_cpu.to(dev, non_blocking=True)
+    labels = labels_cpu.to(dev, non_blocking=True)
+    mask = mask_cpu.to(dev, non_blocking=True)
+    return ids, labels, mask, n_valid
+
+
+def run_sft(args: argparse.Namespace) -> dict | None:
+    world_size = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    distributed = world_size > 1 and torch.distributed.is_available()
+    device_str = str(args.device)
+    init_here = False
+    if distributed:
+        if os.name == "nt":
+            os.environ.setdefault("USE_LIBUV", "0")
+        backend = "nccl" if (device_str == "cuda" and torch.cuda.is_available() and os.name != "nt") else "gloo"
+        if device_str == "cuda" and torch.cuda.is_available():
+            torch.cuda.set_device(local_rank)
+            device_str = f"cuda:{local_rank}"
+        if not torch.distributed.is_initialized():
+            torch.distributed.init_process_group(backend=backend)
+            init_here = True
+    is_main = rank == 0
+
+    try:
+        torch.manual_seed(args.seed + rank)
+        tok = build_math_tokenizer()
+        if is_main:
+            print(f"Math tokenizer vocab_size={tok.vocab_size}", flush=True)
+
+        train_rows, eval_rows = generate_dataset(args.train_examples, args.eval_per_cat, seed=args.seed)
+        encoded_train: list[tuple[list[int], list[int]]] = []
+        for row in train_rows:
+            item = encode_sft_example(tok, row["prompt"], row["response"], args.context)
+            if item is not None:
+                encoded_train.append(item)
+        avg_len = sum(len(x[0]) for x in encoded_train) / max(1, len(encoded_train))
+        if is_main:
+            print(
+                f"Dataset ready: train={len(encoded_train)}/{len(train_rows)} (avg_len={avg_len:.1f}, max_len={args.context}), eval={len(eval_rows)}",
+                flush=True,
+            )
+            args.data_path.parent.mkdir(parents=True, exist_ok=True)
+            with gzip.open(args.data_path, "wt", encoding="utf-8") as gz:
+                json.dump({"train_count": len(encoded_train), "eval": eval_rows, "train_sample": train_rows[:50]}, gz)
+
+        layer_spec = _resolve_layer_spec(args.layer_types, args.layers)
+        delta_cfg = (
+            {
+                **omega_v2_defaults(args.width),
+                "sem_heads": 4,
+                "r_key": 16,
+                "d_value": 32,
+                "use_output_gate": True,
+            }
+            if args.delta_preset == "omega_v2"
+            else {
+                "sem_heads": 4,
+                "assoc_heads": 1,
+                "assoc_slots": 4,
+                "r_key": 16,
+                "d_value": 32,
+                "use_rope": True,
+                "use_output_gate": True,
+            }
+        )
+        cfg = SHRFUniversalConfig(
+            vocab_size=tok.vocab_size,
+            hidden_size=args.width,
+            num_hidden_layers=args.layers,
+            intermediate_size=args.mlp_hidden,
+            max_position_embeddings=args.context,
+            chunk_size=args.context,
+            layer_types=layer_spec,
+            tie_word_embeddings=True,
+            num_attention_heads=max(4, args.width // 64),
+            num_key_value_heads=max(2, args.width // 128),
+            qk_norm=True,
+            head_gate=True,
+            local_lags=3,
+            local_rank=32,
+            delta_config=delta_cfg,
+            bos_token_id=tok.bos_token_id,
+            eos_token_id=tok.eos_token_id,
+            pad_token_id=tok.pad_token_id,
+        )
+        raw_model = SHRFForCausalLM(cfg).to(device_str)
+        n_params = sum(p.numel() for p in raw_model.parameters())
+        assert n_params <= 100_000_000, f"Exceeded 100M cap: {n_params:,}"
+        if is_main:
+            print(f"Model SHRF-Math params={n_params:,} ({layer_spec}, w={args.width}, L={args.layers})", flush=True)
+
+        model: torch.nn.Module = (
+            torch.nn.parallel.DistributedDataParallel(
+                raw_model, device_ids=[local_rank] if "cuda" in device_str else None,
+            )
+            if distributed else raw_model
+        )
+        opt = torch.optim.AdamW(
+            optimizer_param_groups(raw_model, 0.05), lr=args.lr, betas=(0.9, 0.95),
+        )
+        device_type = torch.device(device_str).type
+        use_amp = device_type == "cuda"
+        scaler = torch.amp.GradScaler(device_type, enabled=use_amp)
+        rng = random.Random(args.seed + 1 + rank)
+        pad_id = tok.pad_token_id
+        accum = max(1, args.grad_accum)
+        ckpt_path = args.output_dir / "training_sft.pt"
+        start_step = 1
+        curve: list[dict] = []
+        epoch = 0
+        batch_indices: list[list[int]] = []
+        legacy_batches: list[list[tuple[list[int], list[int]]]] | None = None
+        b_idx = 0
+        if args.resume and ckpt_path.is_file():
+            saved = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            raw_model.load_state_dict(saved["model"], strict=True)
+            opt.load_state_dict(saved["optimizer"])
+            scaler.load_state_dict(saved["scaler"])
+            start_step = int(saved["step"]) + 1
+            curve = list(saved.get("curve", []))
+
+            rank_states = saved.get("rank_states")
+            saved_ws = int(saved.get("world_size", len(rank_states) if isinstance(rank_states, dict) else 1))
+            rstate = (
+                rank_states.get(rank, rank_states.get(str(rank)))
+                if isinstance(rank_states, dict)
+                else None
+            )
+            if rstate is not None and saved_ws == world_size:
+                rng.setstate(rstate["rng"])
+                if rstate.get("torch_rng") is not None:
+                    torch.set_rng_state(rstate["torch_rng"])
+                if device_type == "cuda" and rstate.get("cuda_rng") is not None:
+                    torch.cuda.set_rng_state(rstate["cuda_rng"], device_str)
+                epoch = int(rstate.get("epoch", 0))
+                b_idx = int(rstate.get("b_idx", 0))
+                if "batch_indices" in rstate:
+                    batch_indices = [list(grp) for grp in rstate["batch_indices"]]
+                elif "batches" in rstate:
+                    legacy_batches = [[(list(x), list(y)) for x, y in grp] for grp in rstate["batches"]]
+            else:
+                if is_main:
+                    rng.setstate(saved["rng"])
+                    if saved.get("torch_rng") is not None:
+                        torch.set_rng_state(saved["torch_rng"])
+                    if device_type == "cuda" and saved.get("cuda_rng") is not None:
+                        torch.cuda.set_rng_state(saved["cuda_rng"], device_str)
+                else:
+                    fallback_seed = args.seed + 1 + rank + int(saved["step"]) * 1009
+                    torch.manual_seed(fallback_seed)
+                    rng.seed(fallback_seed)
+                saved_epoch = int(saved.get("epoch", 0))
+                if is_main and saved_ws == world_size:
+                    epoch = saved_epoch
+                    b_idx = int(saved.get("b_idx", 0))
+                    if "batch_indices" in saved:
+                        batch_indices = [list(grp) for grp in saved["batch_indices"]]
+                    elif "batches" in saved:
+                        legacy_batches = [[(list(x), list(y)) for x, y in grp] for grp in saved["batches"]]
+                else:
+                    epoch = saved_epoch + 1
+                    batch_indices = []
+                    b_idx = 0
+            if distributed:
+                torch.distributed.barrier()
+
+        t0 = time.perf_counter()
+        model.train()
+        with fast_mode(True):
+            for step in range(start_step, args.steps + 1):
+                # Cosine LR with 5% warmup
+                warmup = max(20, int(0.05 * args.steps))
+                if step <= warmup:
+                    lr_scale = step / warmup
+                else:
+                    prog = (step - warmup) / max(1, args.steps - warmup)
+                    lr_scale = 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * prog))
+                for pg in opt.param_groups:
+                    pg["lr"] = args.lr * lr_scale
+
+                opt.zero_grad(set_to_none=True)
+                micro_payloads = []
+                local_valid_toks = 0
+                for _micro in range(accum):
+                    if legacy_batches is not None:
+                        if b_idx >= len(legacy_batches):
+                            legacy_batches = None
+                    if legacy_batches is not None:
+                        batch_items = legacy_batches[b_idx]
+                        b_idx += 1
+                    else:
+                        if b_idx >= len(batch_indices):
+                            # Synchronized epoch shuffle across ranks so [rank::world_size] slices
+                            # are strictly disjoint on every rank.
+                            epoch_rng = random.Random(args.seed + 1 + epoch)
+                            all_indices = _make_length_bucketed_batch_indices(encoded_train, args.batch_size, epoch_rng)
+                            batch_indices = all_indices[rank::world_size] if distributed else all_indices
+                            epoch += 1
+                            b_idx = 0
+                            if not batch_indices:
+                                raise ValueError(
+                                    f"Rank {rank}/{world_size} received 0 batches "
+                                    f"(encoded_train={len(encoded_train)}, batch_size={args.batch_size})"
+                                )
+                        batch_items = [encoded_train[i] for i in batch_indices[b_idx]]
+                        b_idx += 1
+                    ids, labels, mask, n_valid = _collate_sft_batch(batch_items, pad_id, device_str)
+                    local_valid_toks += n_valid
+                    micro_payloads.append((ids, labels, mask, n_valid))
+
+                if distributed and torch.distributed.is_initialized():
+                    wt_t = torch.tensor([float(local_valid_toks)], device=device_str, dtype=torch.float64)
+                    torch.distributed.all_reduce(wt_t, op=torch.distributed.ReduceOp.SUM)
+                    denom_toks = max(1.0, float(wt_t.item()) / world_size)
+                else:
+                    denom_toks = max(1.0, float(local_valid_toks))
+
+                step_loss_t = torch.zeros((), device=device_str, dtype=torch.float32)
+                for _micro, (ids, labels, mask, n_valid) in enumerate(micro_payloads):
+                    sync_ctx = (
+                        model.no_sync()
+                        if (distributed and _micro < accum - 1)
+                        else torch.enable_grad()
+                    )
+                    weight_scale = (n_valid / denom_toks) if local_valid_toks > 0 else (1.0 / accum)
+                    with sync_ctx, torch.amp.autocast(device_type, dtype=torch.float16, enabled=use_amp):
+                        out = model(ids, attention_mask=mask, labels=labels, use_cache=False, chunk_loss_tokens=512)
+                        loss = out.loss
+                        total_loss = loss * weight_scale + out.aux_loss / accum
+                    scaler.scale(total_loss).backward()
+                    step_loss_t = step_loss_t + loss.detach().float() * weight_scale
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(opt)
+                scaler.update()
+
+                if is_main and (step == 1 or step % 100 == 0 or step == args.steps):
+                    elapsed = time.perf_counter() - t0
+                    row_log = {
+                        "step": int(step),
+                        "loss": float(step_loss_t.item()),
+                        "lr": float(args.lr * lr_scale),
+                        "seconds": round(elapsed, 2),
+                    }
+                    curve.append(row_log)
+                    print(row_log, flush=True)
+                if args.save_every > 0 and (step % args.save_every == 0 or step == args.steps):
+                    local_rank_state = {
+                        "rng": rng.getstate(),
+                        "torch_rng": torch.get_rng_state(),
+                        "cuda_rng": torch.cuda.get_rng_state(device_str) if device_type == "cuda" else None,
+                        "epoch": int(epoch),
+                        "b_idx": int(b_idx),
+                        "batch_indices": batch_indices,
+                    }
+                    if distributed:
+                        gathered: list = [None] * world_size
+                        torch.distributed.all_gather_object(gathered, local_rank_state)
+                        rank_states_out = dict(enumerate(gathered)) if is_main else None
+                    else:
+                        rank_states_out = {0: local_rank_state}
+                    if is_main:
+                        args.output_dir.mkdir(parents=True, exist_ok=True)
+                        tmp_ckpt = ckpt_path.with_suffix(".pt.tmp")
+                        torch.save({
+                            "format": "shrf-math-sft-1",
+                            "step": int(step),
+                            "model": raw_model.state_dict(),
+                            "optimizer": opt.state_dict(),
+                            "scaler": scaler.state_dict(),
+                            "rng": local_rank_state["rng"],
+                            "torch_rng": local_rank_state["torch_rng"],
+                            "cuda_rng": local_rank_state["cuda_rng"],
+                            "epoch": int(epoch),
+                            "b_idx": int(b_idx),
+                            "batch_indices": batch_indices,
+                            "world_size": int(world_size),
+                            "rank_states": rank_states_out,
+                            "curve": curve,
+                        }, tmp_ckpt)
+                        os.replace(tmp_ckpt, ckpt_path)
+                    if distributed:
+                        torch.distributed.barrier()
+
+        full_report = None
+        if is_main:
+            eval_report = evaluate_math(raw_model, tok, eval_rows, device_str)
+            print(
+                f"Held-out Eval: {eval_report['correct']}/{eval_report['total']} ({eval_report['overall_accuracy']*100:.1f}%)",
+                flush=True,
+            )
+            for cat, st in eval_report["per_category"].items():
+                print(f"  {cat:15s}: {st['correct']:2d}/{st['total']:2d} ({st['accuracy']*100:5.1f}%)", flush=True)
+
+            args.output_dir.mkdir(parents=True, exist_ok=True)
+            raw_model.save_pretrained(args.output_dir, use_safetensors=True)
+            tok.save_pretrained(args.output_dir)
+            full_report = {
+                "parameters": n_params,
+                "config": {
+                    "width": args.width,
+                    "layers": args.layers,
+                    "mlp_hidden": args.mlp_hidden,
+                    "context": args.context,
+                    "layer_types": list(raw_model.model.layer_types),
+                    "vocab_size": tok.vocab_size,
+                    "steps": args.steps,
+                    "batch_size": args.batch_size,
+                    "grad_accum": accum,
+                    "train_examples": len(encoded_train),
+                },
+                "curve": curve,
+                "evaluation": eval_report,
+            }
+            args.eval_output.parent.mkdir(parents=True, exist_ok=True)
+            args.eval_output.write_text(json.dumps(full_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            (args.output_dir / "math_eval_report.json").write_text(
+                json.dumps(full_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
+            )
+        if distributed:
+            torch.distributed.barrier()
+        return full_report
+    finally:
+        if init_here and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+
+
+def main(argv: list[str] | None = None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, default=Path("models/SHRF-Math"))
     parser.add_argument("--data-path", type=Path, default=Path("results/math_corpus.json.gz"))
@@ -694,245 +1067,8 @@ def main():
     parser.add_argument("--lr", type=float, default=8e-4)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--seed", type=int, default=42)
-    args = parser.parse_args()
-
-    world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    rank = int(os.environ.get("RANK", "0"))
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    distributed = world_size > 1 and torch.distributed.is_available()
-    if distributed:
-        if os.name == "nt":
-            os.environ.setdefault("USE_LIBUV", "0")
-        backend = "nccl" if (args.device == "cuda" and torch.cuda.is_available() and os.name != "nt") else "gloo"
-        if args.device == "cuda" and torch.cuda.is_available():
-            torch.cuda.set_device(local_rank)
-            args.device = f"cuda:{local_rank}"
-        torch.distributed.init_process_group(backend=backend)
-    is_main = rank == 0
-
-    torch.manual_seed(args.seed + rank)
-    tok = build_math_tokenizer()
-    if is_main:
-        print(f"Math tokenizer vocab_size={tok.vocab_size}", flush=True)
-
-    train_rows, eval_rows = generate_dataset(args.train_examples, args.eval_per_cat, seed=args.seed)
-    encoded_train: list[tuple[list[int], list[int]]] = []
-    for row in train_rows:
-        item = encode_sft_example(tok, row["prompt"], row["response"], args.context)
-        if item is not None:
-            encoded_train.append(item)
-    avg_len = sum(len(x[0]) for x in encoded_train) / max(1, len(encoded_train))
-    print(
-        f"Dataset ready: train={len(encoded_train)}/{len(train_rows)} (avg_len={avg_len:.1f}, max_len={args.context}), eval={len(eval_rows)}",
-        flush=True,
-    )
-
-    args.data_path.parent.mkdir(parents=True, exist_ok=True)
-    with gzip.open(args.data_path, "wt", encoding="utf-8") as gz:
-        json.dump({"train_count": len(encoded_train), "eval": eval_rows, "train_sample": train_rows[:50]}, gz)
-
-    layer_spec = _resolve_layer_spec(args.layer_types, args.layers)
-    delta_cfg = (
-        {
-            **omega_v2_defaults(args.width),
-            "sem_heads": 4,
-            "r_key": 16,
-            "d_value": 32,
-            "use_output_gate": True,
-        }
-        if args.delta_preset == "omega_v2"
-        else {
-            "sem_heads": 4,
-            "assoc_heads": 1,
-            "assoc_slots": 4,
-            "r_key": 16,
-            "d_value": 32,
-            "use_rope": True,
-            "use_output_gate": True,
-        }
-    )
-    cfg = SHRFUniversalConfig(
-        vocab_size=tok.vocab_size,
-        hidden_size=args.width,
-        num_hidden_layers=args.layers,
-        intermediate_size=args.mlp_hidden,
-        max_position_embeddings=args.context,
-        chunk_size=args.context,
-        layer_types=layer_spec,
-        tie_word_embeddings=True,
-        num_attention_heads=max(4, args.width // 64),
-        num_key_value_heads=max(2, args.width // 128),
-        qk_norm=True,
-        head_gate=True,
-        local_lags=3,
-        local_rank=32,
-        delta_config=delta_cfg,
-        bos_token_id=tok.bos_token_id,
-        eos_token_id=tok.eos_token_id,
-        pad_token_id=tok.pad_token_id,
-    )
-    raw_model = SHRFForCausalLM(cfg).to(args.device)
-    n_params = sum(p.numel() for p in raw_model.parameters())
-    assert n_params <= 100_000_000, f"Exceeded 100M cap: {n_params:,}"
-    if is_main:
-        print(f"Model SHRF-Math params={n_params:,} ({layer_spec}, w={args.width}, L={args.layers})", flush=True)
-
-    model: torch.nn.Module = (
-        torch.nn.parallel.DistributedDataParallel(
-            raw_model, device_ids=[local_rank] if "cuda" in str(args.device) else None,
-        )
-        if distributed else raw_model
-    )
-    opt = torch.optim.AdamW(
-        optimizer_param_groups(raw_model, 0.05), lr=args.lr, betas=(0.9, 0.95),
-    )
-    device_type = torch.device(args.device).type
-    use_amp = device_type == "cuda"
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
-    rng = random.Random(args.seed + 1 + rank)
-    pad_id = tok.pad_token_id
-    accum = max(1, args.grad_accum)
-    ckpt_path = args.output_dir / "training_sft.pt"
-    start_step = 1
-    curve: list[dict] = []
-    batches: list[list[tuple[list[int], list[int]]]] = []
-    b_idx = 0
-    if args.resume and ckpt_path.is_file():
-        saved = torch.load(ckpt_path, map_location="cpu", weights_only=False)
-        raw_model.load_state_dict(saved["model"], strict=True)
-        opt.load_state_dict(saved["optimizer"])
-        scaler.load_state_dict(saved["scaler"])
-        rng.setstate(saved["rng"])
-        torch.set_rng_state(saved["torch_rng"])
-        if device_type == "cuda" and saved.get("cuda_rng") is not None:
-            torch.cuda.set_rng_state(saved["cuda_rng"], args.device)
-        if "batches" in saved:
-            batches = saved["batches"]
-            b_idx = int(saved.get("b_idx", 0))
-        start_step = int(saved["step"]) + 1
-        curve = list(saved.get("curve", []))
-
-    t0 = time.perf_counter()
-    model.train()
-    with fast_mode(True):
-        for step in range(start_step, args.steps + 1):
-            # Cosine LR with 5% warmup
-            warmup = max(20, int(0.05 * args.steps))
-            if step <= warmup:
-                lr_scale = step / warmup
-            else:
-                prog = (step - warmup) / max(1, args.steps - warmup)
-                lr_scale = 0.08 + 0.92 * 0.5 * (1.0 + math.cos(math.pi * prog))
-            for pg in opt.param_groups:
-                pg["lr"] = args.lr * lr_scale
-
-            opt.zero_grad(set_to_none=True)
-            micro_payloads = []
-            local_valid_toks = 0
-            for _micro in range(accum):
-                if b_idx >= len(batches):
-                    all_batches = _make_length_bucketed_batches(encoded_train, args.batch_size, rng)
-                    batches = all_batches[rank::world_size] if distributed else all_batches
-                    b_idx = 0
-                batch_items = batches[b_idx]
-                b_idx += 1
-                max_t = max(len(x[0]) for x in batch_items)
-                ids = torch.full((args.batch_size, max_t), pad_id, dtype=torch.long, device=args.device)
-                labels = torch.full((args.batch_size, max_t), -100, dtype=torch.long, device=args.device)
-                mask = torch.zeros((args.batch_size, max_t), dtype=torch.bool, device=args.device)
-                for b, (x_ids, y_ids) in enumerate(batch_items):
-                    L_i = len(x_ids)
-                    ids[b, :L_i] = torch.tensor(x_ids, dtype=torch.long, device=args.device)
-                    labels[b, :L_i] = torch.tensor(y_ids, dtype=torch.long, device=args.device)
-                    mask[b, :L_i] = True
-                n_valid = int(((labels[:, 1:] != -100) & mask[:, 1:]).sum().item()) if max_t > 1 else 0
-                local_valid_toks += n_valid
-                micro_payloads.append((ids, labels, mask, n_valid))
-
-            if distributed and torch.distributed.is_initialized():
-                wt_t = torch.tensor([float(local_valid_toks)], device=args.device, dtype=torch.float64)
-                torch.distributed.all_reduce(wt_t, op=torch.distributed.ReduceOp.SUM)
-                denom_toks = max(1.0, float(wt_t.item()) / world_size)
-            else:
-                denom_toks = max(1.0, float(local_valid_toks))
-
-            step_loss = 0.0
-            for _micro, (ids, labels, mask, n_valid) in enumerate(micro_payloads):
-                sync_ctx = (
-                    model.no_sync()
-                    if (distributed and _micro < accum - 1)
-                    else torch.enable_grad()
-                )
-                weight_scale = (n_valid / denom_toks) if local_valid_toks > 0 else (1.0 / accum)
-                with sync_ctx, torch.amp.autocast(device_type, dtype=torch.float16, enabled=use_amp):
-                    out = model(ids, attention_mask=mask, labels=labels, use_cache=False, chunk_loss_tokens=512)
-                    loss = out.loss
-                    total_loss = loss * weight_scale + out.aux_loss / accum
-                scaler.scale(total_loss).backward()
-                step_loss += float(loss.item()) * weight_scale
-            scaler.unscale_(opt)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            scaler.step(opt)
-            scaler.update()
-
-            if is_main and (step == 1 or step % 100 == 0 or step == args.steps):
-                elapsed = time.perf_counter() - t0
-                row_log = {"step": step, "loss": step_loss, "lr": args.lr * lr_scale, "seconds": round(elapsed, 2)}
-                curve.append(row_log)
-                print(row_log, flush=True)
-            if is_main and args.save_every > 0 and (step % args.save_every == 0 or step == args.steps):
-                args.output_dir.mkdir(parents=True, exist_ok=True)
-                tmp_ckpt = ckpt_path.with_suffix(".pt.tmp")
-                torch.save({
-                    "step": step,
-                    "model": raw_model.state_dict(),
-                    "optimizer": opt.state_dict(),
-                    "scaler": scaler.state_dict(),
-                    "rng": rng.getstate(),
-                    "torch_rng": torch.get_rng_state(),
-                    "cuda_rng": torch.cuda.get_rng_state(args.device) if device_type == "cuda" else None,
-                    "batches": batches,
-                    "b_idx": b_idx,
-                    "curve": curve,
-                }, tmp_ckpt)
-                os.replace(tmp_ckpt, ckpt_path)
-
-    if is_main:
-        eval_report = evaluate_math(raw_model, tok, eval_rows, args.device)
-        print(
-            f"Held-out Eval: {eval_report['correct']}/{eval_report['total']} ({eval_report['overall_accuracy']*100:.1f}%)",
-            flush=True,
-        )
-        for cat, st in eval_report["per_category"].items():
-            print(f"  {cat:15s}: {st['correct']:2d}/{st['total']:2d} ({st['accuracy']*100:5.1f}%)", flush=True)
-
-        args.output_dir.mkdir(parents=True, exist_ok=True)
-        raw_model.save_pretrained(args.output_dir, use_safetensors=True)
-        tok.save_pretrained(args.output_dir)
-        full_report = {
-            "parameters": n_params,
-            "config": {
-                "width": args.width,
-                "layers": args.layers,
-                "mlp_hidden": args.mlp_hidden,
-                "context": args.context,
-                "layer_types": list(raw_model.model.layer_types),
-                "vocab_size": tok.vocab_size,
-                "steps": args.steps,
-                "batch_size": args.batch_size,
-                "grad_accum": accum,
-                "train_examples": len(encoded_train),
-            },
-            "curve": curve,
-            "evaluation": eval_report,
-        }
-        args.eval_output.parent.mkdir(parents=True, exist_ok=True)
-        args.eval_output.write_text(json.dumps(full_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        (args.output_dir / "math_eval_report.json").write_text(
-            json.dumps(full_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8",
-        )
-    if distributed:
-        torch.distributed.destroy_process_group()
+    args = parser.parse_args(argv)
+    run_sft(args)
 
 
 if __name__ == "__main__":
