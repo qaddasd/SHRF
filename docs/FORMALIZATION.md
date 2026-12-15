@@ -155,20 +155,21 @@ Because $`\|\mathbf{k}_t\|_2 = 1`$, the rank-1 update operator $`H(\mathbf{k}_t,
 
 When `surprise_gate` or `prior_surprise` is enabled, the associative branch write-gate logit is modulated by a linear projection of the semantic prediction error:
 
-- **Legacy post-update error (`prior_surprise = False`, `omega_v2`):** $`\mathbf{e}_t^{\text{post}} = \mathbf{v}_t^{\text{sem}} - \mathbf{y}_t^{\text{sem}}`$, which is attenuated by the token's own immediate write when $`\beta_t^{\text{sem}}`$ is large.
-- **Causal pre-update surprise (`prior_surprise = True`, `omega_v3`):**
+**Legacy post-update error (`prior_surprise = False`, `omega_v2`):** $`\mathbf{e}_t^{\text{post}} = \mathbf{v}_t^{\text{sem}} - \mathbf{y}_t^{\text{sem}}`$, which is attenuated by the token's own immediate write when $`\beta_t^{\text{sem}}`$ is large.
 
-  ```math
-  \mathbf{e}_t^{\text{prior}} = \mathbf{v}_t^{\text{sem}} - \hat{\mathbf{v}}_{t|t-1}^{\text{sem}}, \qquad \hat{\mathbf{v}}_{t|t-1}^{\text{sem},(h)} = \bigl(S_{t-1}^{(h)}\bigr)^\top \bigl(\boldsymbol{\alpha}_t^{(h)} \odot \mathbf{k}_t^{(h)}\bigr)
-  ```
+**Causal pre-update surprise (`prior_surprise = True`, `omega_v3`):**
 
-  ```math
-  z_t^{\text{assoc}} = W_{\beta,\text{assoc}} \mathbf{x}_t + \mathbf{b}_{\beta,\text{assoc}} + W_{\text{surp}} \mathrm{vec}\!\bigl(\mathbf{e}_t^{\text{prior}}\bigr)
-  ```
+```math
+\mathbf{e}_t^{\text{prior}} = \mathbf{v}_t^{\text{sem}} - \hat{\mathbf{v}}_{t|t-1}^{\text{sem}}, \qquad \hat{\mathbf{v}}_{t|t-1}^{\text{sem},(h)} = \bigl(S_{t-1}^{(h)}\bigr)^\top \bigl(\boldsymbol{\alpha}_t^{(h)} \odot \mathbf{k}_t^{(h)}\bigr)
+```
 
-  ```math
-  \beta_t^{\text{assoc}} = s_\beta \cdot \sigma\!\bigl(z_t^{\text{assoc}}\bigr)^{p}
-  ```
+```math
+z_t^{\text{assoc}} = W_{\beta,\text{assoc}} \mathbf{x}_t + \mathbf{b}_{\beta,\text{assoc}} + W_{\text{surp}} \mathrm{vec}\!\bigl(\mathbf{e}_t^{\text{prior}}\bigr)
+```
+
+```math
+\beta_t^{\text{assoc}} = s_\beta \cdot \sigma\!\bigl(z_t^{\text{assoc}}\bigr)^{p}
+```
 
 Because $`\hat{\mathbf{v}}_{t|t-1}^{\text{sem}}`$ depends strictly on $`S_{t-1}`$ and current $`(\boldsymbol{\alpha}_t, \mathbf{k}_t)`$, it measures true pre-write prediction surprise. Furthermore, `omega_v3` sets `write_lag = 0` (associative write key $`\mathbf{k}_t^{\text{w}} = \mathbf{k}_t^{\text{assoc}}`$ rather than $`\mathbf{k}_{t-1}^{\text{assoc}}`$), eliminating the single-token `pos+1` inductive bias and allowing multi-token keys/values to be bound via causal `short_conv` and multi-layer induction.
 
@@ -273,30 +274,32 @@ We explicitly distinguish two regimes:
 
 To break deterministic worst-case Voronoi clustering without breaking query-key alignment or trainability, SHRF-Omega v3 supports two opt-in randomized routing modes controlled by `SHRFDeltaConfig`:
 
-1. **Per-Stream Salted Orthogonal Routing (`randomized_routing = True`, 3-Round Overlapping-WHT SORF):**
-   Each batch stream $`b`$ carries a 64-bit integer `route_salt` $`s_b \in \mathbb{Z}_{2^{64}}`$ (`torch.int64`, shape `[B]`) inside `SHRFDeltaState` (allocated in `init_state` when randomized or dual-hash routing is active, and persisted across `snapshot_stream` / `restore_stream`, `fork`, `cow_fork`, `reorder`, `rollback`, `reset_mask`, CUDA Graph, and Rust FFI).
+##### 1. Per-Stream Salted Orthogonal Routing (`randomized_routing = True`, 3-Round Overlapping-WHT SORF)
 
-   From `(lo, hi) = (s_b & 0xFFFFFFFF, (s_b >> 32) & 0xFFFFFFFF)`, a deterministic 32-bit avalanche mixer (`mix32`) generates independent Rademacher sign diagonals $`D_{a,t}^{(m)} = \mathrm{diag}(\pm 1) \in \{-1, +1\}^{r \times r}`$ for head $`a \in \{0, \dots, H_a - 1\}`$, table $`t \in \{0, 1\}`$, and round $`m \in \{0, 1, 2\}`$. Letting $`p = 2^{\lfloor \log_2 r \rfloor} \le r`$ and $`H_p \in O(p)`$ be the normalized Walsh-Hadamard transform ($`H_p^\top H_p = I_p`$), each round applies the orthogonal mixing operator:
+Each batch stream $`b`$ carries a 64-bit integer `route_salt` $`s_b \in \mathbb{Z}_{2^{64}}`$ (`torch.int64`, shape `[B]`) inside `SHRFDeltaState` (allocated in `init_state` when randomized or dual-hash routing is active, and persisted across `snapshot_stream` / `restore_stream`, `fork`, `cow_fork`, `reorder`, `rollback`, `reset_mask`, CUDA Graph, and Rust FFI).
 
-   ```math
-   W_r = \begin{cases} H_r & \text{if } p = r \text{ (power-of-two } r\text{)} \\ \bigl(I_{r-p} \oplus H_p\bigr)\bigl(H_p \oplus I_{r-p}\bigr) & \text{if } p < r \text{ (overlapping prefix/suffix blocks)} \end{cases}
-   ```
+From `(lo, hi) = (s_b & 0xFFFFFFFF, (s_b >> 32) & 0xFFFFFFFF)`, a deterministic 32-bit avalanche mixer (`mix32`) generates independent Rademacher sign diagonals $`D_{a,t}^{(m)} = \mathrm{diag}(\pm 1) \in \{-1, +1\}^{r \times r}`$ for head $`a \in \{0, \dots, H_a - 1\}`$, table $`t \in \{0, 1\}`$, and round $`m \in \{0, 1, 2\}`$. Letting $`p = 2^{\lfloor \log_2 r \rfloor} \le r`$ and $`H_p \in O(p)`$ be the normalized Walsh-Hadamard transform ($`H_p^\top H_p = I_p`$), each round applies the orthogonal mixing operator:
 
-   Composing three rounds yields the exact $`O(r \log r)`$ Structured Orthogonal Random Feature (SORF; Yu et al., 2016) orthogonal operator $`Q_{a,t}(s_b) \in O(r)`$, applied to normalized routing anchors (implemented identically in Python/CUDA and Rust `shrf-core` for bit-exact parity):
+```math
+W_r = \begin{cases} H_r & \text{if } p = r \text{ (power-of-two } r\text{)} \\ \bigl(I_{r-p} \oplus H_p\bigr)\bigl(H_p \oplus I_{r-p}\bigr) & \text{if } p < r \text{ (overlapping prefix/suffix blocks)} \end{cases}
+```
 
-   ```math
-   Q_{a,t}(s_b) = \prod_{m=0}^{2} \Bigl(D_{a,t}^{(m)} W_r\Bigr) \in O(r), \qquad \hat{A}_{\text{eff}}^{(b,a)} = \hat{A}_{\text{route}}^{(a)} \, Q_{a,0}(s_b)
-   ```
+Composing three rounds yields the exact $`O(r \log r)`$ Structured Orthogonal Random Feature (SORF; Yu et al., 2016) orthogonal operator $`Q_{a,t}(s_b) \in O(r)`$, applied to normalized routing anchors (implemented identically in Python/CUDA and Rust `shrf-core` for bit-exact parity):
 
-   Because $`Q_{a,t}(s_b)`$ is strictly orthogonal ($`Q^\top Q = I_r`$):
-   - **Exact Query-Key Consistency:** Whenever $`\mathbf{q}_t \approx \mathbf{k}_t`$, both evaluate against the *same* per-stream rotated anchors $`\hat{A}_{\text{eff}}^{(b,a)}`$, so $`\arg\max_j \langle \mathbf{q}_t, \hat{\mathbf{a}}_{b,a,j}^{\text{eff}} \rangle = \arg\max_j \langle \mathbf{k}_t, \hat{\mathbf{a}}_{b,a,j}^{\text{eff}} \rangle`$.
-   - **Norm & Inner-Product Geometry Preservation:** $`\|\hat{\mathbf{a}}_{b,a,j}^{\text{eff}}\|_2 = \|\hat{\mathbf{a}}_{a,j}\|_2 = 1`$ and intra-stream pairwise angles between anchors are preserved while global Voronoi boundaries are randomized across streams.
-   - **Full Differentiability:** Standard gradients propagate cleanly to $`\hat{A}_{\text{route}}`$ via $`\nabla_{\hat{A}} \mathcal{L} = (\nabla_{\hat{A}_{\text{eff}}} \mathcal{L})\, Q_{a,t}(s_b)^\top`$.
+```math
+Q_{a,t}(s_b) = \prod_{m=0}^{2} \Bigl(D_{a,t}^{(m)} W_r\Bigr) \in O(r), \qquad \hat{A}_{\text{eff}}^{(b,a)} = \hat{A}_{\text{route}}^{(a)} \, Q_{a,0}(s_b)
+```
 
-2. **2-Table Salted Routing (`dual_hash_routing = True`, requires $`J \ge 2`$ and $`k = \texttt{assoc\_top\_k} \in \{\text{None}\} \cup [2, J]`$):**
-   Inspired by 2-choice / dual-table hashing, the $`J`$ associative slots are partitioned into two independent sub-tables: Table $`0`$ holds slots $`0 \dots J_0 - 1`$ ($`J_0 = \lfloor J / 2 \rfloor`$) transformed by $`Q_{a,0}(s_b)`$, and Table $`1`$ holds slots $`J_0 \dots J - 1`$ ($`J_1 = J - J_0`$) transformed by the independent operator $`Q_{a,1}(s_b)`$.
-   - When $`k < J`$, the router selects top-$`k_0`$ slots ($`k_0 = \lfloor k / 2 \rfloor`$) from Table $`0`$ and top-$`k_1`$ slots ($`k_1 = k - k_0`$) from Table $`1`$, then computes a **joint softmax** over the $`k_0 + k_1`$ selected logits (when $`k`$ is `None` or $`k \ge J`$, standard softmax over all $`J`$ slots is used).
-   - Even if two distinct clustered keys collide into the same primary slot in Table $`0`$, Table $`1`$'s independent orthogonal partition separates them with high probability, preserving exact associative recall.
+Because $`Q_{a,t}(s_b)`$ is strictly orthogonal ($`Q^\top Q = I_r`$):
+- **Exact Query-Key Consistency:** Whenever $`\mathbf{q}_t \approx \mathbf{k}_t`$, both evaluate against the *same* per-stream rotated anchors $`\hat{A}_{\text{eff}}^{(b,a)}`$, so $`\arg\max_j \langle \mathbf{q}_t, \hat{\mathbf{a}}_{b,a,j}^{\text{eff}} \rangle = \arg\max_j \langle \mathbf{k}_t, \hat{\mathbf{a}}_{b,a,j}^{\text{eff}} \rangle`$.
+- **Norm & Inner-Product Geometry Preservation:** $`\|\hat{\mathbf{a}}_{b,a,j}^{\text{eff}}\|_2 = \|\hat{\mathbf{a}}_{a,j}\|_2 = 1`$ and intra-stream pairwise angles between anchors are preserved while global Voronoi boundaries are randomized across streams.
+- **Full Differentiability:** Standard gradients propagate cleanly to $`\hat{A}_{\text{route}}`$ via $`\nabla_{\hat{A}} \mathcal{L} = (\nabla_{\hat{A}_{\text{eff}}} \mathcal{L})\, Q_{a,t}(s_b)^\top`$.
+
+##### 2. 2-Table Salted Routing (`dual_hash_routing = True`, requires $`J \ge 2`$ and $`k = \texttt{assoc\_top\_k} \in \{\text{None}\} \cup [2, J]`$)
+
+Inspired by 2-choice / dual-table hashing, the $`J`$ associative slots are partitioned into two independent sub-tables: Table $`0`$ holds slots $`0 \dots J_0 - 1`$ ($`J_0 = \lfloor J / 2 \rfloor`$) transformed by $`Q_{a,0}(s_b)`$, and Table $`1`$ holds slots $`J_0 \dots J - 1`$ ($`J_1 = J - J_0`$) transformed by the independent operator $`Q_{a,1}(s_b)`$.
+- When $`k < J`$, the router selects top-$`k_0`$ slots ($`k_0 = \lfloor k / 2 \rfloor`$) from Table $`0`$ and top-$`k_1`$ slots ($`k_1 = k - k_0`$) from Table $`1`$, then computes a **joint softmax** over the $`k_0 + k_1`$ selected logits (when $`k`$ is `None` or $`k \ge J`$, standard softmax over all $`J`$ slots is used).
+- Even if two distinct clustered keys collide into the same primary slot in Table $`0`$, Table $`1`$'s independent orthogonal partition separates them with high probability, preserving exact associative recall.
 
 ---
 
