@@ -1,0 +1,277 @@
+\documentclass[10.5pt,letterpaper]{article}
+
+% ---- Typography & Layout (Kimi Linear Technical Report Aesthetic) ----
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath}
+\usepackage{mathtools}
+\usepackage{amsthm}
+\usepackage{newtxtext,newtxmath}
+\usepackage{bm}
+\usepackage{microtype}
+\usepackage[
+  letterpaper,
+  left=0.98in,
+  right=0.98in,
+  top=0.92in,
+  bottom=0.92in,
+  headheight=16pt,
+  headsep=16pt,
+  footskip=24pt
+]{geometry}
+
+\newtheorem{proposition}{Proposition}[section]
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{lemma}{Lemma}[section]
+\newtheorem{corollary}{Corollary}[section]
+\newtheorem{remark}{Remark}[section]
+
+% ---- Tables, Lists, Graphics & Colors ----
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{colortbl}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{subcaption}
+\usepackage{wrapfig}
+\usepackage{float}
+\usepackage{caption}
+\usepackage{fontawesome5}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{listings}
+
+% ---- Exact Kimi Linear Color Palette ----
+\definecolor{kimiBlue}{HTML}{2463A6}
+\definecolor{kimiRed}{HTML}{B83A2D}
+\definecolor{kimiTeal}{HTML}{2B8A78}
+\definecolor{kimiCoral}{HTML}{D96B43}
+\definecolor{kimiPurple}{HTML}{6A4C93}
+\definecolor{kimiGold}{HTML}{C68B17}
+\definecolor{kimiSlate}{HTML}{4A5568}
+\definecolor{kimiUrl}{HTML}{0B6E99}
+\definecolor{rowGray}{HTML}{EFEFEF}
+\definecolor{codeBg}{HTML}{FAFAFA}
+\definecolor{codeFrame}{HTML}{D8DCE3}
+\definecolor{codeKw}{HTML}{1B6CA8}
+\definecolor{codeCom}{HTML}{4B7F52}
+\definecolor{codeStr}{HTML}{A64B2A}
+\definecolor{diffAdd}{HTML}{22863A}
+\definecolor{diffDel}{HTML}{CB2431}
+
+% Pastel diagram fills matching Kimi Linear Figure 3
+\definecolor{boxBlue}{HTML}{D6E6F4}
+\definecolor{boxCream}{HTML}{FBF1D9}
+\definecolor{boxRose}{HTML}{F4D6D6}
+\definecolor{boxGreen}{HTML}{D8ECD8}
+\definecolor{boxPurple}{HTML}{E6DDF2}
+\definecolor{boxGray}{HTML}{ECEFF2}
+
+% ---- TikZ & PGFPlots ----
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,shapes.geometric,fit,backgrounds,decorations.pathreplacing}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+
+% ---- Hyperlinks ----
+\usepackage[
+  colorlinks=true,
+  linkcolor=kimiBlue,
+  citecolor=kimiBlue,
+  urlcolor=kimiUrl,
+  pdfauthor={Manus Labs},
+  pdftitle={SHRF and SHRF-Omega: Dual-Mode Householder Delta-Rule and Randomized Associative Sequence Memory}
+]{hyperref}
+
+% ---- Section Formatting (clean Kimi Linear hierarchy) ----
+\titleformat{\section}{\large\bfseries}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.7em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries\itshape}{\thesubsubsection}{0.6em}{}
+\titlespacing*{\section}{0pt}{14pt plus 3pt minus 2pt}{6pt plus 2pt}
+\titlespacing*{\subsection}{0pt}{11pt plus 2pt minus 1pt}{4pt plus 1pt}
+\titlespacing*{\subsubsection}{0pt}{8pt plus 2pt minus 1pt}{3pt plus 1pt}
+
+% ---- Captions ----
+\captionsetup{
+  font=small,
+  labelfont=bf,
+  margin=4pt,
+  skip=6pt
+}
+
+% ---- Header & Footer (Pages 2+) ----
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\raisebox{-0.18\height}{\includegraphics[height=1.05em]{assets/manus_logo.png}}\hspace{0.45em}\small SHRF \& SHRF-Omega: Dual-Mode Householder Delta-Rule \& Randomized Associative Memory}
+\fancyhead[R]{\small\textsc{Technical Report}}
+\fancyfoot[C]{\small\thepage}
+\renewcommand{\headrulewidth}{0.55pt}
+\renewcommand{\footrulewidth}{0pt}
+
+\fancypagestyle{firstpage}{
+  \fancyhf{}
+  \renewcommand{\headrulewidth}{0pt}
+  \renewcommand{\footrulewidth}{0pt}
+}
+
+% ---- Listings Style (Kimi Linear Page 15 / Appendix C aesthetic) ----
+\lstdefinestyle{shrfpy}{
+  language=Python,
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\color{codeKw}\bfseries,
+  commentstyle=\color{codeCom}\itshape,
+  stringstyle=\color{codeStr},
+  numbers=left,
+  numberstyle=\tiny\color{kimiSlate},
+  numbersep=6pt,
+  breaklines=true,
+  breakatwhitespace=false,
+  postbreak=\mbox{\textcolor{kimiSlate}{$\hookrightarrow$}\space},
+  frame=tb,
+  framerule=0.5pt,
+  rulecolor=\color{codeFrame},
+  backgroundcolor=\color{codeBg},
+  showstringspaces=false,
+  tabsize=4,
+  xleftmargin=14pt,
+  aboveskip=6pt,
+  belowskip=6pt
+}
+
+\lstdefinestyle{shrfrust}{
+  basicstyle=\ttfamily\scriptsize,
+  morekeywords={pub,fn,struct,impl,let,mut,for,in,if,else,while,loop,return,usize,u64,u32,i32,f32,i8,u8,const,unsafe,match,Some,None,Option,Vec,Self},
+  keywordstyle=\color{codeKw}\bfseries,
+  commentstyle=\color{codeCom}\itshape,
+  stringstyle=\color{codeStr},
+  morecomment=[l]{//},
+  morestring=[b]",
+  numbers=left,
+  numberstyle=\tiny\color{kimiSlate},
+  numbersep=6pt,
+  breaklines=true,
+  postbreak=\mbox{\textcolor{kimiSlate}{$\hookrightarrow$}\space},
+  frame=tb,
+  framerule=0.5pt,
+  rulecolor=\color{codeFrame},
+  backgroundcolor=\color{codeBg},
+  showstringspaces=false,
+  tabsize=4,
+  xleftmargin=14pt,
+  aboveskip=6pt,
+  belowskip=6pt
+}
+
+% ---- Math Macros ----
+\DeclareMathOperator{\Diag}{Diag}
+\DeclareMathOperator{\diag}{diag}
+\DeclareMathOperator{\Tril}{Tril}
+\DeclareMathOperator{\StrictTril}{StrictTril}
+\DeclareMathOperator{\tr}{tr}
+\DeclareMathOperator{\clip}{clip}
+\DeclareMathOperator{\sg}{sg}
+\DeclareMathOperator{\vecop}{vec}
+\DeclareMathOperator{\logsumexp}{logsumexp}
+\DeclareMathOperator{\SiLU}{SiLU}
+\DeclareMathOperator{\RMSNorm}{RMSNorm}
+\DeclareMathOperator{\ShortConv}{ShortConv}
+\DeclareMathOperator{\TopKSoftmax}{TopKSoftmax}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\Z}{\mathbb{Z}}
+\newcommand{\Ssp}{\mathbb{S}}
+\newcommand{\kred}[1]{\textcolor{kimiRed}{#1}}
+\newcommand{\kblue}[1]{\textcolor{kimiBlue}{#1}}
+\newcommand{\kteal}[1]{\textcolor{kimiTeal}{#1}}
+\newcommand{\bk}{\bm{k}}
+\newcommand{\bq}{\bm{q}}
+\newcommand{\bv}{\bm{v}}
+\newcommand{\bx}{\bm{x}}
+\newcommand{\by}{\bm{y}}
+\newcommand{\bw}{\bm{w}}
+\newcommand{\bu}{\bm{u}}
+\newcommand{\ba}{\bm{a}}
+\newcommand{\bb}{\bm{b}}
+\newcommand{\bo}{\bm{o}}
+\newcommand{\balpha}{\bm{\alpha}}
+\newcommand{\bbeta}{\bm{\beta}}
+\newcommand{\bgamma}{\bm{\gamma}}
+\newcommand{\bmu}{\bm{\mu}}
+\newcommand{\bnu}{\bm{\nu}}
+\newcommand{\bell}{\bm{\ell}}
+\newcommand{\bS}{\bm{S}}
+\newcommand{\bD}{\bm{D}}
+\newcommand{\bK}{\bm{K}}
+\newcommand{\bQ}{\bm{Q}}
+\newcommand{\bV}{\bm{V}}
+\newcommand{\bW}{\bm{W}}
+\newcommand{\bU}{\bm{U}}
+\newcommand{\bY}{\bm{Y}}
+\newcommand{\bI}{\bm{I}}
+\newcommand{\bA}{\bm{A}}
+\newcommand{\bM}{\bm{M}}
+\newcommand{\bO}{\bm{O}}
+\newcommand{\bP}{\bm{P}}
+\newcommand{\bH}{\bm{H}}
+\newcommand{\bE}{\bm{E}}
+\newcommand{\bT}{\bm{T}}
+\newcommand{\bL}{\bm{L}}
+\newcommand{\bR}{\bm{R}}
+
+\setlength{\parskip}{3.5pt}
+\setlength{\parindent}{0pt}
+\emergencystretch=2em
+
+\begin{document}
+
+% ============================================================================
+% TITLE BLOCK (Exact Kimi Linear Technical Report Front-Page Design)
+% ============================================================================
+\thispagestyle{firstpage}
+
+\vspace*{-18pt}
+\noindent\rule{\linewidth}{1.8pt}
+\vspace{4pt}
+\begin{center}
+  {\Large\scshape
+    \raisebox{-0.22\height}{\includegraphics[height=1.55em]{assets/manus_logo.png}}\hspace{0.45em}SHRF \& SHRF-Omega:\\[3pt]
+    Dual-Mode Householder Delta-Rule and\\[1pt]
+    Randomized Associative Sequence Memory
+  }
+\end{center}
+\vspace{3pt}
+\noindent\rule{\linewidth}{1.8pt}
+
+\vspace{4pt}
+\begin{center}
+  {\small\scshape Technical Report of SHRF \& SHRF-Omega}\\[6pt]
+  {\normalsize\bfseries Manus Labs}\\[3pt]
+  {\small
+    \faGithub\;\url{https://github.com/qaddasd/SHRF}
+    \qquad\qquad
+    \faTelegramPlane\;\url{https://t.me/manus_labs}
+  }
+\end{center}
+
+\vspace{2pt}
+
+% ---- Sections ----
+\input{sections/01_intro}
+\input{sections/02_prelim}
+\input{sections/03_omega_v3}
+\input{sections/04_architecture_systems}
+\input{sections/05_experiments}
+\input{sections/06_discussions_related_conclusion}
+
+% ---- References ----
+\bibliographystyle{plain}
+\bibliography{references}
+
+% ---- Appendices ----
+\clearpage
+\appendix
+\input{sections/07_appendices}
+
+\end{document}

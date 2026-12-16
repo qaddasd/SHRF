@@ -1,0 +1,170 @@
+% ============================================================================
+% ABSTRACT & FRONT-PAGE FIGURE 1 (Page 1, exact Kimi Linear single-page layout)
+% ============================================================================
+\begin{center}
+  {\normalsize\bfseries\scshape Abstract}
+\end{center}
+\vspace{-6pt}
+{\small
+We present \textbf{SHRF} (\emph{Shrinkage Heap Regression Forest}) and \textbf{SHRF-Omega} (\texttt{SHRFDeltaLayer}, presets \texttt{omega\_v2}, \texttt{omega\_v3}, and \texttt{hybrid\_v3}), a modular $O(1)$-state sequence-memory architecture and systems stack developed by \textbf{Manus Labs}. Existing linear-time recurrent architectures face two core limitations: (i)~strictly non-negative transition eigenvalues ($\beta_t \in (0, 1]$) prevent length-extrapolated cyclic state tracking, and (ii)~deterministic associative slot routers induce static Voronoi partitions vulnerable to adversarial or clustered key-stream collapse---a continuous counterpart to the recently proven, Lean-verified cell-probe lower bound showing that deterministic $O(N)$-space dynamic dictionaries cannot guarantee constant-time online updates and lookups \cite{yingchareonthawornchai2026dynamic}.
+
+SHRF-Omega v3 resolves both bottlenecks inside a bounded-state dual-branch design pairing multi-timescale semantic KDA heads with sparse top-$k$ key-routed associative slots. Extending step rates to $\beta_t \in (0, 2]$ enables norm-preserving Householder reflections ($\|\bI - \beta_t \bk_t \bk_t^\top\|_2 \le 1$) and $99.8$--$100.0\%$ length-extrapolated parity tracking; a single-pass causal pre-update surprise gate removes hardcoded successor-lag shortcuts; a zero-decay-safe chunkwise WY algorithm yields exact parallel training even at $\alpha_t{=}0$ without $\log/\exp$ clamping; and per-stream salted 3-round overlapping Walsh--Hadamard SORF orthogonal routing (with optional 2-table Power-of-Two-Choices partitioning) raises adversarial associative recall from $42.4$--$46.9\%$ to $87.7$--$94.7\%$ at ${\sim}0\%$ latency overhead. Interleaving three \texttt{omega\_v3} layers with one GQA layer yields \texttt{hybrid\_v3}, backed end-to-end by zero-leakage packed document isolation (\texttt{reset\_mask}), static-cache CUDA Graph decoding ($432.5$\,tok/s $B{=}1$, $1{,}492.9$\,tok/s $B{=}4$ on GTX~1650), and a zero-dependency native Rust ecosystem (\texttt{shrf-core}) with AVX2+FMA \texttt{Q4\_0}/\texttt{Q8\_0} inference ($720$--$1{,}265$\,tok/s CPU), a keyed SipHash-1-3 \texttt{EpisodicStore} ($6.44\times$ faster under collisions, $342\times$ shorter probes), native ByteLevel BPE, and an OpenAI-compatible SSE server.
+
+To support reproducible research, we open-source the complete PyTorch/CUDA library, custom WY kernels, zero-dependency Rust runtime, and full ablation harnesses.\footnote{\faGithub\;\url{https://github.com/qaddasd/SHRF}}\textsuperscript{,}\footnote{\faTelegramPlane\;\url{https://t.me/manus_labs}}
+}
+
+\vspace{4pt}
+
+% ---- FRONT-PAGE FIGURE 1 (Fits cleanly on Page 1, zero label/legend overlap) ----
+\begin{figure}[H]
+\centering
+\begin{subfigure}[b]{0.485\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.98\linewidth,
+  height=4.05cm,
+  xlabel={\scriptsize Long-Context Speedup vs.\ GQA at $T{=}32\text{K}$},
+  ylabel={\scriptsize Copy-6 Rollout (\%)},
+  xmin=0.2, xmax=21.0,
+  ymin=5, ymax=82,
+  xtick={1,5,10,15,19},
+  xticklabels={$1\times$,$5\times$,$10\times$,$15\times$,$19\times$},
+  ytick={10,30,50,70},
+  ymajorgrids=true,
+  xmajorgrids=true,
+  grid style={dashed,gray!35},
+  tick label style={font=\tiny},
+  label style={font=\scriptsize},
+  axis line style={kimiSlate},
+  axis y line*=left,
+  axis x line*=bottom,
+  legend style={
+    at={(0.97,0.52)}, anchor=east,
+    font=\tiny, draw=kimiSlate!60, fill=white,
+    inner sep=1.8pt, row sep=-1pt
+  }
+]
+  \addplot[only marks, mark=star, mark size=3.2pt, color=kimiRed, fill=kimiRed!85, thick]
+    coordinates {(1.0, 31.5) (18.7, 19.7) (9.6, 67.7) (3.6, 60.9)};
+  \addlegendentry{Copy-6 Rollout (\%)}
+
+  \node[font=\tiny, anchor=west, text=kimiRed!90!black] at (axis cs:1.5, 32.0) {\textsf{GQA 31.5}};
+  \node[font=\tiny, anchor=east, text=kimiRed!90!black] at (axis cs:18.0, 20.5) {\textsf{Om-v2 19.7}};
+  \node[font=\tiny, anchor=west, text=kimiRed!90!black] at (axis cs:10.2, 68.0) {\textbf{\textsf{Omega-v3 67.7}}};
+  \node[font=\tiny, anchor=west, text=kimiRed!90!black] at (axis cs:4.2, 60.0) {\textbf{\textsf{Hybrid-v3 60.9}}};
+\end{axis}
+\begin{axis}[
+  width=0.98\linewidth,
+  height=4.05cm,
+  xmin=0.2, xmax=21.0,
+  ymin=45, ymax=106,
+  hide x axis,
+  axis y line*=right,
+  ylabel={\scriptsize Mod-2@128 (\%)},
+  ytick={50,70,90,100},
+  tick label style={font=\tiny},
+  label style={font=\scriptsize},
+  axis line style={kimiSlate},
+  legend style={
+    at={(0.97,0.34)}, anchor=east,
+    font=\tiny, draw=kimiSlate!60, fill=white,
+    inner sep=1.8pt, row sep=-1pt
+  }
+]
+  \addplot[only marks, mark=*, mark size=2.4pt, color=kimiBlue, fill=kimiBlue!80, thick]
+    coordinates {(1.0, 51.2) (18.7, 52.2) (9.6, 99.8) (3.6, 98.6)};
+  \addlegendentry{Mod-2@128 (\%)}
+
+  \node[font=\tiny, anchor=west, text=kimiBlue!90!black] at (axis cs:1.5, 51.8) {\textsf{GQA 51.2}};
+  \node[font=\tiny, anchor=east, text=kimiBlue!90!black] at (axis cs:18.1, 51.8) {\textsf{Om-v2 52.2}};
+  \node[font=\tiny, anchor=west, text=kimiBlue!90!black] at (axis cs:10.2, 99.8) {\textbf{\textsf{Omega-v3 99.8}}};
+  \node[font=\tiny, anchor=west, text=kimiBlue!90!black] at (axis cs:4.2, 97.6) {\textbf{\textsf{Hybrid-v3 98.6}}};
+\end{axis}
+\end{tikzpicture}
+\subcaption{Quality vs.\ $T{=}32\text{K}$ acceleration}
+\end{subfigure}
+\hfill
+\begin{subfigure}[b]{0.485\textwidth}
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  width=0.98\linewidth,
+  height=4.05cm,
+  xlabel={\scriptsize Sequence Length $T$ (FP16-AMP, $1\text{L}, d{=}512$)},
+  ylabel={\scriptsize Fwd+Bwd Latency (s)},
+  symbolic x coords={512, 2K, 8K, 32K},
+  xtick=data,
+  ymin=0, ymax=7.6,
+  ytick={0,2,4,6},
+  ymajorgrids=true,
+  xmajorgrids=true,
+  grid style={dashed,gray!35},
+  tick label style={font=\tiny},
+  label style={font=\scriptsize},
+  axis line style={kimiSlate},
+  legend style={
+    at={(0.03,0.96)}, anchor=north west,
+    font=\tiny, draw=kimiSlate!60, fill=white,
+    inner sep=1.8pt, row sep=-1pt
+  }
+]
+  \addplot[color=kimiTeal, dashed, thick, mark=*, mark size=1.7pt]
+    coordinates {(512, 0.0116) (2K, 0.0582) (8K, 0.5308) (32K, 6.9704)};
+  \addlegendentry{GQA (Quadratic)}
+
+  \addplot[color=kimiCoral, dashdotted, thick, mark=square*, mark size=1.6pt]
+    coordinates {(512, 0.0164) (2K, 0.0541) (8K, 0.2087) (32K, 0.8940)};
+  \addlegendentry{Omega-$r64$ ($J{=}16$)}
+
+  \addplot[color=kimiBlue, solid, very thick, mark=*, mark size=1.7pt]
+    coordinates {(512, 0.0146) (2K, 0.0426) (8K, 0.1654) (32K, 0.7242)};
+  \addlegendentry{Omega-v3 (WY)}
+
+  \addplot[color=kimiPurple, solid, thick, mark=triangle*, mark size=1.8pt]
+    coordinates {(512, 0.0126) (2K, 0.0348) (8K, 0.0934) (32K, 0.3719)};
+  \addlegendentry{Omega-v2 (WY)}
+
+  \draw[<->, >=Stealth, kimiRed, semithick] (axis cs:32K, 0.76) -- (axis cs:32K, 6.86)
+    node[pos=0.52, left, font=\tiny\bfseries, text=kimiRed, fill=white, inner sep=0.8pt] {$9.6\times$};
+  \draw[<->, >=Stealth, kimiPurple, semithick] ([xshift=-22pt]axis cs:32K, 0.40) -- ([xshift=-22pt]axis cs:32K, 6.86)
+    node[pos=0.33, left, font=\tiny\bfseries, text=kimiPurple, fill=white, inner sep=0.8pt] {$18.7\times$};
+  \node[font=\tiny, text=kimiRed, fill=white, inner sep=0.6pt] at (axis cs:8K, 1.05) {$3.2\times$};
+\end{axis}
+\end{tikzpicture}
+\subcaption{Long-context training latency scaling}
+\end{subfigure}
+\vspace{-4pt}
+\caption{(a)~\textbf{Quality vs.\ long-context acceleration.} On parameter-matched 4L $d{=}128$ ablations ($\sim$745k params), \texttt{omega\_v3} and \texttt{hybrid\_v3} unlock exact $2\times$ length-extrapolated Mod-2 parity ($99.8\%$ / $98.6\%$ vs.\ $51.2\%$ GQA) and lead Copy-6 rollout ($67.7\%$ / $60.9\%$) while accelerating $T{=}32\text{K}$ training by $9.6\times$ and $3.6\times$ (3:1 hybrid). (b)~\textbf{Single-layer training latency vs.\ sequence length} (FP16-AMP, $d{=}512, B{=}1$, GTX~1650). Zero-decay-safe chunkwise WY scales linearly, achieving \textbf{18.7$\times$} (\texttt{omega\_v2}), \textbf{9.6$\times$} (\texttt{omega\_v3}), and \textbf{7.8$\times$} (\texttt{omega\_r64\_q64}) lower latency than GQA at $T{=}32{,}768$ ($0.37$\,s / $0.72$\,s vs.\ $6.97$\,s).}
+\label{fig:hero}
+\end{figure}
+
+\clearpage
+
+% ============================================================================
+% SECTION 1: INTRODUCTION
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+As large language models (LLMs) transition from single-turn text completion toward persistent agents, multi-step tool execution, repository-scale code reasoning, and long-horizon test-time scaling \cite{vaswani2017attention,deepseek2025v3,kimi2025linear}, the quadratic $O(T^2)$ training complexity and linearly growing $O(T)$ key--value (KV) cache of standard softmax attention increasingly dominate both memory capacity and token-generation latency. On commodity GPUs and edge CPUs alike, KV-cache memory bandwidth rapidly saturates long before compute units are utilized, constraining maximum context length, batch concurrency, and real-time responsiveness.
+
+Linear attention \cite{katharopoulos2020transformers} and state-space models \cite{gu2023mamba,dao2024mamba2} compress sequence history into a fixed-size $O(1)$ recurrent state per token, reducing per-step inference to constant time and memory. Over the past two years, three architectural advances have narrowed the quality gap between linear-state models and softmax Transformers: (i)~fine-grained, data-dependent diagonal decay gates as in Gated Linear Attention (GLA) \cite{yang2024gla} and Kimi Delta Attention (KDA) \cite{kimi2025linear}; (ii)~online error-correcting rank-1 Delta-Rule memory updates \cite{schlag2021linear,yang2024deltanet,yang2025gdn}; and (iii)~inter-layer hybrid schedules combining predominantly linear-state layers with periodic full-attention layers in a $3{:}1$ ratio \cite{lieber2024jamba,blakeman2025nemotronh,kimi2025linear}.
+
+Despite this rapid progress, four fundamental mathematical and systems bottlenecks continue to limit existing linear-state architectures:
+\begin{enumerate}[leftmargin=16pt, itemsep=2pt, topsep=2pt]
+  \item \textbf{Non-Negative Eigenvalue State-Tracking Ceiling.} Standard Gated DeltaNet and KDA restrict the step rate to $\beta_t \in (0, 1]$, ensuring that all eigenvalues of the rank-1 update operator $(\bI - \beta_t \bk_t \bk_t^\top)$ lie in $[0, 1]$. As proven in \cite{merrill2024illusion,grazzi2025unlocking}, strictly non-negative transition eigenvalues cannot execute orthogonal reflections or sign flips, causing linear RNNs to collapse to random chance on length-extrapolated parity ($\Z_2$) and cyclic group tracking tasks.
+  \item \textbf{Deterministic Associative Routing Collapse.} Sparse mixture-of-memories architectures \cite{du2025mom} partition associative memory into $J$ slots via a fixed, deterministic linear router $\hat{\bA}_{\text{route}}$. By analogy with the cell-probe lower bound recently established and Lean-verified by Yingchareonthawornchai and Zuzic \cite{yingchareonthawornchai2026dynamic}---proving that no deterministic $O(N)$-space dynamic dictionary can maintain $O(1)$ online insertions and lookups against adaptive key sequences---a static deterministic router induces fixed Voronoi cells on the unit sphere $\Ssp^{r-1}$. Any clustered or adversarial stream of keys targeting one Voronoi cell saturates 1--2 hot slots while leaving the remaining $J-2$ slots idle.
+  \item \textbf{Numerical Fragility at Zero Decay and Hardcoded Lag Shortcuts.} Log-domain cumulative decay formulations ($\exp(\mathrm{cumsum}(\log \balpha))$) suffer singularities when exact resets ($\alpha_{t,c} = 0$) occur, forcing clamping or secondary full-precision sub-chunking. Meanwhile, earlier dual-mode associative designs relied on single-token successor binding (\texttt{write\_lag=1}), which artificially favors 1-token key--value retrieval while impairing multi-token copy and induction.
+  \item \textbf{Inference Launch Overhead and Ecosystem Fragmentation.} Small-batch autoregressive decoding in PyTorch is heavily bottlenecked by Python kernel-launch overhead and redundant FP32-to-FP16 weight casts under AMP, while edge CPU deployment lacks zero-dependency, UB-free quantized runtimes supporting hybrid Delta-Rule + Attention models and exact episodic dictionaries.
+\end{enumerate}
+
+In this technical report from \textbf{Manus Labs}, we introduce the complete \textbf{SHRF} and \textbf{SHRF-Omega v3} algorithmic and systems framework, addressing every one of these four bottlenecks within a single cohesive, rigorously tested open-source codebase.
+
+\subsection*{Summary of Contributions}
+\begin{itemize}[leftmargin=15pt, itemsep=2.5pt, topsep=2pt]
+  \item \textbf{Dual-Mode Householder Delta-Rule (\texttt{SHRFDeltaLayer} / \texttt{omega\_v3}):} We unify multi-timescale semantic KDA heads with sparse top-$k$ key-routed associative slots under extended Householder step rates $\beta_t \in (0, 2]$ (\texttt{beta\_scale=2.0}), causal pre-update surprise gating (\texttt{prior\_surprise=True}, \texttt{write\_lag=0}), depthwise causal short convolutions, RoPE, and per-head RMSNorm with sigmoid output gating. On parameter-matched ablations, \texttt{omega\_v3} lifts $2\times$ length-extrapolated Mod-2 parity from $52.2\%$ to \textbf{99.8\%} and Copy-6 rollout accuracy from $19.7\%$ to \textbf{67.7\%}.
+  \item \textbf{Zero-Decay-Safe Chunkwise WY \& Broadcasted Associative WY CUDA Kernels:} We derive and prove an exact chunkwise WY algorithm using explicit prefix/suffix multiplicative decay products ($\bD, \bE, \bP$), eliminating $\log/\exp$ clamping (exact at $\alpha_{t,c} = 0$), recovering pre-update surprise $\hat{\bV}_{\text{prior}}$ in a single pass, and skipping inactive associative slots via warp-level \texttt{\_\_ballot\_sync} masks. At $T{=}32{,}768$ (FP16-AMP, GTX~1650), \texttt{omega\_v2} and \texttt{omega\_v3} run \textbf{18.7$\times$} and \textbf{9.6$\times$} faster than GQA, while \texttt{omega\_r64\_q64} cuts peak VRAM by \textbf{3.61$\times$} ($4{,}256 \to 1{,}177$\,MiB) over the unoptimized baseline.
+  \item \textbf{Operationalizing Dynamic Dictionary Randomness (\texttt{arXiv:2612.15100}):} We carefully distinguish continuous neural routing from exact discrete dictionaries and apply keyed randomness to both: (i)~\emph{per-stream salted 3-round overlapping Walsh--Hadamard SORF routing} (\texttt{randomized\_routing}) and \emph{2-table Power-of-Two-Choices routing} (\texttt{dual\_hash\_routing}) in \texttt{SHRFDeltaLayer}---bit-exact across Python/CUDA and Rust---lifting adversarial clustered-key recall from $42.4$--$46.9\%$ to \textbf{87.7--94.7\%} at ${\sim}0\%$ latency overhead; and (ii)~an OS-CSPRNG keyed \emph{SipHash-1-3 Robin-Hood} \texttt{EpisodicStore} in Rust delivering \textbf{10.04M ops/s} ($6.44\times$ faster, $342\times$ shorter probes than FNV-1a under collisions).
+  \item \textbf{Hybrid-v3, End-to-End Packed \texttt{reset\_mask}, and Static-Cache CUDA Graphs:} We compose a 3:1 \texttt{hybrid\_v3} schedule achieving the lowest held-out Python code PPL ($5.12$ vs.\ $6.63$ for GQA) and highest exact Copy-6 EM ($29.7\%$), enforce $\le 10^{-6}$ cross-document isolation across every layer type via \texttt{reset\_mask}, eliminate AMP weight-recast overhead inside static-cache CUDA Graphs ($432.5$\,tok/s $B{=}1$, $1{,}492.9$\,tok/s $B{=}4$, $100\%$ exact match), and deliver a zero-dependency native Rust ecosystem (\texttt{shrf-core}, \texttt{Q4\_0}/\texttt{Q8\_0} AVX2+FMA up to $1{,}265$\,tok/s, native ByteLevel BPE, \texttt{shrf-cli}, OpenAI SSE \texttt{shrf-serve}, and \texttt{shrf-bench}).
+\end{itemize}

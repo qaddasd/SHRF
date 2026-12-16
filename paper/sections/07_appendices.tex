@@ -1,0 +1,348 @@
+% ============================================================================
+% APPENDICES A--D (Matching Kimi Linear Technical Report Depth)
+% ============================================================================
+\section{Complete Mathematical Proofs}
+\label{app:proofs}
+
+\subsection{Inductive Derivation of Zero-Decay-Safe Chunkwise WY Parallelization}
+
+Recall from Eq.~\eqref{eq:householder_delta} that within a chunk of length $C$ starting from entry state $\bS_0 \in \R^{r \times q}$, for each local step $i \in \{0, \dots, C-1\}$:
+\begin{equation}
+  \bS_{i+1} = \bigl(\bI - \beta_i \bk_i \bk_i^\top\bigr)\kred{\Diag(\balpha_i)}\bS_i + \beta_i \bk_i \bv_i^\top
+            = \kred{\Diag(\balpha_i)}\bS_i + \bk_i \bw_i^\top,
+  \label{eq:app_step}
+\end{equation}
+where $\bw_i := \beta_i\bigl(\bv_i - \bS_i^\top(\kred{\balpha_i} \odot \bk_i)\bigr) \in \R^q$. Unrolling Eq.~\eqref{eq:app_step} yields the linear decomposition $\bS_r = \bP_r \bS_0 + \bH_r$ for every prefix $r \in \{1, \dots, C\}$, where:
+\begin{equation}
+  \bP_r := \prod_{m=r-1}^{0}\Bigl[\bigl(\bI - \beta_m \bk_m \bk_m^\top\bigr)\kred{\Diag(\balpha_m)}\Bigr],
+  \qquad
+  \bH_r := \sum_{j=0}^{r-1}\left(\prod_{m=r-1}^{j+1}\bigl(\bI - \beta_m \bk_m \bk_m^\top\bigr)\kred{\Diag(\balpha_m)}\right)\beta_j \bk_j \bv_j^\top.
+\end{equation}
+Recall the direct multiplicative products $D_{i,c} = \prod_{m=0}^{i}\alpha_{m,c}$, $\gamma_c^{j \to i} = \prod_{m=j+1}^{i}\alpha_{m,c}$ ($i \ge j$), and $E_{i,c} = \gamma_c^{i \to C-1}$.
+
+\begin{proposition}[Exact WY Factorization of the Transition Product $\bP_r$]
+\label{prop:wy_p}
+For every $r \in \{1, \dots, C\}$ and arbitrary $\balpha_m \in [0, 1]^r$ (including $\alpha_{m,c} = 0$), the cumulative transition matrix admits the exact representation
+\begin{equation}
+  \bP_r = \kred{\Diag(\bD_{r-1})} - \sum_{j=0}^{r-1}\kred{\Diag(\bm{\gamma}^{j \to r-1})}\,\bk_j \tilde{\bw}_j^\top,
+  \label{eq:prop_p}
+\end{equation}
+where $\tilde{\bw}_i \in \R^r$ satisfies the lower-triangular recurrence
+\begin{equation}
+  \tilde{\bw}_i = \beta_i\left(\kred{\bD_i} \odot \bk_i - \sum_{j=0}^{i-1} K_{i,j}\,\tilde{\bw}_j\right),
+  \qquad
+  K_{i,j} = \bigl\langle \bk_i,\; \bk_j \odot \kred{\bm{\gamma}^{j \to i}} \bigr\rangle \;\; (i > j).
+  \label{eq:prop_wtilde}
+\end{equation}
+\end{proposition}
+\begin{proof}
+We proceed by induction on $r$.
+\emph{Base case ($r{=}1$):} $\bP_1 = (\bI - \beta_0 \bk_0 \bk_0^\top)\Diag(\balpha_0) = \Diag(\bD_0) - \bk_0(\beta_0(\bD_0 \odot \bk_0))^\top = \Diag(\bD_0) - \Diag(\bm{\gamma}^{0\to 0})\bk_0 \tilde{\bw}_0^\top$, since $\bD_0 = \balpha_0$ and $\bm{\gamma}^{0\to 0} = \bm{1}$.
+\emph{Inductive step:} Assume Eq.~\eqref{eq:prop_p} holds for $r{-}1$. Using $\Diag(\balpha_{r-1})\Diag(\bD_{r-2}) = \Diag(\bD_{r-1})$ and $\Diag(\balpha_{r-1})\Diag(\bm{\gamma}^{j \to r-2}) = \Diag(\bm{\gamma}^{j \to r-1})$ (exact even when $\alpha_{r-1,c} = 0$):
+\begin{align*}
+  \bP_r &= \bigl(\bI - \beta_{r-1}\bk_{r-1}\bk_{r-1}^\top\bigr)\kred{\Diag(\balpha_{r-1})}\bP_{r-1} \\
+        &= \bigl(\bI - \beta_{r-1}\bk_{r-1}\bk_{r-1}^\top\bigr)\left(\kred{\Diag(\bD_{r-1})} - \sum_{j=0}^{r-2}\kred{\Diag(\bm{\gamma}^{j \to r-1})}\bk_j \tilde{\bw}_j^\top\right) \\
+        &= \kred{\Diag(\bD_{r-1})} - \sum_{j=0}^{r-2}\kred{\Diag(\bm{\gamma}^{j \to r-1})}\bk_j \tilde{\bw}_j^\top
+           - \bk_{r-1}\underbrace{\beta_{r-1}\!\left(\kred{\bD_{r-1}} \odot \bk_{r-1} - \sum_{j=0}^{r-2}\bigl(\bk_{r-1}^\top\kred{\Diag(\bm{\gamma}^{j \to r-1})}\bk_j\bigr)\tilde{\bw}_j\right)^\top}_{\tilde{\bw}_{r-1}^\top} \\
+        &= \kred{\Diag(\bD_{r-1})} - \sum_{j=0}^{r-1}\kred{\Diag(\bm{\gamma}^{j \to r-1})}\bk_j \tilde{\bw}_j^\top. \qedhere
+\end{align*}
+\end{proof}
+
+\begin{proposition}[Exact WY Factorization of $\bH_r$, Decoupled Solve, and Single-Pass Prior Surprise]
+\label{prop:wy_h}
+For every $r \in \{1, \dots, C\}$,
+\begin{equation}
+  \bH_r = \sum_{j=0}^{r-1}\kred{\Diag(\bm{\gamma}^{j \to r-1})}\bk_j \tilde{\bu}_j^\top,
+  \qquad
+  \tilde{\bu}_i = \beta_i\left(\bv_i - \sum_{j=0}^{i-1} K_{i,j}\,\tilde{\bu}_j\right).
+  \label{eq:prop_h}
+\end{equation}
+Stacking $\tilde{\bW} = [\tilde{\bw}_0, \dots, \tilde{\bw}_{C-1}]^\top \in \R^{C \times r}$ and $\tilde{\bU} = [\tilde{\bu}_0, \dots, \tilde{\bu}_{C-1}]^\top \in \R^{C \times q}$, the exact chunk updates, outputs, pre-update prior predictions, and chunk-exit state satisfy Eqs.~\eqref{eq:wy_solve}--\eqref{eq:wy_outputs} without division by any decay factor.
+\end{proposition}
+\begin{proof}
+Induction on $\bH_r = (\bI - \beta_{r-1}\bk_{r-1}\bk_{r-1}^\top)\Diag(\balpha_{r-1})\bH_{r-1} + \beta_{r-1}\bk_{r-1}\bv_{r-1}^\top$ mirrors Proposition~\ref{prop:wy_p}:
+\begin{align*}
+  \bH_r &= \sum_{j=0}^{r-2}\kred{\Diag(\bm{\gamma}^{j \to r-1})}\bk_j \tilde{\bu}_j^\top
+           + \bk_{r-1}\underbrace{\beta_{r-1}\!\left(\bv_{r-1} - \sum_{j=0}^{r-2}K_{r-1,j}\tilde{\bu}_j\right)^\top}_{\tilde{\bu}_{r-1}^\top}
+         = \sum_{j=0}^{r-1}\kred{\Diag(\bm{\gamma}^{j \to r-1})}\bk_j \tilde{\bu}_j^\top.
+\end{align*}
+Moving the sums in Eqs.~\eqref{eq:prop_wtilde} and \eqref{eq:prop_h} to the left-hand side immediately yields the unit lower-triangular system $(\bI_C + \Diag(\bbeta)\bK)[\tilde{\bU}\;\tilde{\bW}] = [\Diag(\bbeta)\bV\;\Diag(\bbeta)(\bK_{\text{raw}}\odot\bD)]$. Setting $\bw_i := \tilde{\bu}_i - \bS_0^\top\tilde{\bw}_i$ (row form $\bW = \tilde{\bU} - \tilde{\bW}\bS_0$) gives $\bS_r = \bP_r\bS_0 + \bH_r = \Diag(\bD_{r-1})\bS_0 + \sum_{j=0}^{r-1}\Diag(\bm{\gamma}^{j\to r-1})\bk_j\bw_j^\top$. Taking inner products with $\bq_i$ at $r{=}i{+}1$ yields $\by_i = \bS_{i+1}^\top\bq_i = (\bD_i \odot \bq_i)^\top\bS_0 + \sum_{j=0}^{i}Q_{i,j}\bw_j$; taking inner products of $\Diag(\balpha_i)\bS_i$ with $\bk_i$ yields $\hat{\bv}_{i|i-1} = (\bD_i \odot \bk_i)^\top\bS_0 + \sum_{j=0}^{i-1}K_{i,j}\bw_j$ (since $K_{i,i}{=}0$); and setting $r{=}C$ yields $\bS_C = \Diag(\bP)\bS_0 + (\bK_{\text{raw}}\odot\bE)^\top\bW$.
+\end{proof}
+
+\subsection{Orthogonality of 3-Round Overlapping-WHT SORF and Spectral Bounds}
+
+\begin{proposition}[Exact Orthogonality and Consistency of 3-Round Overlapping-WHT SORF]
+\label{prop:sorf}
+For any integer $r \ge 1$ and any 64-bit salt $s_b \in \Z_{2^{64}}$, the operator $\bQ_{a,t}(s_b) = \prod_{m=0}^{2}(\bD_{a,t}^{(m)}\bW_r)$ defined in Eq.~\eqref{eq:sorf} satisfies $\bQ_{a,t}(s_b)^\top \bQ_{a,t}(s_b) = \bI_r$. Consequently, for unit anchors $\hat{\ba}_{a,j}$ rotated to $\hat{\ba}_{b,a,j}^{\text{eff}} = \bQ_{a,t}(s_b)^\top \hat{\ba}_{a,j}$:
+(1)~$\|\hat{\ba}_{b,a,j}^{\text{eff}}\|_2 = 1$;
+(2)~matching write/read keys $\bq = \bk$ produce identical routing logits $\ell_{b,j}(\bq) = \ell_{b,j}(\bk)$; and
+(3)~for any pair of distinct keys $\bk_1, \bk_2$, the rotated Voronoi partition is randomized across independent salts $s_b$.
+\end{proposition}
+\begin{proof}
+Each Rademacher diagonal $\bD_{a,t}^{(m)}$ has entries in $\{-1, +1\}$, so $(\bD_{a,t}^{(m)})^\top \bD_{a,t}^{(m)} = \bI_r$. The normalized Walsh--Hadamard matrix $\bH_p = p^{-1/2}\tilde{\bH}_p$ ($p = 2^{\lfloor\log_2 r\rfloor}$) satisfies $\bH_p^\top \bH_p = \bI_p$. When $p{=}r$, $\bW_r = \bH_r \in O(r)$. When $p < r$, both block-diagonal factors $\bI_{r-p} \oplus \bH_p$ and $\bH_p \oplus \bI_{r-p}$ belong to $O(r)$, and their product covers every coordinate $\{0, \dots, r-1\}$ since $2p > r$; because $O(r)$ is a group under multiplication, $\bW_r \in O(r)$ and $\bQ_{a,t}(s_b) \in O(r)$. Norm preservation and query--key equality follow directly from $\langle \bq, \bQ^\top \hat{\ba}_j\rangle = \langle \bk, \bQ^\top \hat{\ba}_j\rangle$ whenever $\bq = \bk$.
+\end{proof}
+
+\begin{proposition}[Householder Spectral Stability and $\Z_2$ Parity Construction]
+\label{prop:spectral}
+Let $\|\bk_t\|_2 = 1$ and $\balpha_t \in [0, 1]^r$. For every $\beta_t \in [0, 2]$, the transition operator $\bT_t = (\bI - \beta_t \bk_t \bk_t^\top)\Diag(\balpha_t)$ satisfies $\|\bT_t\|_2 \le 1$. Moreover, with $r \ge 1$, $\balpha_t = \bm{1}$, $\bk_t = \bm{e}_1$, $\bv_t = \bm{0}$, initial state $\bS_0 = \bm{e}_1 \bm{e}_1^\top$, and $\beta_t = 2 x_t$ for binary inputs $x_t \in \{0, 1\}$, the state evolves as $\bS_t = (-1)^{\sum_{s=1}^t x_s}\bm{e}_1\bm{e}_1^\top$, solving $\Z_2$ parity exactly for arbitrary length $T$.
+\end{proposition}
+\begin{proof}
+Since $\bH(\bk_t, \beta_t) = \bI - \beta_t \bk_t\bk_t^\top$ is symmetric with spectrum $\{1, \dots, 1, 1-\beta_t\}$, $\|\bH(\bk_t, \beta_t)\|_2 = \max(1, |1-\beta_t|) = 1$ for $\beta_t \in [0, 2]$. By sub-multiplicativity, $\|\bT_t\|_2 \le \|\bH(\bk_t, \beta_t)\|_2 \|\Diag(\balpha_t)\|_2 \le 1 \cdot \max_c \alpha_{t,c} \le 1$. For the parity construction, $x_t = 0 \implies \bT_t = \bI$ (state unchanged) and $x_t = 1 \implies \bT_t \bm{e}_1 = (1 - 2)\bm{e}_1 = -\bm{e}_1$ (exact sign flip).
+\end{proof}
+
+\begin{proposition}[Packed Document Isolation Invariance]
+\label{prop:reset_mask}
+For any packed sequence $X = [D_1 \Vert D_2]$ with \texttt{reset\_mask} marking the start of $D_2$, every supported SHRF block (\texttt{omega}, \texttt{gqa}, \texttt{swa}, \texttt{local}, \texttt{gated\_local}, \texttt{hybrid\_v3}) and \texttt{SHRFForCausalLM} satisfies $\mathrm{SHRF}(X, \texttt{reset\_mask})|_{D_2} = \mathrm{SHRF}(D_2)$ and $\nabla_{D_1}\mathcal{L}_{D_2} = \bm{0}$.
+\end{proposition}
+\begin{proof}
+At the first index $t_0$ of $D_2$, \texttt{SHRFDeltaLayer} splits the scan span and sets $(\bS, \bk_{\text{prev}}, \text{count}, \text{conv\_state}) \leftarrow \bm{0}$, eliminating any functional path from $t < t_0$ to $t \ge t_0$; \texttt{AttentionLayer} assigns $d_{t} > d_{s}$ for all $t \ge t_0 > s$ and masks all pairs with $d_t \neq d_s$ while resetting RoPE positions to $t - t_0$; \texttt{LocalLayer} zeros all lags crossing $t_0$; \texttt{EpisodicBridge} masks cross-\texttt{doc\_id} keys; and CE loss sets target $t_0 - 1 \mapsto t_0$ to \texttt{ignore\_index=-100}. Therefore both outputs and reverse-mode adjoints on $D_2$ depend solely on $D_2$.
+\end{proof}
+
+% ============================================================================
+% APPENDIX B: COMPLETE PSEUDOCODE LISTINGS
+% ============================================================================
+\section{Complete Pseudocode Listings}
+\label{app:pseudocode}
+
+\begin{lstlisting}[style=shrfpy, caption={Zero-decay-safe chunkwise WY forward pass with single-pass causal pre-update surprise (\texttt{shrf/delta.py}, \texttt{shrf/\_cuda\_ops.py}).}, label={lst:wy_full}]
+def shrf_delta_scan_wy(q, k, v, alpha, beta, S0, C=32, return_pred=True):
+    # q, k, alpha: [B, H, T, R];  v: [B, H, T, Q];  beta: [B, H, T];  S0: [B, H, R, Q]
+    B, H, T, R = k.shape
+    Q = v.shape[-1]
+    N = T // C
+    # Reshape into chunks [B, H, N, C, ...] in FP32 accumulators (zero log/exp clamping)
+    qc, kc, vc, ac = [x.float().view(B, H, N, C, -1) for x in (q, k, v, alpha)]
+    bc = beta.float().view(B, H, N, C)
+
+    # 1. Exact direct multiplicative prefix D, suffix E, and chunk decay P (safe at alpha == 0)
+    D = torch.cumprod(ac, dim=3)                                    # D[i] = prod_{m=0..i} a[m]
+    E = torch.ones_like(ac)
+    for i in range(C - 2, -1, -1):
+        E[:, :, :, i] = E[:, :, :, i + 1] * ac[:, :, :, i + 1]     # E[i] = prod_{m=i+1..C-1} a[m]
+    P = D[:, :, :, -1]                                              # [B, H, N, R]
+
+    # 2. Intra-chunk strictly lower-tri K and lower-tri Q via exact sub-block products
+    K = torch.zeros(B, H, N, C, C, device=k.device, dtype=torch.float32)
+    Q_m = torch.zeros_like(K)
+    for j in range(C):
+        prod = torch.ones(B, H, N, R, device=k.device, dtype=torch.float32)
+        Q_m[:, :, :, j, j] = (qc[:, :, :, j] * kc[:, :, :, j]).sum(-1)
+        for i in range(j + 1, C):
+            prod = prod * ac[:, :, :, i]                            # gamma^{j -> i}
+            kj_dec = kc[:, :, :, j] * prod
+            K[:, :, :, i, j]   = (kc[:, :, :, i] * kj_dec).sum(-1)
+            Q_m[:, :, :, i, j] = (qc[:, :, :, i] * kj_dec).sum(-1)
+
+    # 3. Decoupled unit lower-triangular solve: (I + diag(beta) K) [U_t, W_t] = [b*V, b*(K*D)]
+    L = torch.eye(C, device=k.device) + bc.unsqueeze(-1) * K        # Unit lower triangular
+    rhs_u = bc.unsqueeze(-1) * vc
+    rhs_w = bc.unsqueeze(-1) * (kc * D)
+    U_t = torch.linalg.solve_triangular(L, rhs_u, upper=False, unitriangular=True)
+    W_t = torch.linalg.solve_triangular(L, rhs_w, upper=False, unitriangular=True)
+
+    # 4. Inter-chunk state carry + output + single-pass pre-update prior prediction
+    S = S0.float().clone()
+    Y = torch.empty_like(vc)
+    Pred = torch.empty_like(vc) if return_pred else None
+    for n in range(N):
+        W = U_t[:, :, n] - W_t[:, :, n] @ S                         # [B, H, C, Q]
+        Y[:, :, n] = (qc[:, :, n] * D[:, :, n]) @ S + Q_m[:, :, n] @ W
+        if return_pred:
+            Pred[:, :, n] = (kc[:, :, n] * D[:, :, n]) @ S + K[:, :, n] @ W
+        S = P[:, :, n].unsqueeze(-1) * S + (kc[:, :, n] * E[:, :, n]).transpose(-1, -2) @ W
+    return Y.view(B, H, T, Q), (Pred.view(B, H, T, Q) if return_pred else None), S
+\end{lstlisting}
+
+\begin{lstlisting}[style=shrfpy, caption={Bit-exact 3-round overlapping-WHT SORF orthogonal operator and 2-table dual-hash routing (shared specification across Python, CUDA \texttt{delta\_salted\_route\_fwd}, and Rust \texttt{omega.rs}).}, label={lst:sorf}]
+def mix32(x: int) -> int:
+    x = ((x ^ (x >> 16)) * 0x045D9F3B) & 0xFFFFFFFF
+    x = ((x ^ (x >> 16)) * 0x045D9F3B) & 0xFFFFFFFF
+    return (x ^ (x >> 16)) & 0xFFFFFFFF
+
+def fwht_norm_inplace(v):
+    # Normalized Walsh-Hadamard transform on power-of-2 length p
+    p = len(v)
+    stride = 1
+    while stride < p:
+        for base in range(0, p, 2 * stride):
+            for j in range(stride):
+                a, b = v[base + j], v[base + stride + j]
+                v[base + j], v[base + stride + j] = a + b, a - b
+        stride <<= 1
+    v *= (p ** -0.5)
+
+def apply_sorf_3round(a_route_unit, salt_u64, head_a, table_t):
+    r = a_route_unit.shape[-1]
+    p = 1 << (r.bit_length() - 1)                                   # Largest power of 2 <= r
+    lo, hi = salt_u64 & 0xFFFFFFFF, (salt_u64 >> 32) & 0xFFFFFFFF
+    v = a_route_unit.clone()                                        # [J_t, r], unit-norm rows
+    for m in range(3):
+        for i in range(r):
+            idx = (((head_a * 2 + table_t) * 3 + m) * r + i) & 0xFFFFFFFF
+            tag = (idx * 0x09E3779B + 0x7F4A7C15) & 0xFFFFFFFF
+            h = mix32(mix32(lo ^ tag) ^ hi)
+            v[..., i] *= (1.0 if (h & 1) == 0 else -1.0)
+        if p > 1:
+            if p == r:
+                fwht_norm_inplace(v)                                # Exact power-of-two FWHT
+            else:
+                fwht_norm_inplace(v[..., :p])                       # Overlapping prefix block
+                fwht_norm_inplace(v[..., r - p:])                   # Overlapping suffix block
+    return v                                                        # Orthogonal Q^T Q == I_r
+\end{lstlisting}
+
+\begin{lstlisting}[style=shrfpy, caption={Static-cache CUDA Graph decode runner with pre-cast pinned AMP weights and zero-leak capture stream (\texttt{shrf/hf.py}).}, label={lst:cudagraph}]
+class CUDAGraphDecodeRunner:
+    def __init__(self, model, B, max_len, amp_dtype):
+        self.stamp = model._model_param_stamp()                     # Invalidate on weight edit
+        self.stream = _get_shared_capture_stream(model.device)      # Prevents 8.125 MiB/graph leak
+        # Pre-warm RoPE tables & pin FP16/BF16 weight views so replay performs 0 weight casts
+        for mod in model.modules():
+            if hasattr(mod, "prewarm_cache"): mod.prewarm_cache(max_len, model.device)
+        with pinned_amp_weights(model, amp_dtype):                  # Restored in finally:
+            self.static_tok = torch.zeros((B, 1), dtype=torch.long, device=model.device)
+            self.static_pos = torch.zeros((B, 1), dtype=torch.long, device=model.device)
+            self.static_cache = allocate_static_cache(model, B, max_len, amp_dtype)
+            # Warmup on shared capture stream, then capture strictly in-place graph
+            with torch.cuda.stream(self.stream), torch.amp.autocast("cuda", enabled=False):
+                for _ in range(3):
+                    self.static_logits = model.step_inplace(
+                        self.static_tok, self.static_pos, self.static_cache)
+                self.graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self.graph, stream=self.stream):
+                    self.static_logits = model.step_inplace(
+                        self.static_tok, self.static_pos, self.static_cache)
+\end{lstlisting}
+
+\begin{lstlisting}[style=shrfrust, caption={Keyed SipHash-1-3 Robin-Hood \texttt{EpisodicStore} with backward-shift deletion and AVX2+FMA SIMD recall (\texttt{rust/shrf-core/src/episodic.rs}).}, label={lst:rust_episodic}]
+// Zero-external-dependency keyed SipHash-1-3 dynamic dictionary (arXiv:2612.15100)
+pub struct EpisodicStore {
+    k0: u64, k1: u64,                    // Per-instance 128-bit OS-CSPRNG SipHash key
+    buckets: Vec<Option<Slot>>,          // Robin-Hood open addressing (zero tombstones)
+    capacity: usize,                     // Bounded distinct-key FIFO capacity
+    fifo_head: Option<usize>,            // O(1) intrusive doubly-linked FIFO eviction list
+    fifo_tail: Option<usize>,
+}
+
+impl EpisodicStore {
+    #[inline]
+    fn hash_key(&self, dtype_tag: u8, shape: &[usize], raw: &[u8]) -> u64 {
+        siphash13_keyed(self.k0, self.k1, dtype_tag, shape, raw)
+    }
+
+    pub fn lookup_exact(&self, key: &ExactKey) -> Option<&Entry> {
+        let mask = self.buckets.len() - 1;
+        let mut idx = (self.hash_key(key.dtype, &key.shape, &key.bytes) as usize) & mask;
+        let mut dist = 0usize;
+        while let Some(slot) = &self.buckets[idx] {
+            if slot.probe_dist < dist { return None; }  // Robin-Hood early termination
+            if slot.key == *key { return Some(&slot.entry); }
+            idx = (idx + 1) & mask;
+            dist += 1;
+        }
+        None
+    }
+}
+\end{lstlisting}
+
+% ============================================================================
+% APPENDIX C: CLASSIC SHRF COMPLETE FORMULATION
+% ============================================================================
+\section{Classic SHRF (\texttt{SHRFLayer}) Complete Formulation}
+\label{app:classic_shrf}
+
+For completeness, we document the exact equations of Classic SHRF (\texttt{shrf/layer.py}, \texttt{rust/shrf-core/src/lib.rs}), which remains supported as layer type \texttt{"shrf"} inside \texttt{SHRFDecoder}:
+
+\paragraph{Heap Geometry and Beam Routing.}
+Each of $E$ trees is a 1-indexed complete binary heap of depth $D$ ($2^{D+1}$ slots). Projected keys $\bm{z}_{t,e} = \tanh(\bW_e \bx_t) \in \R^r$ route down internal nodes $u$ with learned direction $\ba_u \in \R^r$ and threshold $b_u \in \R$ via $p_u(\bm{z}) = \sigma((\ba_u^\top \bm{z} - b_u)/\tau)$. Starting from root mass $1$, each retained node spawns left/right children with masses $\pi_{\text{parent}}(1 - p_u)$ and $\pi_{\text{parent}} p_u$; at each depth, the top-$B$ nodes are retained using a left-first stable tie-break, absorbing pruned mass at its deepest retained ancestor.
+
+\paragraph{Additive Moments, Affine Ridge Read, and RFF Residual Sketch.}
+Each node accumulates mass $n$, shifted key sum $\bA \in \R^r$, value sum $\bb \in \R^q$, Gram matrix $\bm{G} \in \R^{r \times r}$, cross-moment $\bm{C} \in \R^{r \times q}$, and squared value norm sum $F \in \R$ weighted by $w = g_t \pi_u$ (where $g_t = \sigma(\bw_g^\top \bx_t + b_g)^p$). Writing centered moments $\bS = \bm{G} - \bA\bA^\top/n$, $\bU = \bm{C} - \bA\bb^\top/n$, and $V = F - \bb^\top\bb/n$, the FP64 affine ridge prediction and residual variance are:
+\begin{equation}
+  \bM = (\bS + \rho\bI)^{-1}\bU, \qquad
+  f_u(\bk) = \bv_0 + \bnu + (\bk - \bmu)^\top \bM, \qquad
+  \hat{\sigma}_u^2 = \frac{\max\bigl(0,\, V - \tr(\bM^\top\bU) - \rho\|\bM\|_F^2\bigr)}{n q}.
+\end{equation}
+Retained leaves optionally augment $f_u$ with a Schur-complement random Fourier feature correction $c_u(\bm{z}) = [\bm{\phi}(\bm{z}) - \bmu_\phi - \bm{J}^\top \bA_0^{-1}(\bm{z}-\bmu)]^\top \bH$ over $\phi_j(\bm{z}) = \sqrt{2/m}\cos(\bm{\omega}_j^\top \bm{z} + \beta_j)$ \cite{rahimi2007rff}, where $\bA_0 = \bS + \rho\bI$ and $\bH = (\bm{K} + \rho_\phi\bI - \bm{J}^\top \bA_0^{-1}\bm{J})^{-1}(\bU_\phi - \bm{J}^\top\bM)$.
+
+\paragraph{Hierarchical Empirical-Bayes Shrinkage and Cold-Tape Consolidation.}
+Child and parent predictions combine recursively from root to retained leaves:
+\begin{equation}
+  s^2 = \frac{\|\bnu_u - \bnu_p\|_2^2}{q} + 10^{-3}\hat{\sigma}_p^2 + 10^{-5}, \quad
+  \kappa = \clip\!\left(\frac{\hat{\sigma}_u^2}{s^2},\, \kappa_{\min},\, \kappa_{\max}\right), \quad
+  \lambda = \frac{n}{n + \kappa}, \quad
+  \bP_u = \bP_p + \lambda(f_u + c_u - \bP_p).
+\end{equation}
+The tree output is the telescoping sum $\hat{\by}_e = \bP_{\text{root}} + \sum_{u \neq \text{root}} \pi_u(\bP_u - \bP_{\text{parent}(u)})$. Optional consolidation ranks leaves by decayed residual sum of squares and replays admitted leaves from the SQLite \texttt{IDTape} cold archive (\texttt{shrf/tape.py}).
+
+% ============================================================================
+% APPENDIX D: RUST ABI, QUANTIZATION FORMATS & REPRODUCIBILITY
+% ============================================================================
+\section{Native Rust C ABI, Quantization Formats, and Reproducibility}
+\label{app:rust_spec}
+
+\subsection{Zero-Dependency Rust Crate Layout and C ABI v1/v2}
+
+Table~\ref{tab:rust_abi} summarizes the exported C ABI surfaces of \texttt{rust/shrf-core/} (all zero-external-dep \texttt{std} Rust, 512\,MiB allocation ceiling, checked arithmetic, and disjoint-buffer guards).
+
+\begin{table}[htbp]
+\centering
+\caption{Zero-dependency \texttt{shrf-core} C ABI surfaces, quantization layouts, and standalone native binaries.}
+\label{tab:rust_abi}
+\setlength{\tabcolsep}{4.5pt}
+\scriptsize
+\begin{tabular}{lll}
+\toprule
+\textbf{Module / Binary} & \textbf{Key Symbols / Formats} & \textbf{Capabilities} \\
+\midrule
+\texttt{lib.rs} (ABI v5) & \texttt{shrf\_abi\_version} $\to 5$, \texttt{shrf\_step\_*} & Classic SHRF FP64 tree decoder \\
+\texttt{omega.rs} (ABI v1/v2) & \texttt{shrf\_omega\_new\_v2}, \texttt{shrf\_omega\_set\_route\_salts} & Omega-v2/v3, $\beta{\in}(0,2]$, \texttt{prior\_surprise}, SORF \\
+\texttt{engine.rs} (ABI v1/v2) & \texttt{shrf\_engine\_add\_omega\_block\_v2}, \texttt{shrf\_engine\_generate} & Hybrid decoder, tiled prefill, PonderNet, MoE \\
+\texttt{quant.rs} & \texttt{Q8\_0} (32 $\times$ \texttt{i8} + \texttt{f32}), \texttt{Q4\_0} (16B nibbles + \texttt{f32}) & 2-row AVX2+FMA decode, $2{\times}4$ tiled GEMM \\
+\texttt{episodic.rs} & \texttt{shrf\_episodic\_create/write/recall\_exact/recall\_approx} & Keyed SipHash-1-3 Robin-Hood + AVX2 recall \\
+\texttt{tokenizer.rs} & \texttt{shrf\_tokenizer\_from\_json/encode/decode} & Zero-dep HF \texttt{tokenizer.json} ByteLevel BPE \\
+\texttt{shrf-cli} & \texttt{-{}-model-dir}, \texttt{-{}-tokenizer}, \texttt{-{}-prompt}, \texttt{-{}-quant f32|q8|q4} & Pure-Rust UTF-8 streaming generation \\
+\texttt{shrf-serve} & \texttt{/health}, \texttt{/v1/models}, \texttt{/v1/completions}, \texttt{/v1/chat/completions} & Zero-dep HTTP/1.1 + SSE OpenAI server \\
+\texttt{shrf-bench} & \texttt{-{}-layers}, \texttt{-{}-d-model}, \texttt{-{}-vocab}, \texttt{-{}-steps}, \texttt{-{}-prefill}, \texttt{-{}-json} & CPU decode/prefill/collision/SIMD suite \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Experimental Hyperparameters and Exact Reproduction Commands}
+
+Table~\ref{tab:hparams} records the exact hyperparameters used in Section~\ref{sec:experiments}. All results in this report can be reproduced directly from commit \texttt{bdc8aaa} on \url{https://github.com/qaddasd/SHRF}:
+
+\begin{table}[htbp]
+\centering
+\caption{Exact configuration hyperparameters for the Section~\ref{sec:experiments} benchmarks.}
+\label{tab:hparams}
+\setlength{\tabcolsep}{5pt}
+\scriptsize
+\begin{tabular}{llll}
+\toprule
+\textbf{Benchmark Suite} & \textbf{Architecture Config} & \textbf{Optimization / Precision} & \textbf{Split / Protocol} \\
+\midrule
+Ablations A--D & 4L, $d{=}128$, ${\sim}745\text{k}$ params (FFN-matched) & AdamW, $\text{lr}{=}3.5{\times}10^{-3}$, FP16-AMP & Disjoint hash/file splits, seed 42 \\
+Benchmark E (Collisions) & 1L \texttt{SHRFDeltaLayer}, $J{=}8, k{=}2$ & Black-box router probing, $16{\times}4$ trials & $K{=}3r$ writes + $r$ overwrites \\
+Train Scaling (Table~\ref{tab:train_scaling}) & 1L, $d{=}512, B{=}1, T \in [512, 32768]$ & Fwd+Bwd, FP16-AMP \& FP32 & GTX~1650, CUDA event timing \\
+CUDA Graph Decode & 8L, $d{=}512, V{=}4096$, \texttt{prompt=128} & 64 greedy tok, $B \in \{1, 4\}$ & 30/30 exact match vs.\ eager \\
+Rust \texttt{shrf-bench} & 8L, $d{=}512, V{=}4096$, 48 dec / 64 pref & \texttt{f32}, \texttt{q8\_0}, \texttt{q4\_0} AVX2+FMA & Intel i5-10400F, 6C/12T \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{lstlisting}[style=shrfpy, caption={Exact reproduction commands for verification gates, GPU ablations, and native Rust benchmarks.}]
+# 1. Lint, Rust test/clippy/fmt, and full Python + CUDA + Rust test suite (479 + 37 tests)
+python -m ruff check .
+cargo fmt --manifest-path rust/shrf-core/Cargo.toml -- --check
+cargo clippy --locked --manifest-path rust/shrf-core/Cargo.toml --all-targets -- -D warnings
+cargo test --release --locked --manifest-path rust/shrf-core/Cargo.toml
+cargo build --release --locked --manifest-path rust/shrf-core/Cargo.toml
+SHRF_NATIVE_CI=1 python -m pytest -q --tb=short
+
+# 2. Parameter-matched GPU ablations (Benchmarks A--E including arXiv:2612.15100 collisions)
+python -m experiments.ablation_v3 --device cuda --output results/ablation_v3_run.json
+
+# 3. Native Rust CPU throughput, quantization fidelity, and SipHash-1-3 collision benchmark
+./rust/shrf-core/target/release/shrf-bench --layers 8 --d-model 512 --vocab 4096 --steps 48 --prefill 64
+\end{lstlisting}

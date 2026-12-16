@@ -1,0 +1,60 @@
+% ============================================================================
+% SECTION 2: PRELIMINARY & NOTATION
+% ============================================================================
+\section{Preliminary}
+\label{sec:prelim}
+
+In this section, we establish the mathematical notation used throughout this report, review the online-learning formulation connecting linear attention to gated Delta-Rule recurrences, and briefly position the Classic SHRF regression forest (\texttt{SHRFLayer}) that motivated the dual-mode SHRF-Omega design.
+
+\subsection{Notation and Chunk-Wise Indexing}
+\label{sec:notation}
+
+For a sequence of length $T$ and batch size $B$, let $\bx_t \in \R^d$ denote the $t$-th token hidden representation ($t \in \{0, \dots, T-1\}$). For any memory head or slot with key dimension $r$ (\texttt{r\_key}) and value dimension $q$ (\texttt{d\_value}), we denote column vectors at timestep $t$ by $\bq_t, \bk_t, \balpha_t \in \R^r$ and $\bv_t, \bw_t, \by_t \in \R^q$, scalar write rates by $\beta_t \in \R_+$, and the matrix-valued recurrent memory state by $\bS_t \in \R^{r \times q}$ (with initial state $\bS_{-1} = \bm{0}$ or carried state from a previous stream chunk). We write $\bM$ and $\bM^-$ (or $\Tril$ and $\StrictTril$) for lower-triangular masks with and without the main diagonal, respectively, and $\odot$ for element-wise (Hadamard) multiplication.
+
+\paragraph{Chunk-Wise Partitioning.}
+Partition the sequence into $N = \lceil T / C \rceil$ contiguous chunks of length $C$ (typically $C = 32$ in our CUDA WY kernels, grouped into super-chunks of $512$ tokens for activation checkpointing). Within chunk $n \in \{0, \dots, N-1\}$, local token indices are $i, j \in \{0, \dots, C-1\}$, and row-stacked chunk matrices are denoted $\bQ_{\text{raw}}, \bK_{\text{raw}} \in \R^{C \times r}$ and $\bV, \bW, \bY \in \R^{C \times q}$. The chunk-entry state is $\bS_0 := \bS_{nC - 1}$ and the chunk-exit state is $\bS_C := \bS_{(n+1)C - 1}$.
+
+\paragraph{Explicit Prefix and Suffix Decay Products.}
+Unlike log-domain formulations that compute $\exp(\mathrm{cumsum}(\log \balpha))$ and break at exact resets $\alpha_{m,c} = 0$, we define channel-wise cumulative decays strictly via direct multiplicative products for each key channel $c \in \{0, \dots, r-1\}$:
+\begin{equation}
+  D_{i,c} := \prod_{m=0}^{i} \alpha_{m,c}, \qquad
+  E_{i,c} := \prod_{m=i+1}^{C-1} \alpha_{m,c}, \qquad
+  P_c := D_{C-1,c} = \prod_{m=0}^{C-1} \alpha_{m,c}, \qquad
+  \gamma_c^{j \to i} := \prod_{m=j+1}^{i} \alpha_{m,c} \;\; (i \ge j),
+  \label{eq:decay_products}
+\end{equation}
+with empty products equal to $1$. By construction, $D_{i,c} E_{i,c} = P_c$, and every quantity in Eq.~\eqref{eq:decay_products} remains exact, finite, and smoothly differentiable even when arbitrary subsets of $\alpha_{m,c}$ are identically zero.
+
+\subsection{From Linear Attention to the Gated Delta Rule}
+\label{sec:online_learning}
+
+\paragraph{Linear Attention as Hebbian Fast Weights.}
+Linear attention \cite{katharopoulos2020transformers,schlag2021linear} accumulates rank-1 outer products into a matrix state $\bS_t = \bS_{t-1} + \bk_t \bv_t^\top$, reading $\bo_t = \bS_t^\top \bq_t$. From the test-time training (TTT) perspective \cite{sun2024ttt}, this corresponds to one step of gradient descent on the unbounded correlation loss $\mathcal{L}_t(\bS) = -\langle \bS^\top \bk_t, \bv_t \rangle$, which lacks any erasure criterion and quickly suffers memory saturation over long horizons.
+
+\paragraph{DeltaNet: Online Gradient Descent on Reconstruction Error.}
+DeltaNet \cite{schlag2021linear,yang2024deltanet} replaces Hebbian accumulation with a step of online gradient descent on the squared key--value reconstruction objective $\mathcal{L}_t(\bS) = \frac{1}{2}\|\bS^\top \bk_t - \bv_t\|_2^2$:
+\begin{equation}
+  \bS_t = \bS_{t-1} - \beta_t \nabla_{\bS} \mathcal{L}_t(\bS_{t-1})
+        = \bigl(\bI - \beta_t \bk_t \bk_t^\top\bigr)\bS_{t-1} + \beta_t \bk_t \bv_t^\top.
+  \label{eq:deltanet}
+\end{equation}
+When $\|\bk_t\|_2 = 1$ and $\beta_t = 1$, Eq.~\eqref{eq:deltanet} performs an exact projection overwrite: the old value $\bS_{t-1}^\top \bk_t$ stored along direction $\bk_t$ is erased and replaced by $\bv_t$.
+
+\paragraph{Gated DeltaNet (GDN) and Kimi Delta Attention (KDA).}
+Gated DeltaNet \cite{yang2025gdn} introduces a scalar forget gate $\alpha_t \in [0, 1]$ multiplying $\bS_{t-1}$, while KDA \cite{kimi2025linear} refines forgetting to a fine-grained per-channel diagonal matrix $\kred{\Diag(\balpha_t)} \in [0, 1]^{r \times r}$:
+\begin{equation}
+  \bS_t = \bigl(\bI - \beta_t \bk_t \bk_t^\top\bigr)\,\kred{\Diag(\balpha_t)}\,\bS_{t-1} + \beta_t \bk_t \bv_t^\top,
+  \qquad \beta_t \in (0, 1].
+  \label{eq:kda_base}
+\end{equation}
+Per-channel decay acts as a learned, data-dependent multiplicative positional modulation across feature dimensions while enabling a constrained Diagonal-Plus-Low-Rank (DPLR) factorization that eliminates half the sub-chunk matrix multiplications of general DPLR \cite{kimi2025linear}.
+
+\subsection{Classic SHRF: Shrinkage Heap Regression Forest}
+\label{sec:classic_shrf}
+
+The original SHRF layer (\texttt{SHRFLayer} in \texttt{shrf/layer.py}, fully formalized in Appendix~\ref{app:classic_shrf}) takes a nonparametric routing perspective on $O(1)$-state memory: $E$ fixed binary heaps of depth $D$ route projected keys $\bm{z}_{t,e} = \tanh(\bW_e \bx_t) \in \R^r$ via soft sigmoid beam search (retaining top-$B$ nodes per depth) and store additive sufficient statistics $(n, \bA, \bb, \bm{G}, \bm{C}, F)$ for local affine ridge regression plus optional random Fourier feature (RFF) residual sketches \cite{rahimi2007rff}, combined via hierarchical empirical-Bayes shrinkage.
+
+While Classic SHRF provides strong inductive bias for exact streaming snapshots, transactional rollbacks, and SQLite cold-tape consolidation (\texttt{IDTape}), two practical limitations surfaced under empirical profiling:
+(i)~each visited node requires a small-matrix FP64 Cholesky solve $(S + \rho I)^{-1} U$, which is poorly suited to GPU Tensor Cores; and
+(ii)~purely additive moment accumulation cannot perform instant key--value overwrites without exponential decay.
+\textbf{SHRF-Omega} retains the modular heap/forest intuition---routing sparse keys across specialized memory partitions---while replacing per-node Cholesky solves with a hardware-efficient dual-mode Householder Delta-Rule recurrence.

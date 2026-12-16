@@ -1,0 +1,400 @@
+% ============================================================================
+% SECTION 3: SHRF-OMEGA v3 ALGORITHM
+% ============================================================================
+\section{SHRF-Omega v3: Dual-Mode Householder Delta-Rule and Randomized Associative Memory}
+\label{sec:omega_v3}
+
+We now present the full mathematical formulation of \textbf{SHRF-Omega v3} (\texttt{SHRFDeltaLayer} in \texttt{shrf/delta.py} and \texttt{shrf/\_cuda\_ops.py}). Each layer partitions its $O(1)$ recurrent state across two specialized memory branches:
+\begin{enumerate}[leftmargin=16pt, itemsep=1.5pt, topsep=2pt]
+  \item \textbf{$H_s$ Semantic KDA Heads} (\texttt{sem\_heads}): continuous multi-timescale channel-gated Householder Delta-Rule memory capturing smooth syntactic state, positional decay, and language fluency.
+  \item \textbf{$H_a$ Routed Associative Head Groups $\times\, J$ Slots} (\texttt{assoc\_heads}, \texttt{assoc\_slots}): sparse top-$k$ key-routed persistent memory banks specialized for low-interference long-range key--value storage and exact overwriting.
+\end{enumerate}
+
+Every head or slot stores a fixed-size matrix state $\bS_t^{(h)} \in \R^{r \times q}$ in FP32 (or FP64 when explicitly requested), giving a strictly sequence-length-independent resident state footprint per layer for batch size $B$:
+\begin{equation}
+  \text{Bytes}_{\text{Omega}}(B)
+  = B\Bigl[\bigl(H_s + H_a J\bigr) r q + H_a r\Bigr] b_{\text{acc}}
+  + 2 B H_s r (k_{\text{conv}} - 1) b_{\text{wt}}
+  + 8B,
+  \label{eq:omega_state_bytes}
+\end{equation}
+where $b_{\text{acc}} \in \{4, 8\}$ is accumulator precision, $b_{\text{wt}} \in \{2, 4\}$ is convolution-state precision, $k_{\text{conv}}{=}4$ is the causal depthwise convolution kernel width, and the final $8B$ bytes store the per-stream 64-bit routing salt $s_b$ when randomized routing is enabled.
+
+\subsection{Neural Parameterization}
+\label{sec:param}
+
+Given token input $\bx_t \in \R^d$, a single fused linear projection (cached via version-guarded \texttt{\_w\_cat\_cache} for zero-overhead inference) computes raw semantic and associative projections, decay logits, write-gate logits, and optional output-gate logits. When \texttt{use\_short\_conv=True} (default in \texttt{omega\_v2} and \texttt{omega\_v3}), raw semantic queries and keys pass through a causal depthwise 1D convolution initialized as a causal identity filter (with zero weight decay), followed by $\SiLU$:
+\begin{equation}
+  \bigl[\tilde{\bq}_t^{\text{sem}},\, \tilde{\bk}_t^{\text{sem}}\bigr]
+  = \SiLU\!\Bigl(\ShortConv_{k_{\text{conv}}}\bigl([\bq^{\text{sem}},\, \bk^{\text{sem}}]_{t-k_{\text{conv}}+1:t}\bigr)\Bigr).
+  \label{eq:short_conv}
+\end{equation}
+All keys and queries are $\ell_2$-normalized per head ($\varepsilon = 10^{-6}$) to guarantee unit Euclidean norm $\|\bk_t^{(h)}\|_2 = \|\bq_t^{(h)}\|_2 = 1$. When \texttt{use\_rope=True}, Rotary Position Embeddings (\texttt{layout="half"}) \cite{su2024roformer} rotate semantic $(\bq_t^{\text{sem}}, \bk_t^{\text{sem}})$ at stream position $p_t$ without altering their unit norms. Associative keys and queries share a common projection manifold with a zero-initialized query delta:
+\begin{equation}
+  \bk_t^{\text{assoc}} = \frac{\bW_{ak}\bx_t}{\|\bW_{ak}\bx_t\|_2 + \varepsilon}, \qquad
+  \bq_t^{\text{assoc}} = \frac{(\bW_{ak} + \bW_{aq,\Delta})\bx_t}{\|(\bW_{ak} + \bW_{aq,\Delta})\bx_t\|_2 + \varepsilon}.
+  \label{eq:shared_manifold}
+\end{equation}
+Channel-wise semantic forgetting gates $\balpha_t^{(h)} = \sigma(\bW_\alpha^{(h)}\bx_t + \bb_\alpha^{(h)}) \in (0, 1)^r$ have biases linearly spaced across \texttt{decay\_bias\_range}~$=(-2.0, 5.5)$, spanning half-lives from ${\sim}1$ token to $>200$ tokens within every head. Concatenated branch outputs $\by_t = [\by_t^{\text{sem}};\, \by_t^{\text{assoc}}] \in \R^{(H_s + H_a)q}$ pass through per-head $\RMSNorm$ \cite{zhang2019rmsnorm}, a sigmoid output gate \cite{qiu2025gated,kimi2025linear}, and linear output projection $\bW_o$:
+\begin{equation}
+  \bo_t = \bW_o \Bigl(\RMSNorm(\by_t) \odot \sigma\bigl(\bW_{o,\text{gate}}\bx_t + \bb_{o,\text{gate}}\bigr)\Bigr).
+  \label{eq:output_gate}
+\end{equation}
+
+\subsection{Householder-Generalized Delta-Rule (\texorpdfstring{$\beta_t \in (0, 2]$}{beta in (0,2]}) and Spectral Stability}
+\label{sec:householder}
+
+Let $s_\beta = \texttt{beta\_scale} \in (0, 2]$ ($s_\beta{=}1.0$ in \texttt{omega\_v2}; $s_\beta{=}2.0$ in \texttt{omega\_v3}). The step rate $\beta_t^{(h)} = s_\beta\,\sigma(\bw_\beta^{(h)\top}\bx_t + b_\beta^{(h)}) \in (0, s_\beta]$ drives the channel-gated Householder Delta recurrence:
+\begin{equation}
+  \bD_t^{(h)} = \kred{\Diag(\balpha_t^{(h)})}\,\bS_{t-1}^{(h)}, \qquad
+  \hat{\bv}_{t|t-1}^{(h)} = \bigl(\bD_t^{(h)}\bigr)^\top \bk_t^{(h)}, \qquad
+  \bw_t^{(h)} = \beta_t^{(h)}\bigl(\bv_t^{(h)} - \hat{\bv}_{t|t-1}^{(h)}\bigr),
+  \label{eq:delta_pre}
+\end{equation}
+\begin{equation}
+  \bS_t^{(h)}
+  = \bD_t^{(h)} + \bk_t^{(h)}\bw_t^{(h)\top}
+  = \Bigl(\bI - \beta_t^{(h)}\bk_t^{(h)}\bk_t^{(h)\top}\Bigr)\kred{\Diag(\balpha_t^{(h)})}\,\bS_{t-1}^{(h)}
+  + \beta_t^{(h)}\bk_t^{(h)}\bv_t^{(h)\top},
+  \qquad
+  \by_t^{(h)} = \bigl(\bS_t^{(h)}\bigr)^\top \bq_t^{(h)}.
+  \label{eq:householder_delta}
+\end{equation}
+
+% ---- Kimi Linear Page 4 style colored matrix-block visual diagram ----
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.38, every node/.style={font=\scriptsize}]
+  % Helper macro style for 4x4 shaded matrices
+  % S_t (blue)
+  \foreach \i in {0,...,3} {
+    \foreach \j in {0,...,3} {
+      \pgfmathtruncatemacro{\sh}{20 + 18*mod(\i+\j,4)}
+      \fill[kimiBlue!\sh] (\j, -\i) rectangle (\j+0.92, -\i-0.92);
+    }
+  }
+  \draw[kimiSlate, thick] (-0.25, 0.15) -- (-0.45, 0.15) -- (-0.45, -4.10) -- (-0.25, -4.10);
+  \draw[kimiSlate, thick] (4.15, 0.15) -- (4.35, 0.15) -- (4.35, -4.10) -- (4.15, -4.10);
+  \node[below] at (1.95, -4.4) {$\bS_t$};
+
+  \node at (5.3, -1.95) {$=$};
+  \node at (6.5, -1.95) {\Large $\Big($};
+
+  % I (diagonal slate)
+  \begin{scope}[xshift=7.4cm]
+    \foreach \i in {0,...,3} {
+      \foreach \j in {0,...,3} {
+        \ifnum\i=\j
+          \fill[kimiSlate!65] (\j, -\i) rectangle (\j+0.92, -\i-0.92);
+        \else
+          \fill[gray!12] (\j, -\i) rectangle (\j+0.92, -\i-0.92);
+        \fi
+      }
+    }
+    \draw[kimiSlate, thick] (-0.2, 0.15) -- (-0.38, 0.15) -- (-0.38, -4.10) -- (-0.2, -4.10);
+    \draw[kimiSlate, thick] (4.1, 0.15) -- (4.28, 0.15) -- (4.28, -4.10) -- (4.1, -4.10);
+    \node[below] at (1.95, -4.4) {$\bI$};
+  \end{scope}
+
+  \node at (12.6, -1.95) {$-$};
+
+  % beta * k * k^T (coral)
+  \begin{scope}[xshift=13.7cm]
+    \node[text=kimiCoral] at (0.3, -1.95) {$\beta_t$};
+    % k column
+    \foreach \i in {0,...,3} {
+      \pgfmathtruncatemacro{\sh}{35 + 15*\i}
+      \fill[kimiCoral!\sh] (1.1, -\i) rectangle (1.95, -\i-0.92);
+    }
+    \node at (2.55, -1.95) {$\times$};
+    % k^T row
+    \foreach \j in {0,...,3} {
+      \pgfmathtruncatemacro{\sh}{35 + 15*\j}
+      \fill[kimiCoral!\sh] (3.1+\j, -1.45) rectangle (3.1+\j+0.92, -2.37);
+    }
+    \node[below] at (3.6, -4.4) {$\beta_t \bk_t \bk_t^\top$};
+  \end{scope}
+
+  \node at (21.5, -1.95) {\Large $\Big)$};
+
+  % Diag(alpha_t) (kimiRed diagonal)
+  \begin{scope}[xshift=22.4cm]
+    \foreach \i in {0,...,3} {
+      \foreach \j in {0,...,3} {
+        \ifnum\i=\j
+          \pgfmathtruncatemacro{\sh}{55 + 12*\i}
+          \fill[kimiRed!\sh] (\j, -\i) rectangle (\j+0.92, -\i-0.92);
+        \else
+          \fill[gray!10] (\j, -\i) rectangle (\j+0.92, -\i-0.92);
+        \fi
+      }
+    }
+    \draw[kimiRed, thick] (-0.2, 0.15) -- (-0.38, 0.15) -- (-0.38, -4.10) -- (-0.2, -4.10);
+    \draw[kimiRed, thick] (4.1, 0.15) -- (4.28, 0.15) -- (4.28, -4.10) -- (4.1, -4.10);
+    \node[below, text=kimiRed] at (1.95, -4.4) {$\Diag(\balpha_t)$};
+  \end{scope}
+
+  % S_{t-1} (blue)
+  \begin{scope}[xshift=27.5cm]
+    \foreach \i in {0,...,3} {
+      \foreach \j in {0,...,3} {
+        \pgfmathtruncatemacro{\sh}{18 + 16*mod(2*\i+\j+1,4)}
+        \fill[kimiBlue!\sh] (\j, -\i) rectangle (\j+0.92, -\i-0.92);
+      }
+    }
+    \draw[kimiSlate, thick] (-0.2, 0.15) -- (-0.38, 0.15) -- (-0.38, -4.10) -- (-0.2, -4.10);
+    \draw[kimiSlate, thick] (4.1, 0.15) -- (4.28, 0.15) -- (4.28, -4.10) -- (4.1, -4.10);
+    \node[below] at (1.95, -4.4) {$\bS_{t-1}$};
+  \end{scope}
+
+  \node at (32.7, -1.95) {$+$};
+
+  % beta * k * v^T
+  \begin{scope}[xshift=33.7cm]
+    \node[text=kimiTeal] at (0.3, -1.95) {$\beta_t$};
+    \foreach \i in {0,...,3} {
+      \pgfmathtruncatemacro{\sh}{35 + 15*\i}
+      \fill[kimiCoral!\sh] (1.1, -\i) rectangle (1.95, -\i-0.92);
+    }
+    \node at (2.55, -1.95) {$\times$};
+    \foreach \j in {0,...,3} {
+      \pgfmathtruncatemacro{\sh}{40 + 14*\j}
+      \fill[kimiTeal!\sh] (3.1+\j, -1.45) rectangle (3.1+\j+0.92, -2.37);
+    }
+    \node[below] at (3.6, -4.4) {$\beta_t \bk_t \bv_t^\top$};
+  \end{scope}
+\end{tikzpicture}
+\caption{Visual matrix schematic of the SHRF-Omega v3 Householder Delta-Rule update (Eq.~\eqref{eq:householder_delta}). Channel-wise forgetting $\kred{\Diag(\balpha_t)}$ precedes the generalized Householder reflection $(\bI - \beta_t \bk_t \bk_t^\top)$ with $\beta_t \in (0, 2]$, enabling negative transition eigenvalues while preserving spectral stability.}
+\label{fig:householder_matrix}
+\end{figure}
+
+\paragraph{Why $\beta_t \in (0, 2]$ Unlocks State Tracking.}
+Because $\|\bk_t\|_2 = 1$, the symmetric operator $\bH(\bk_t, \beta_t) := \bI - \beta_t \bk_t \bk_t^\top$ has $r - 1$ eigenvalues equal to $+1$ (on $\bk_t^\perp$) and a single eigenvalue $1 - \beta_t$ along $\bk_t$. Thus its spectral norm is $\|\bH(\bk_t, \beta_t)\|_2 = \max(1, |1 - \beta_t|) = 1$ for every $\beta_t \in [0, 2]$ (Proposition~\ref{prop:spectral} in Appendix~\ref{app:proofs}). Under standard $\beta_t \in (0, 1]$ (\texttt{omega\_v2}), $1 - \beta_t \in [0, 1)$ forbids sign inversion, making length-extrapolated $\Z_2$ parity impossible for finite-precision layers \cite{grazzi2025unlocking}. At $\beta_t \to 2$, $\bH(\bk_t, 2)$ becomes an exact orthogonal Householder reflection ($\bH^2 = \bI$, eigenvalue $-1$), allowing a single head to maintain an exact parity bit across arbitrary sequence lengths ($64 \to 128$ extrapolation at $99.8$--$100.0\%$ in Section~\ref{sec:exp_ablation}).
+
+\subsection{Causal Pre-Update Surprise Gating (\texttt{prior\_surprise=True}, \texttt{write\_lag=0})}
+\label{sec:prior_surprise}
+
+Associative memory writes should concentrate on novel or unpredicted tokens rather than overwriting stored facts on predictable prose. Legacy \texttt{omega\_v2} used post-update semantic error $\bm{e}_t^{\text{post}} = \bv_t^{\text{sem}} - \by_t^{\text{sem}}$, which is attenuated by the token's own immediate semantic write when $\beta_t^{\text{sem}}$ is large, and paired it with a hardcoded single-token lag (\texttt{write\_lag=1}, binding $\bk_{t-1} \mapsto \bv_t$).
+
+In \texttt{omega\_v3}, we replace both with \textbf{causal pre-update surprise} and \texttt{write\_lag=0}:
+\begin{align}
+  \bm{e}_t^{\text{prior}} &= \bv_t^{\text{sem}} - \hat{\bv}_{t|t-1}^{\text{sem}}, \qquad
+  \hat{\bv}_{t|t-1}^{\text{sem},(h)} = \bigl(\bS_{t-1}^{(h)}\bigr)^\top \bigl(\balpha_t^{(h)} \odot \bk_t^{(h)}\bigr), \label{eq:prior_err}\\
+  z_t^{\text{assoc}} &= \bW_{\beta,\text{assoc}}\bx_t + \bb_{\beta,\text{assoc}} + \bW_{\text{surp}}\vecop(\bm{e}_t^{\text{prior}}), \qquad
+  \beta_t^{\text{assoc}} = s_\beta\,\sigma(z_t^{\text{assoc}})^p. \label{eq:prior_gate}
+\end{align}
+Because $\hat{\bv}_{t|t-1}^{\text{sem}}$ depends strictly on $\bS_{t-1}$ and current $(\balpha_t, \bk_t)$, it measures true pre-write novelty, and our chunkwise WY kernel recovers $\hat{\bV}_{\text{prior}}$ in the \emph{same} forward pass (\texttt{return\_pred=True}) with zero redundant scans. Setting \texttt{write\_lag=0} removes the artificial single-token \texttt{pos+1} shortcut and lets causal \texttt{ShortConv} + depth compose multi-token key--value bindings naturally.
+
+\subsection{Zero-Decay-Safe Chunkwise WY Parallelization and Broadcasted Associative WY}
+\label{sec:chunkwise_wy}
+
+To parallelize Eq.~\eqref{eq:householder_delta} over chunks of length $C{=}32$ without $\log/\exp$ clamping at $\alpha_{m,c} = 0$, recall the direct multiplicative prefix/suffix decay matrices $\bD, \bE \in \R^{C \times r}$ and chunk product $\bP \in \R^r$ from Eq.~\eqref{eq:decay_products}. Define the strictly lower-triangular intra-chunk key Gram matrix $\bK \in \R^{C \times C}$ and lower-triangular query--key Gram matrix $\bQ \in \R^{C \times C}$:
+\begin{equation}
+  K_{i,j} = \begin{cases}
+    \bigl\langle \bk_i,\; \bk_j \odot \kred{\bm{\gamma}^{j \to i}} \bigr\rangle & i > j,\\
+    0 & i \le j,
+  \end{cases}
+  \qquad
+  Q_{i,j} = \begin{cases}
+    \bigl\langle \bq_i,\; \bk_j \odot \kred{\bm{\gamma}^{j \to i}} \bigr\rangle & i \ge j,\\
+    0 & i < j.
+  \end{cases}
+  \label{eq:wy_grams}
+\end{equation}
+Unrolling the recurrence across $i = 0, \dots, C-1$ (full inductive proof in Propositions~\ref{prop:wy_p}--\ref{prop:wy_h}, Appendix~\ref{app:proofs}) shows that the chunk update matrix $\bW = [\bw_0, \dots, \bw_{C-1}]^\top \in \R^{C \times q}$ satisfies a unit lower-triangular linear system whose inversion decouples cleanly from the carried state $\bS_0$:
+\begin{equation}
+  \bigl(\bI_C + \Diag(\bbeta)\bK\bigr)\begin{bmatrix}\tilde{\bU} & \tilde{\bW}\end{bmatrix}
+  = \begin{bmatrix}\Diag(\bbeta)\bV & \Diag(\bbeta)(\bK_{\text{raw}} \odot \kred{\bD})\end{bmatrix},
+  \qquad
+  \bW = \tilde{\bU} - \tilde{\bW}\bS_0.
+  \label{eq:wy_solve}
+\end{equation}
+All $C$ outputs, all $C$ pre-update surprise predictions, and the chunk-exit state $\bS_C$ then follow by dense GEMMs:
+\begin{equation}
+  \bY = \underbrace{(\bQ_{\text{raw}} \odot \kred{\bD})\bS_0}_{\text{inter-chunk}} + \underbrace{\bQ \bW}_{\text{intra-chunk}},
+  \qquad
+  \hat{\bV}_{\text{prior}} = (\bK_{\text{raw}} \odot \kred{\bD})\bS_0 + \bK \bW,
+  \qquad
+  \bS_C = \kred{\Diag(\bP)}\bS_0 + (\bK_{\text{raw}} \odot \kred{\bE})^\top \bW.
+  \label{eq:wy_outputs}
+\end{equation}
+
+% ---- Kimi Linear Page 5 style colored matrix-block visual diagram for WY Outputs & State ----
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[scale=0.35, every node/.style={font=\scriptsize}]
+  % Row 1: Y = (Q_raw \odot D) S_0 + Q W
+  % Y (C x q, coral-amber)
+  \foreach \i in {0,...,3} {
+    \foreach \j in {0,...,3} {
+      \pgfmathtruncatemacro{\sh}{28 + 18*mod(\i+2*\j,4)}
+      \fill[kimiGold!\sh] (\j, -\i) rectangle (\j+0.92, -\i-0.92);
+    }
+  }
+  \node[below] at (1.95, -4.35) {$\bY$};
+  \node at (5.1, -1.95) {$=$};
+  \node at (6.2, -1.95) {\Large $($};
+
+  % Q_raw (coral)
+  \begin{scope}[xshift=7.0cm]
+    \foreach \i in {0,...,3} {
+      \foreach \j in {0,...,3} {
+        \pgfmathtruncatemacro{\sh}{25 + 16*mod(\i+\j,4)}
+        \fill[kimiCoral!\sh] (\j, -\i) rectangle (\j+0.92, -\i-0.92);
+      }
+    }
+    \node[below] at (1.95, -4.35) {$\bQ_{\text{raw}}$};
+  \end{scope}
+  \node at (12.0, -1.95) {$\odot$};
+  % D (kimiRed)
+  \begin{scope}[xshift=13.0cm]
+    \foreach \i in {0,...,3} {
+      \foreach \j in {0,...,3} {
+        \pgfmathtruncatemacro{\sh}{75 - 12*\i}
+        \fill[kimiRed!\sh] (\j, -\i) rectangle (\j+0.92, -\i-0.92);
+      }
+    }
+    \node[below, text=kimiRed] at (1.95, -4.35) {$\bD$};
+  \end{scope}
+  \node at (17.7, -1.95) {\Large $)$};
+  % S_0 (blue)
+  \begin{scope}[xshift=18.6cm]
+    \foreach \i in {0,...,3} {
+      \foreach \j in {0,...,3} {
+        \pgfmathtruncatemacro{\sh}{22 + 16*mod(\i+\j+1,4)}
+        \fill[kimiBlue!\sh] (\j, -\i) rectangle (\j+0.92, -\i-0.92);
+      }
+    }
+    \draw[kimiSlate, thick] (-0.2, 0.15) -- (-0.38, 0.15) -- (-0.38, -4.10) -- (-0.2, -4.10);
+    \draw[kimiSlate, thick] (4.1, 0.15) -- (4.28, 0.15) -- (4.28, -4.10) -- (4.1, -4.10);
+    \node[below] at (1.95, -4.35) {$\bS_0$};
+  \end{scope}
+  \node at (23.9, -1.95) {$+$};
+  % Q lower-triangular (purple)
+  \begin{scope}[xshift=25.0cm]
+    \foreach \i in {0,...,3} {
+      \foreach \j in {0,...,3} {
+        \ifnum\j>\i
+          \fill[gray!10] (\j, -\i) rectangle (\j+0.92, -\i-0.92);
+        \else
+          \pgfmathtruncatemacro{\sh}{75 - 14*(\i-\j)}
+          \fill[kimiPurple!\sh] (\j, -\i) rectangle (\j+0.92, -\i-0.92);
+        \fi
+      }
+    }
+    \draw[kimiSlate, thick] (-0.2, 0.15) -- (-0.38, 0.15) -- (-0.38, -4.10) -- (-0.2, -4.10);
+    \draw[kimiSlate, thick] (4.1, 0.15) -- (4.28, 0.15) -- (4.28, -4.10) -- (4.1, -4.10);
+    \node[below] at (1.95, -4.35) {$\bQ$ (lower-tri)};
+  \end{scope}
+  % W (teal)
+  \begin{scope}[xshift=30.3cm]
+    \foreach \i in {0,...,3} {
+      \foreach \j in {0,...,3} {
+        \pgfmathtruncatemacro{\sh}{30 + 15*mod(\i+\j,4)}
+        \fill[kimiTeal!\sh] (\j, -\i) rectangle (\j+0.92, -\i-0.92);
+      }
+    }
+    \node[below] at (1.95, -4.35) {$\bW = \tilde{\bU} - \tilde{\bW}\bS_0$};
+  \end{scope}
+\end{tikzpicture}
+\caption{Visual matrix schematic of the chunkwise WY output stage (Eq.~\eqref{eq:wy_outputs}). Replacing $(\bQ_{\text{raw}}, \bQ)$ with $(\bK_{\text{raw}}, \bK)$ recovers exact pre-update surprise $\hat{\bV}_{\text{prior}}$ in the same kernel pass without extra scans.}
+\label{fig:wy_matrix}
+\end{figure}
+
+\paragraph{Broadcasted Associative WY and Two-Level Checkpointing.}
+In the associative branch ($H_a$ groups $\times\, J$ slots), naive parallelization expands $(\bK, \bV, \bQ, \balpha)$ by $J\times$ in VRAM. Our fused \texttt{delta\_assoc\_wy\_fwd/bwd} kernels (\texttt{shrf/\_cuda\_ops.py}) keep $(\bK, \bV, \bQ, \balpha)$ unexpanded, broadcast them across slots in shared memory, store chunk updates in a direct packed \texttt{[BM\_a, R/C, J, Q]} layout (eliminating 7 full-tensor transpose copies per super-chunk), and use warp-level \texttt{\_\_ballot\_sync} masks to skip chunks where a slot receives zero write/read routing mass. For long sequences ($T \le 32{,}768$), super-chunks of $512$ tokens (with inner chunk $C{=}32$ and \texttt{outer\_chk=64} for $r{>}32$) checkpoint only chunk-boundary states, bounding activation memory to $O(T(r+q))$ and cutting $T{=}32\text{K}$ \texttt{omega\_r64\_q64} VRAM from $4{,}256$\,MiB down to $1{,}177$\,MiB.
+
+\paragraph{Side-by-Side Comparison: Log-Domain Chunking vs.\ Zero-Decay-Safe WY.}
+Following \cite{kimi2025linear}, Figure~\ref{fig:wy_pseudocode} contrasts standard log-domain chunking (which requires $\log/\exp$ clamping and a second pass to obtain pre-update surprise) against our zero-decay-safe single-pass WY formulation.
+
+\begin{figure}[htbp]
+\centering
+\begin{minipage}[t]{0.485\textwidth}
+\begin{lstlisting}[style=shrfpy]
+def chunk_logdomain_dplr(q, k, v, a, b, C=32):
+  # Fragile at a == 0 (requires log clamp)
+  g = a.clamp_min(1e-6).log().cumsum(-2)
+  K = torch.zeros(B, H, N, C, C)
+  for i in range(C):
+    # Reciprocal exp(g_i - g_j) overflows
+    d = (g[..., i:i+1, :] - g).exp()
+    K[..., i, :] = (k[..., i:i+1, :] * k * d).sum(-1)
+  # Forward-sub solve + secondary chunking
+  M = tri_inv(I + StrictTril(b * K)) * b
+  W_t = M @ (g.exp() * k)
+  U_t = M @ v
+  for n in range(N):
+    W = U_t[:, :, n] - W_t[:, :, n] @ S
+    # Extra pass needed for prior surprise!
+    Y[:, :, n] = (q_n * g_n.exp()) @ S + Q_n @ W
+    S = S * g_end.exp() + (k_n * dec).T @ W
+  return Y, S
+\end{lstlisting}
+\subcaption{Log-domain chunking (clamped at $\alpha{=}0$, no prior pass).}
+\end{minipage}
+\hfill
+\begin{minipage}[t]{0.485\textwidth}
+\begin{lstlisting}[style=shrfpy]
+def chunk_shrf_wy(q, k, v, a, b, C=32):
+  # Exact multiplicative D, E, P (safe at a == 0!)
+  D, E, P = prefix_suffix_products(a, C)
+  # Direct sub-block products -> zero log/exp
+  K, Q = direct_gram_tril(q, k, a, C)
+  # Decoupled unit lower-triangular solve
+  Ut, Wt = unit_tril_solve(I + b * K, b * v,
+                           b * (k * D))
+  for n in range(N):
+    W = Ut[:, :, n] - Wt[:, :, n] @ S
+    Y[:, :, n]    = (q_n * D_n) @ S + Q_n @ W
+    # Single-pass causal prior surprise!
+    Pred[:, :, n] = (k_n * D_n) @ S + K_n @ W
+    S = P_n * S + (k_n * E_n).T @ W
+  return Y, Pred, S
+\end{lstlisting}
+\subcaption{SHRF-Omega zero-decay-safe WY (single-pass surprise).}
+\end{minipage}
+\caption{Side-by-side algorithmic comparison of (a)~log-domain chunking vs.\ (b)~SHRF-Omega zero-decay-safe chunkwise WY. Direct prefix/suffix products remain exact at $\alpha_{m,c}{=}0$ and fuse pre-update surprise $\hat{\bV}_{\text{prior}}$ into the same kernel pass.}
+\label{fig:wy_pseudocode}
+\end{figure}
+
+\subsection{Dynamic Dictionary Lower Bounds (\texttt{arXiv:2612.15100}) and Salted Randomized Routing}
+\label{sec:rand_routing}
+
+In classical data-structure theory, Fredman, Koml\'os, and Szemer\'edi \cite{fredman1984fks} showed that \emph{static} dictionaries of $N$ keys admit deterministic $O(N)$-space structures with worst-case $O(1)$ lookups. Resolving Sundar's 1991 open problem (Problem~\#1 on Thorup's list in memory of P\u{a}tra\c{s}cu), Yingchareonthawornchai and Zuzic \cite{yingchareonthawornchai2026dynamic} recently proved (with Lean formal verification) that \textbf{no deterministic $O(N)$-space dynamic dictionary} can support online insertions and lookups in $O(1)$ amortized time: an adaptive sequence of $O(N)$ operations forces $\Omega(N \log\log\log N)$ cell probes, and enforcing $O(1)$ lookups forces polynomial insertion time.
+
+\paragraph{Strict Scientific Boundary (No Overclaiming).}
+We explicitly distinguish two distinct regimes within SHRF:
+\begin{itemize}[leftmargin=15pt, itemsep=2pt, topsep=2pt]
+  \item \textbf{Exact Discrete Dynamic Dictionary (\texttt{EpisodicStore} in \texttt{rust/shrf-core}):} Stores exact variable-key byte payloads \texttt{(dtype\_tag, shape, raw\_bytes)} with online insert, revision, FIFO eviction, and exact lookup. Here the cell-probe lower bound applies directly: any deterministic hash function admits adversarial key streams causing linear probe-chain collapse. We operationalize keyed randomness via an OS-CSPRNG seeded \textbf{SipHash-1-3} \cite{aumasson2012siphash} Robin-Hood hash table (Section~\ref{sec:rust_eco}).
+  \item \textbf{Continuous Neural Associative Routing (\texttt{SHRFDeltaLayer}):} Operates on fixed-budget rank-1 matrix slots in $\R^{r \times q}$ rather than an asymptotically growing dictionary. While the cell-probe theorem does not literally govern continuous neural layers, it diagnoses the exact same structural failure mode: a \emph{fixed deterministic router} $\hat{\bA}_{\text{route}} \in \R^{J \times r}$ partitions the unit sphere $\Ssp^{r-1}$ into static Voronoi cells. An adaptive or naturally clustered stream of keys concentrates writes into 1--2 hot slots, overflowing their rank-$r$ capacity while starving the remaining $J - 2$ slots.
+\end{itemize}
+
+\paragraph{Per-Stream 3-Round Overlapping-WHT SORF Routing (\texttt{randomized\_routing=True}).}
+Each associative head $a \in \{0, \dots, H_a-1\}$ normalizes its learned slot anchors $\hat{\bA}_{\text{route}}^{(a)}$ to unit $\ell_2$-norm on every forward pass (preventing weight-decay norm collapse). When \texttt{randomized\_routing=True} or \texttt{dual\_hash\_routing=True}, each batch stream $b$ carries a 64-bit integer salt $s_b \in \Z_{2^{64}}$ (\texttt{route\_salt} in \texttt{SHRFDeltaState}, persisted across snapshots, forks, rollbacks, \texttt{reset\_mask}, CUDA Graphs, and Rust FFI).
+
+From $(\texttt{lo}, \texttt{hi}) = (s_b \bmod 2^{32},\, \lfloor s_b / 2^{32} \rfloor)$, a deterministic 32-bit avalanche mixer \texttt{mix32} (Listing~\ref{lst:sorf}, Appendix~\ref{app:pseudocode}) generates independent Rademacher sign diagonals $\bD_{a,t}^{(m)} \in \{-1, +1\}^{r \times r}$ for table $t \in \{0, 1\}$ and round $m \in \{0, 1, 2\}$. Letting $p = 2^{\lfloor \log_2 r \rfloor} \le r$ and $\bH_p \in O(p)$ be the normalized Walsh--Hadamard transform ($\bH_p^\top \bH_p = \bI_p$), we define the exact $O(r \log r)$ overlapping orthogonal mixing operator for \emph{arbitrary} $r \ge 1$:
+\begin{equation}
+  \bW_r = \begin{cases}
+    \bH_r & \text{if } p = r, \\
+    (\bI_{r-p} \oplus \bH_p)(\bH_p \oplus \bI_{r-p}) & \text{if } p < r,
+  \end{cases}
+  \qquad
+  \kblue{\bQ_{a,t}(s_b)} = \prod_{m=0}^{2}\Bigl(\bD_{a,t}^{(m)}\bW_r\Bigr) \in O(r).
+  \label{eq:sorf}
+\end{equation}
+This 3-round Structured Orthogonal Random Feature (SORF) \cite{yu2016orthogonal} operator is implemented bit-identically in PyTorch, fused CUDA (\texttt{delta\_salted\_route\_fwd}), and Rust (\texttt{omega.rs}). Rotating the routing anchors $\hat{\bA}_{\text{eff}}^{(b,a)} = \hat{\bA}_{\text{route}}^{(a)}\,\kblue{\bQ_{a,0}(s_b)}$ preserves three exact properties (Proposition~\ref{prop:sorf}, Appendix~\ref{app:proofs}):
+(i)~\emph{exact query--key routing consistency}: $\bq \approx \bk \implies \arg\max_j \langle \bq, \hat{\ba}_{b,a,j}^{\text{eff}}\rangle = \arg\max_j \langle \bk, \hat{\ba}_{b,a,j}^{\text{eff}}\rangle$;
+(ii)~\emph{exact norm and intra-stream geometry preservation}: $\bQ^\top\bQ = \bI_r$ to ${\le}3.6{\times}10^{-7}$; and
+(iii)~\emph{full end-to-end differentiability}: $\nabla_{\hat{\bA}}\mathcal{L} = (\nabla_{\hat{\bA}_{\text{eff}}}\mathcal{L})\,\bQ_{a,t}(s_b)^\top$.
+
+\paragraph{2-Table Power-of-Two-Choices Routing (\texttt{dual\_hash\_routing=True}) and Load Balancing.}
+Inspired by Power-of-Two-Choices load balancing \cite{mitzenmacher2001power}, \texttt{dual\_hash\_routing=True} (requiring $J \ge 2$ and $k \in \{\text{None}\} \cup [2, J]$) splits the $J$ slots into Table~$0$ ($0 \dots J_0{-}1$, $J_0{=}\lfloor J/2\rfloor$, rotated by $\kblue{\bQ_{a,0}(s_b)}$) and Table~$1$ ($J_0 \dots J{-}1$, $J_1{=}J{-}J_0$, rotated by independent $\kblue{\bQ_{a,1}(s_b)}$). Sparse routing selects top-$k_0$ ($k_0{=}\lfloor k/2\rfloor$) from Table~$0$ and top-$k_1$ ($k_1{=}k{-}k_0$) from Table~$1$, taking a \textbf{joint softmax} over all $k_0+k_1$ logits so correlated keys cannot collide in both tables simultaneously. During training, a Switch-style load-balance auxiliary loss \cite{fedus2022switch} evaluated at the true routing temperature $\tau$ (blended $0.9/0.1$ with a $\tau{=}1$ soft probe so gradients reach dormant slots) plus a router $z$-loss \cite{zoph2022stmoe} prevents dead-slot collapse:
+\begin{equation}
+  \mathcal{L}_{\text{aux}}
+  = \lambda_{\text{bal}} \left(
+    \frac{J}{H_a}\sum_{a=1}^{H_a}\sum_{j=1}^{J} \sg(\bar{f}_{a,j})\,\bar{P}_{a,j}
+    + 10^{-3}\,\overline{\bigl(\logsumexp(\bell)\bigr)^2}
+  \right),
+  \label{eq:aux_loss}
+\end{equation}
+where $\bar{f}_{a,j}$ is the mean sparse read/write dispatch fraction and $\bar{P}_{a,j}$ is the mean soft routing probability.

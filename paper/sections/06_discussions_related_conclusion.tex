@@ -1,0 +1,91 @@
+% ============================================================================
+% SECTION 6: DISCUSSIONS, COMPLEXITY & LIMITATIONS
+% ============================================================================
+\section{Discussions and Complexity Analysis}
+\label{sec:discussions}
+
+\subsection{Unified Comparison of Sequence-Memory Mechanisms}
+\label{sec:unified_taxonomy}
+
+To situate SHRF-Omega v3 precisely within the modern sequence-modeling landscape, Table~\ref{tab:unified_mech} compares standard attention, gated linear attention, Delta-Rule variants, Classic SHRF, and SHRF-Omega v3 in both their recurrent state-update equations and their underlying test-time training (TTT) \cite{sun2024ttt} online optimization objectives.
+
+\begin{table}[htbp]
+\centering
+\caption{Unified comparison of sequence-memory operators by recurrent state evolution and TTT online learning objective (omitting normalizers and activation functions for brevity; $\tilde{\bS}_{t-1} = \kred{\Diag(\balpha_t)}\bS_{t-1}$).}
+\label{tab:unified_mech}
+\setlength{\tabcolsep}{4.2pt}
+\scriptsize
+\begin{tabular}{lll}
+\toprule
+\textbf{Method} & \textbf{Online Objective $\mathcal{L}_t(\bS)$} & \textbf{Recurrent Update Rule ($\bS_t$)} \\
+\midrule
+LA \cite{katharopoulos2020transformers} & $-\langle \bS_{t-1}^\top \bk_t, \bv_t \rangle$ & $\bS_t = \bS_{t-1} + \bk_t \bv_t^\top$ \\
+RetNet \cite{sun2023retnet} & $-\beta_t \langle \bS_{t-1}^\top \bk_t, \bv_t \rangle + \frac{1}{2}\|\sqrt{1-\alpha}\,\bS_{t-1}\|_F^2$ & $\bS_t = \alpha \bS_{t-1} + \beta_t \bk_t \bv_t^\top$ \\
+Mamba2 \cite{dao2024mamba2} & $-\beta_t \langle \bS_{t-1}^\top \bk_t, \bv_t \rangle + \frac{1}{2}\|\sqrt{1-\alpha_t}\,\bS_{t-1}\|_F^2$ & $\bS_t = \alpha_t \bS_{t-1} + \beta_t \bk_t \bv_t^\top$ \\
+GLA \cite{yang2024gla} & $-\langle \bS_{t-1}^\top \bk_t, \bv_t \rangle + \frac{1}{2}\|\sqrt{\Diag(1-\balpha_t)}\,\bS_{t-1}\|_F^2$ & $\bS_t = \kred{\Diag(\balpha_t)}\bS_{t-1} + \bk_t \bv_t^\top$ \\
+DeltaNet \cite{yang2024deltanet} & $\frac{\beta_t}{2}\|\bS_{t-1}^\top \bk_t - \bv_t\|_2^2$ & $\bS_t = (\bI - \beta_t \bk_t \bk_t^\top)\bS_{t-1} + \beta_t \bk_t \bv_t^\top$ \\
+Longhorn \cite{liu2024longhorn} & $\frac{1}{2}\|\bS_{t-1}^\top \bk_t - \bv_t\|_{\Diag(\beta_t)}^2$ & $\bS_t = (\bI - \frac{\beta_t}{1+\beta_t \bk_t^\top\bk_t}\bk_t\bk_t^\top)\bS_{t-1} + \beta_t \bk_t \bv_t^\top$ \\
+Comba \cite{hu2025comba} & $\frac{\beta_t}{2}\|\bS_{t-1}^\top \bk_t - \bv_t\|_2^2 + \frac{1}{2}\|\sqrt{1-\alpha_t}\,\bS_{t-1}\|_F^2$ & $\bS_t = (\alpha_t \bI - \beta_t \bk_t \hat{\bk}_t^\top)\bS_{t-1} + \beta_t \bk_t \bv_t^\top$ \\
+RWKV-7 \cite{peng2025rwkv7} & $\frac{1}{2}\|\bS_{t-1}^\top \tilde{\bk}_t - \bv_t\|_2^2 + \frac{1}{2}\|\sqrt{\Diag(1-\balpha_t)}\,\bS_{t-1}\|_F^2$ & $\bS_t = (\kred{\Diag(\balpha_t)} - (\bb_t \odot \hat{\bk}_t)\hat{\bk}_t^\top)\bS_{t-1} + \bk_t \bv_t^\top$ \\
+GDN \cite{yang2025gdn} & $\frac{\beta_t}{2}\|\tilde{\bS}_{t-1}^\top \bk_t - \bv_t\|_2^2$, $\beta_t \in (0, 1]$ & $\bS_t = (\bI - \beta_t \bk_t \bk_t^\top)\alpha_t \bS_{t-1} + \beta_t \bk_t \bv_t^\top$ \\
+KDA \cite{kimi2025linear} & $\frac{\beta_t}{2}\|\tilde{\bS}_{t-1}^\top \bk_t - \bv_t\|_2^2$, $\beta_t \in (0, 1]$ & $\bS_t = (\bI - \beta_t \bk_t \bk_t^\top)\kred{\Diag(\balpha_t)}\bS_{t-1} + \beta_t \bk_t \bv_t^\top$ \\
+Classic SHRF & Ridge $\min_{\bM} \sum w_i \|\bm{z}_i^\top\bM - \bv_i\|_2^2 + \rho\|\bM\|_F^2$ & Beam-routed additive moments $(n, \bA, \bb, \bm{G}, \bm{C}, F)$ \\
+\rowcolor{rowGray}
+\textbf{SHRF-Omega v3} & $\frac{\beta_t}{2}\|\tilde{\bS}_{t-1}^\top \bk_t - \bv_t\|_2^2$, $\kblue{\beta_t \in (0, 2]}$ + routed $r_{t,j}(s_b)$ & Sem: $(\bI - \beta_t \bk_t\bk_t^\top)\kred{\Diag(\balpha_t)}\bS_{t-1} + \beta_t \bk_t \bv_t^\top$; \\
+\rowcolor{rowGray}
+\textbf{(Ours)} & + causal prior surprise $\bm{e}_t^{\text{prior}} = \bv_t - \tilde{\bS}_{t-1}^\top \bk_t$ & Assoc slot $j$: $(\bI - \beta_t r_{t,j}\bk_t\bk_t^\top)\kred{\Diag(\balpha_t)}\bS_{t-1}^{(j)} + \beta_t r_{t,j}\bk_t\bv_t^\top$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Crucially, SHRF-Omega v3 extends KDA along three orthogonal axes:
+(1)~extending $\beta_t$ from $(0, 1]$ to $(0, 2]$ crosses the reflection threshold where transition eigenvalues become negative ($\Z_2$ parity $52\% \to 99.8\%$);
+(2)~coupling a dense semantic KDA branch with a sparse top-$k$ salted associative branch under single-pass pre-update surprise gating isolates rare verbatim bindings from continuous language statistics; and
+(3)~replacing log-domain cumulative sums with direct prefix/suffix products makes exact zero-decay resets mathematically exact rather than clamped.
+
+\subsection{Exact FLOPs, Memory, and Inference Crossover Analysis}
+\label{sec:complexity}
+
+For a single layer with sequence length $T$, chunk size $C{=}32$, semantic head count $H_s$, associative head groups $H_a$, slot count $J$, active top-$k$ slots $k \le J$, key dimension $r$, and value dimension $q$, the forward-pass FLOPs (excluding shared $O(Td^2)$ linear projections) are:
+\begin{align}
+  \mathrm{FLOPs}_{\text{SemWY}}(T) &\approx 2 H_s T \bigl(3 r q + 2 C r + C q + C^2\bigr), \label{eq:flops_sem}\\
+  \mathrm{FLOPs}_{\text{AssocWY}}(T) &\approx 2 H_a J_{\text{act}}\, T \bigl(3 r q + C q + C^2\bigr) + O(H_a J T r) + O(H_a J r \log r), \label{eq:flops_assoc}\\
+  \mathrm{FLOPs}_{\text{GQA}}(T) &= 4 H_{\text{attn}} T^2 d_h, \label{eq:flops_gqa}
+\end{align}
+where $J_{\text{act}} \le J$ is the effective fraction of non-empty associative slot chunks surviving warp \texttt{\_\_ballot\_sync} skipping, and the 3-round SORF operator costs only $O(H_a J r \log r)$ \emph{per stream} (independent of $T$!). Because Eqs.~\eqref{eq:flops_sem}--\eqref{eq:flops_assoc} scale linearly in $T$ while Eq.~\eqref{eq:flops_gqa} scales quadratically, the wall-clock crossover on GTX~1650 occurs near $T \approx 1{,}500$--$2{,}048$ tokens, expanding to $9.6\times$ (\texttt{omega\_v3}) and $18.7\times$ (\texttt{omega\_v2}) by $T{=}32{,}768$.
+
+During single-token autoregressive decoding ($T{=}1$), the semantic branch performs $O(H_s r q)$ operations, the sparse associative branch updates strictly the $k$ active slots in $O(H_a k r q)$ operations (\texttt{cuda\_delta\_assoc\_sparse\_inplace}), and per-layer resident state remains constant (Eq.~\eqref{eq:omega_state_bytes}). In \texttt{hybrid\_v3}, the 3:1 schedule reduces KV-cache growth by $75\%$ compared to pure GQA across arbitrary context lengths.
+
+\subsection{Honest Limitations and Future Scaling Roadmap}
+\label{sec:limitations}
+
+To maintain strict scientific honesty, we explicitly document what has \emph{not} yet been demonstrated and what remains for frontier-scale deployment:
+\begin{enumerate}[leftmargin=16pt, itemsep=2pt, topsep=2pt]
+  \item \textbf{Single-GPU Verification Scope:} All GPU training, ablation, and CUDA Graph experiments were measured on a single consumer NVIDIA GTX~1650 (4\,GiB, Turing SM~7.5, no FP16 Tensor Cores). While DDP resumable streaming scripts (\texttt{experiments/train\_100m.py}) and zero-copy \texttt{BinaryMmapCorpus} are verified, large-scale 1B--7B+ pretraining over $100\text{B}$--$1\text{T}$ tokens with downstream benchmarks (MMLU, GSM8K, HumanEval, RULER-128K) requires multi-node cluster compute.
+  \item \textbf{Short-Context GQA Efficiency Lead:} For short contexts ($T \le 512$), Memory-Efficient SDPA GQA layers remain ${\sim}1.7\times$ faster in forward/backward tok/s and consume less activation memory than dual-branch Delta-Forest layers; SHRF-Omega's crossover advantage emerges for $T \ge 2{,}048$ and constant-memory streaming decode.
+  \item \textbf{Finite-Capacity State Tracking Trade-offs:} While Householder $\beta_t \in (0, 2]$ completely solves $\Z_2$ parity ($99.8$--$100\%$), higher-order cyclic groups such as Mod-4 at compact 4L $d{=}128$ remain sensitive to state rank $(r, q)$ ($27.7\%$ at default $d{=}128$ capacity vs.\ $50.3\%$ with expanded $r{=}q{=}32$). Complex/rotational or block-Householder transitions remain promising extensions.
+  \item \textbf{Production Cluster Roadmap:} Future engineering will focus on PyTorch FSDP2 / Tensor Parallelism / Context Parallelism, FP8/BF16 Tensor-Core WY kernels for Hopper/Blackwell GPUs, continuous-batching PagedAttention integration (vLLM / SGLang) for the 25\% GQA layers in \texttt{hybrid\_v3}, and public 300M--1.5B pretrained \texttt{hybrid\_v3} checkpoints.
+\end{enumerate}
+
+% ============================================================================
+% SECTION 7: RELATED WORK
+% ============================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Linear Attention, Selective SSMs, and Gated Delta Rules.}
+Linear attention \cite{katharopoulos2020transformers} and Fast Weight Programmers \cite{schlag2021linear} reformulated self-attention into $O(1)$-state recurrent memory. Modern successors introduced data-independent decay \cite{sun2023retnet}, selective scalar state-space gates \cite{gu2023mamba,dao2024mamba2}, and channel-wise diagonal forget gates \cite{yang2024gla}. DeltaNet \cite{yang2024deltanet}, Gated DeltaNet \cite{yang2025gdn}, Longhorn \cite{liu2024longhorn}, Comba \cite{hu2025comba}, RWKV-7 \cite{peng2025rwkv7}, and Kimi Delta Attention \cite{kimi2025linear} combined forgetting with rank-1 online error-correcting Delta updates using WY/UT parallelization \cite{bischof1987wy,joffrain2006ut}. SHRF-Omega v3 builds directly on this lineage by adding Householder $\beta_t \in (0, 2]$ reflections, zero-decay-safe multiplicative WY parallelization, single-pass pre-update surprise gating, and sparse randomized associative routing.
+
+\paragraph{State Tracking, Negative Eigenvalues, and Hybrid Architectures.}
+Theoretical analyses \cite{merrill2024illusion,wen2024rnns,jelassi2024repeat,arora2024zoology} established both the finite-state copy ceiling of linear RNNs and the inability of non-negative transition matrices to track cyclic groups; Grazzi et al.\ \cite{grazzi2025unlocking} proved that extending state-transition eigenvalues into $[-1, 0)$ unlocks state tracking. Inter-layer hybrid models such as Jamba \cite{lieber2024jamba}, Nemotron-H \cite{blakeman2025nemotronh}, and Kimi Linear \cite{kimi2025linear} showed that a 3:1 linear-to-attention ratio balances long-context recall and efficiency, while Mixture-of-Memories \cite{du2025mom} explored multi-slot linear memory. Our \texttt{hybrid\_v3} unifies 3:1 hybridization with Householder reflections, dual-mode randomized slot routing, and exact \texttt{reset\_mask} packed-document isolation.
+
+\paragraph{Dynamic Dictionary Randomness and Orthogonal Random Features.}
+Fredman, Koml\'os, and Szemer\'edi \cite{fredman1984fks} resolved static deterministic $O(1)$ hashing, whereas Yingchareonthawornchai and Zuzic \cite{yingchareonthawornchai2026dynamic} recently proved that constant-time \emph{dynamic} dictionaries provably require randomness. Classical algorithmic tools---SipHash \cite{aumasson2012siphash}, Power-of-Two-Choices load balancing \cite{mitzenmacher2001power}, and Structured Orthogonal Random Features (SORF) \cite{yu2016orthogonal}---directly inspire our keyed SipHash-1-3 \texttt{EpisodicStore} and our $O(r \log r)$ 3-round overlapping-WHT salted neural slot router.
+
+% ============================================================================
+% SECTION 8: CONCLUSION
+% ============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We introduced the complete algorithmic, mathematical, and systems design of \textbf{SHRF} and \textbf{SHRF-Omega v3} from \textbf{Manus Labs}. By unifying channel-gated Householder Delta-Rule updates ($\beta_t \in (0, 2]$), causal single-pass pre-update surprise gating, exact zero-decay-safe chunkwise WY parallelization, per-stream salted 3-round overlapping-WHT SORF and 2-table associative routing motivated by dynamic dictionary lower bounds \cite{yingchareonthawornchai2026dynamic}, 3:1 \texttt{hybrid\_v3} composition with exact \texttt{reset\_mask} isolation, static-cache pinned-AMP CUDA Graphs, and a zero-dependency AVX2+FMA Rust ecosystem (\texttt{shrf-core}), SHRF delivers verified order-of-magnitude gains in correctness, adversarial recall robustness, long-context training speed, VRAM efficiency, and native CPU/GPU decoding throughput. All code, custom CUDA kernels, Rust crates, tests, and reproducible benchmark harnesses are openly available at \url{https://github.com/qaddasd/SHRF}, with ongoing research updates shared at \url{https://t.me/manus_labs}.
