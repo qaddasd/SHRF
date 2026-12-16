@@ -4,7 +4,7 @@
 [![PyTorch 2.6+](https://img.shields.io/badge/PyTorch-2.6%2B-ee4c2c.svg)](pyproject.toml)
 [![CUDA Custom Ops](https://img.shields.io/badge/CUDA-WY%20%26%20Graph%20Ops-76b900.svg)](shrf/_cuda_ops.py)
 [![Rust Zero-Dep](https://img.shields.io/badge/Rust-shrf--core%20(0%20deps)-dea584.svg)](rust/shrf-core/Cargo.toml)
-[![Technical Report](https://img.shields.io/badge/Paper-PDF%20(25%20pp.)-b31b1b.svg)](paper/SHRF_Technical_Report.pdf)
+[![Technical Report](https://img.shields.io/badge/Paper-PDF%20(30%20pp.)-b31b1b.svg)](paper/SHRF_Technical_Report.pdf)
 [![Manus Labs Telegram](https://img.shields.io/badge/Telegram-manus__labs-26A5E4.svg)](https://t.me/manus_labs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 

@@ -1,32 +1,48 @@
-\documentclass[10.5pt,letterpaper]{article}
+\documentclass[10pt,letterpaper]{article}
 
-% ---- Typography & Layout (Kimi Linear Technical Report Aesthetic) ----
+% ---- Classic arXiv / Kimi-Linear Academic Typography ----
 \usepackage[T1]{fontenc}
 \usepackage[utf8]{inputenc}
 \usepackage{amsmath}
 \usepackage{mathtools}
 \usepackage{amsthm}
-\usepackage{newtxtext,newtxmath}
+\usepackage{newtxtext}
+\usepackage{newtxmath}
 \usepackage{bm}
 \usepackage{microtype}
 \usepackage[
   letterpaper,
-  left=0.98in,
-  right=0.98in,
-  top=0.92in,
-  bottom=0.92in,
-  headheight=16pt,
-  headsep=16pt,
+  left=0.92in,
+  right=0.92in,
+  top=0.90in,
+  bottom=0.90in,
+  headheight=22pt,
+  headsep=14pt,
   footskip=24pt
 ]{geometry}
 
+% ---- Strict Page-Break, Orphan & Float Control (ZERO lonely 1-figure pages!) ----
+\widowpenalty=10000
+\clubpenalty=10000
+\displaywidowpenalty=10000
+\raggedbottom
+\renewcommand{\topfraction}{0.90}
+\renewcommand{\bottomfraction}{0.85}
+\renewcommand{\textfraction}{0.08}
+\renewcommand{\floatpagefraction}{0.85}
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{2}
+\setcounter{totalnumber}{4}
+\usepackage{needspace}
+
+% ---- Theorem Environments ----
 \newtheorem{proposition}{Proposition}[section]
 \newtheorem{theorem}{Theorem}[section]
 \newtheorem{lemma}{Lemma}[section]
 \newtheorem{corollary}{Corollary}[section]
-\newtheorem{remark}{Remark}[section]
+\newtheorem{definition}{Definition}[section]
 
-% ---- Tables, Lists, Graphics & Colors ----
+% ---- Graphics, Tables, Listings & Clean Academic Frames ----
 \usepackage{graphicx}
 \usepackage{booktabs}
 \usepackage{multirow}
@@ -35,229 +51,329 @@
 \usepackage{xcolor}
 \usepackage{enumitem}
 \usepackage{subcaption}
-\usepackage{wrapfig}
 \usepackage{float}
 \usepackage{caption}
 \usepackage{fontawesome5}
 \usepackage{fancyhdr}
 \usepackage{titlesec}
 \usepackage{listings}
+\usepackage[most]{tcolorbox}
 
-% ---- Exact Kimi Linear Color Palette ----
-\definecolor{kimiBlue}{HTML}{2463A6}
-\definecolor{kimiRed}{HTML}{B83A2D}
-\definecolor{kimiTeal}{HTML}{2B8A78}
-\definecolor{kimiCoral}{HTML}{D96B43}
-\definecolor{kimiPurple}{HTML}{6A4C93}
-\definecolor{kimiGold}{HTML}{C68B17}
-\definecolor{kimiSlate}{HTML}{4A5568}
-\definecolor{kimiUrl}{HTML}{0B6E99}
-\definecolor{rowGray}{HTML}{EFEFEF}
-\definecolor{codeBg}{HTML}{FAFAFA}
-\definecolor{codeFrame}{HTML}{D8DCE3}
-\definecolor{codeKw}{HTML}{1B6CA8}
-\definecolor{codeCom}{HTML}{4B7F52}
-\definecolor{codeStr}{HTML}{A64B2A}
-\definecolor{diffAdd}{HTML}{22863A}
-\definecolor{diffDel}{HTML}{CB2431}
+% ---- Palette: Classic Black/White Academic Paper + Manus Cobalt & SWE/MiniMax Chart Accents ----
+\definecolor{manusBlue}{HTML}{1570FF}       % Exact Manus logo cobalt (#1570FF)
+\definecolor{manusBlueDeep}{HTML}{0B4CC2}   % Deep cobalt for links & accents
+\definecolor{manusBlueGrad}{HTML}{9AC7FF}   % MiniMax bar bottom gradient
+\definecolor{manusCyan}{HTML}{0EA5E9}       % Secondary cyan curve
+\definecolor{manusInk}{HTML}{111827}        % Crisp black/charcoal text
+\definecolor{manusSlate}{HTML}{4B5563}      % Secondary slate text
+\definecolor{manusMuted}{HTML}{9CA3AF}      % Axis ticks / light labels
+\definecolor{gridLight}{HTML}{E5E7EB}       % Ultra-subtle white-bg chart gridlines
+\definecolor{peerTop}{HTML}{94A3B8}         % MiniMax muted peer bar top
+\definecolor{peerBot}{HTML}{E2E8F0}         % MiniMax muted peer bar bottom
+\definecolor{peerLine}{HTML}{CBD5E1}        % SWE-2 muted baseline curve
+\definecolor{accentCoral}{HTML}{E85D4A}     % Coral highlight / decay red
+\definecolor{accentCoralSoft}{HTML}{FDECE9}
+\definecolor{accentEmerald}{HTML}{0D9488}   % Emerald / teal highlight
+\definecolor{accentEmeraldSoft}{HTML}{E6F7F5}
+\definecolor{accentViolet}{HTML}{7C5CFF}    % Violet SORF / indexer highlight
+\definecolor{accentVioletSoft}{HTML}{F1EEFF}
+\definecolor{accentAmber}{HTML}{D97706}     % Warm amber highlight
+\definecolor{accentAmberSoft}{HTML}{FEF6E4}
+\definecolor{decayRed}{HTML}{C62828}        % Kimi-style red math decay highlight
+\definecolor{betaBlue}{HTML}{1565C0}        % Cobalt math Householder highlight
+\definecolor{rowTint}{HTML}{F3F6FA}         % Classic subtle table tint
+\definecolor{diffAddBg}{HTML}{EAFBF0}
+\definecolor{diffDelBg}{HTML}{FDF0EF}
+\definecolor{codeKw}{HTML}{0B5ED7}
+\definecolor{codeCom}{HTML}{2E7D5B}
+\definecolor{codeStr}{HTML}{B45309}
 
-% Pastel diagram fills matching Kimi Linear Figure 3
-\definecolor{boxBlue}{HTML}{D6E6F4}
-\definecolor{boxCream}{HTML}{FBF1D9}
-\definecolor{boxRose}{HTML}{F4D6D6}
-\definecolor{boxGreen}{HTML}{D8ECD8}
-\definecolor{boxPurple}{HTML}{E6DDF2}
-\definecolor{boxGray}{HTML}{ECEFF2}
-
-% ---- TikZ & PGFPlots ----
+% ---- TikZ & PGFPlots (Strictly Pure White Background) ----
 \usepackage{tikz}
-\usetikzlibrary{arrows.meta,positioning,calc,shapes.geometric,fit,backgrounds,decorations.pathreplacing}
+\usetikzlibrary{arrows.meta,positioning,calc,shapes.geometric,fit,backgrounds,patterns,decorations.pathreplacing}
 \usepackage{pgfplots}
 \pgfplotsset{compat=1.18}
 
 % ---- Hyperlinks ----
 \usepackage[
   colorlinks=true,
-  linkcolor=kimiBlue,
-  citecolor=kimiBlue,
-  urlcolor=kimiUrl,
-  pdfauthor={Manus Labs},
-  pdftitle={SHRF and SHRF-Omega: Dual-Mode Householder Delta-Rule and Randomized Associative Sequence Memory}
+  linkcolor=manusBlueDeep,
+  citecolor=manusBlueDeep,
+  urlcolor=manusBlueDeep,
+  pdfauthor={Manus Labs Research Team},
+  pdftitle={SHRF and SHRF-Omega v3: Dual-Mode Householder Delta-Forest, Randomized Associative Routing, and Zero-Dependency Native Rust Inference}
 ]{hyperref}
 
-% ---- Section Formatting (clean Kimi Linear hierarchy) ----
-\titleformat{\section}{\large\bfseries}{\thesection}{0.8em}{}
-\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.7em}{}
-\titleformat{\subsubsection}{\normalsize\bfseries\itshape}{\thesubsubsection}{0.6em}{}
-\titlespacing*{\section}{0pt}{14pt plus 3pt minus 2pt}{6pt plus 2pt}
-\titlespacing*{\subsection}{0pt}{11pt plus 2pt minus 1pt}{4pt plus 1pt}
-\titlespacing*{\subsubsection}{0pt}{8pt plus 2pt minus 1pt}{3pt plus 1pt}
+% ---- Classic Kimi-Linear Serif Section Hierarchy ----
+\titleformat{\section}{\large\bfseries\color{black}}{\thesection}{0.85em}{}
+\titleformat{\subsection}{\normalsize\bfseries\color{black}}{\thesubsection}{0.70em}{}
+\titleformat{\subsubsection}{\normalsize\bfseries\color{manusInk}}{\thesubsubsection}{0.60em}{}
+\titlespacing*{\section}{0pt}{14pt plus 3pt minus 2pt}{5pt plus 2pt}
+\titlespacing*{\subsection}{0pt}{10pt plus 2pt minus 1pt}{3.5pt plus 1pt}
+\titlespacing*{\subsubsection}{0pt}{7pt plus 2pt minus 1pt}{2pt plus 1pt}
 
-% ---- Captions ----
+% ---- Clean Academic Captions (Kimi Linear style) ----
 \captionsetup{
-  font=small,
-  labelfont=bf,
-  margin=4pt,
+  font={small},
+  labelfont={bf},
+  margin=2pt,
   skip=6pt
 }
 
-% ---- Header & Footer (Pages 2+) ----
+% ---- Classic Kimi-Linear Running Header (Straight Manus Logo + Serif Title + Small Caps) ----
 \pagestyle{fancy}
 \fancyhf{}
-\fancyhead[L]{\raisebox{-0.18\height}{\includegraphics[height=1.05em]{assets/manus_logo.png}}\hspace{0.45em}\small SHRF \& SHRF-Omega: Dual-Mode Householder Delta-Rule \& Randomized Associative Memory}
-\fancyhead[R]{\small\textsc{Technical Report}}
+\fancyhead[L]{%
+  \raisebox{-0.22\height}{\includegraphics[height=9.2pt]{assets/manus_logo.png}}%
+  \hspace{5pt}{\color{manusMuted}\rule[-2pt]{0.5pt}{10pt}}\hspace{5pt}%
+  {\small\color{manusInk}SHRF \& SHRF-Omega v3: Dual-Mode Householder Delta-Forest}%
+}
+\fancyhead[R]{\small\scshape\color{manusInk}Technical Report}
 \fancyfoot[C]{\small\thepage}
 \renewcommand{\headrulewidth}{0.55pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{black}\leaders\hrule height \headrulewidth\hfill}}
 \renewcommand{\footrulewidth}{0pt}
 
-\fancypagestyle{firstpage}{
-  \fancyhf{}
-  \renewcommand{\headrulewidth}{0pt}
-  \renewcommand{\footrulewidth}{0pt}
+% ---- Pure-White Academic Algorithm Box (Unbreakable, Clean Rules) ----
+\newcounter{shrfalgo}
+\newtcolorbox[use counter=shrfalgo]{algobox}[2][]{%
+  enhanced,
+  breakable=false,
+  colback=white,
+  colframe=black!85,
+  colbacktitle=white,
+  coltitle=black,
+  boxrule=0.65pt,
+  toprule=1.1pt,
+  bottomrule=1.1pt,
+  leftrule=0pt,
+  rightrule=0pt,
+  arc=0pt,
+  outer arc=0pt,
+  left=4pt,
+  right=4pt,
+  top=4pt,
+  bottom=5pt,
+  toptitle=3.5pt,
+  bottomtitle=3.5pt,
+  titlerule=0.55pt,
+  titlerule style={black!75},
+  fonttitle=\small\bfseries,
+  title={Algorithm~\thetcbcounter: #2},
+  before skip=9pt,
+  after skip=9pt,
+  #1
 }
 
-% ---- Listings Style (Kimi Linear Page 15 / Appendix C aesthetic) ----
+% ---- Pure-White Non-Breaking Code Listing Card (Zero Orphan Splits) ----
+\newtcolorbox{codecard}[2][]{%
+  enhanced,
+  breakable=false,
+  colback=white,
+  colframe=black!30,
+  colbacktitle=rowTint,
+  coltitle=black,
+  boxrule=0.5pt,
+  arc=2pt,
+  left=4pt,
+  right=4pt,
+  top=3pt,
+  bottom=3pt,
+  toptitle=3.5pt,
+  bottomtitle=3.5pt,
+  fonttitle=\footnotesize\bfseries,
+  title={#2},
+  before skip=8pt,
+  after skip=8pt,
+  #1
+}
+
+% ---- Code Listings Styling (Pure White Background, Crisp Monospace) ----
 \lstdefinestyle{shrfpy}{
   language=Python,
-  basicstyle=\ttfamily\scriptsize,
-  keywordstyle=\color{codeKw}\bfseries,
-  commentstyle=\color{codeCom}\itshape,
+  basicstyle=\ttfamily\fontsize{7.4}{8.8}\selectfont\color{manusInk},
+  keywordstyle=\bfseries\color{codeKw},
+  commentstyle=\itshape\color{codeCom},
   stringstyle=\color{codeStr},
   numbers=left,
-  numberstyle=\tiny\color{kimiSlate},
-  numbersep=6pt,
+  numberstyle=\tiny\color{manusMuted},
+  numbersep=7pt,
+  frame=none,
+  backgroundcolor=\color{white},
   breaklines=true,
-  breakatwhitespace=false,
-  postbreak=\mbox{\textcolor{kimiSlate}{$\hookrightarrow$}\space},
-  frame=tb,
-  framerule=0.5pt,
-  rulecolor=\color{codeFrame},
-  backgroundcolor=\color{codeBg},
   showstringspaces=false,
   tabsize=4,
-  xleftmargin=14pt,
-  aboveskip=6pt,
-  belowskip=6pt
+  xleftmargin=12pt,
+  aboveskip=2pt,
+  belowskip=2pt
+}
+
+\lstdefinestyle{shrfdiff}{
+  language=Python,
+  basicstyle=\ttfamily\fontsize{6.6}{7.9}\selectfont\color{manusInk},
+  keywordstyle=\bfseries\color{codeKw},
+  commentstyle=\itshape\color{codeCom},
+  stringstyle=\color{codeStr},
+  numbers=left,
+  numberstyle=\tiny\color{manusMuted},
+  numbersep=5pt,
+  frame=tb,
+  rulecolor=\color{black!55},
+  backgroundcolor=\color{white},
+  breaklines=true,
+  showstringspaces=false,
+  tabsize=2,
+  xleftmargin=11pt,
+  aboveskip=2pt,
+  belowskip=2pt,
+  escapeinside={(*@}{@*)}
 }
 
 \lstdefinestyle{shrfrust}{
-  basicstyle=\ttfamily\scriptsize,
-  morekeywords={pub,fn,struct,impl,let,mut,for,in,if,else,while,loop,return,usize,u64,u32,i32,f32,i8,u8,const,unsafe,match,Some,None,Option,Vec,Self},
-  keywordstyle=\color{codeKw}\bfseries,
-  commentstyle=\color{codeCom}\itshape,
+  language=C,
+  morekeywords={pub,fn,let,mut,struct,impl,for,in,while,if,else,return,usize,u64,u32,u8,i8,f32,Option,Some,None,Vec,unsafe},
+  basicstyle=\ttfamily\fontsize{7.4}{8.8}\selectfont\color{manusInk},
+  keywordstyle=\bfseries\color{codeKw},
+  commentstyle=\itshape\color{codeCom},
   stringstyle=\color{codeStr},
-  morecomment=[l]{//},
-  morestring=[b]",
   numbers=left,
-  numberstyle=\tiny\color{kimiSlate},
-  numbersep=6pt,
+  numberstyle=\tiny\color{manusMuted},
+  numbersep=7pt,
+  frame=none,
+  backgroundcolor=\color{white},
   breaklines=true,
-  postbreak=\mbox{\textcolor{kimiSlate}{$\hookrightarrow$}\space},
-  frame=tb,
-  framerule=0.5pt,
-  rulecolor=\color{codeFrame},
-  backgroundcolor=\color{codeBg},
   showstringspaces=false,
   tabsize=4,
-  xleftmargin=14pt,
-  aboveskip=6pt,
-  belowskip=6pt
+  xleftmargin=12pt,
+  aboveskip=2pt,
+  belowskip=2pt
+}
+
+\lstdefinestyle{shrfbash}{
+  language=bash,
+  basicstyle=\ttfamily\fontsize{7.4}{8.8}\selectfont\color{manusInk},
+  commentstyle=\itshape\color{codeCom},
+  numbers=left,
+  numberstyle=\tiny\color{manusMuted},
+  numbersep=7pt,
+  frame=none,
+  backgroundcolor=\color{white},
+  breaklines=true,
+  showstringspaces=false,
+  xleftmargin=12pt,
+  aboveskip=2pt,
+  belowskip=2pt
+}
+
+% ---- SWE-2 Pure-White Plot Style & Direct Pill Badge Style ----
+\pgfplotsset{
+  sweWhite/.style={
+    axis background/.style={fill=white},
+    axis line style={draw=none},
+    tick style={draw=none},
+    major grid style={dotted, color=black!22, line width=0.55pt},
+    grid=major,
+    label style={font=\sffamily\scriptsize\bfseries, color=manusInk},
+    tick label style={font=\sffamily\scriptsize, color=manusSlate},
+    title style={font=\sffamily\footnotesize\bfseries, color=manusInk, at={(0,1.03)}, anchor=south west},
+    clip=false
+  }
+}
+
+\tikzset{
+  swePill/.style={
+    font=\sffamily\fontsize{6.2}{6.8}\selectfont\bfseries,
+    inner xsep=3.2pt,
+    inner ysep=1.6pt,
+    rounded corners=1.2pt,
+    text=white
+  },
+  swePillMuted/.style={
+    font=\sffamily\fontsize{6.2}{6.8}\selectfont\bfseries,
+    inner xsep=3.2pt,
+    inner ysep=1.6pt,
+    rounded corners=1.2pt,
+    fill=peerBot,
+    text=manusSlate
+  }
 }
 
 % ---- Math Macros ----
-\DeclareMathOperator{\Diag}{Diag}
-\DeclareMathOperator{\diag}{diag}
-\DeclareMathOperator{\Tril}{Tril}
-\DeclareMathOperator{\StrictTril}{StrictTril}
-\DeclareMathOperator{\tr}{tr}
-\DeclareMathOperator{\clip}{clip}
-\DeclareMathOperator{\sg}{sg}
-\DeclareMathOperator{\vecop}{vec}
-\DeclareMathOperator{\logsumexp}{logsumexp}
-\DeclareMathOperator{\SiLU}{SiLU}
-\DeclareMathOperator{\RMSNorm}{RMSNorm}
-\DeclareMathOperator{\ShortConv}{ShortConv}
-\DeclareMathOperator{\TopKSoftmax}{TopKSoftmax}
-
 \newcommand{\R}{\mathbb{R}}
 \newcommand{\Z}{\mathbb{Z}}
 \newcommand{\Ssp}{\mathbb{S}}
-\newcommand{\kred}[1]{\textcolor{kimiRed}{#1}}
-\newcommand{\kblue}[1]{\textcolor{kimiBlue}{#1}}
-\newcommand{\kteal}[1]{\textcolor{kimiTeal}{#1}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\bI}{\mathbf{I}}
+\newcommand{\bS}{\mathbf{S}}
+\newcommand{\bK}{\mathbf{K}}
+\newcommand{\bQ}{\mathbf{Q}}
+\newcommand{\bV}{\mathbf{V}}
+\newcommand{\bW}{\mathbf{W}}
+\newcommand{\bU}{\mathbf{U}}
+\newcommand{\bY}{\mathbf{Y}}
+\newcommand{\bD}{\mathbf{D}}
+\newcommand{\bE}{\mathbf{E}}
+\newcommand{\bP}{\mathbf{P}}
+\newcommand{\bH}{\mathbf{H}}
+\newcommand{\bM}{\mathbf{M}}
+\newcommand{\bA}{\mathbf{A}}
+\newcommand{\bB}{\mathbf{B}}
+\newcommand{\bO}{\mathbf{O}}
+\newcommand{\bT}{\mathbf{T}}
+\newcommand{\bX}{\mathbf{X}}
+\newcommand{\bC}{\mathbf{C}}
+\newcommand{\bG}{\mathbf{G}}
+\newcommand{\bL}{\mathbf{L}}
+\newcommand{\bx}{\bm{x}}
 \newcommand{\bk}{\bm{k}}
 \newcommand{\bq}{\bm{q}}
 \newcommand{\bv}{\bm{v}}
-\newcommand{\bx}{\bm{x}}
-\newcommand{\by}{\bm{y}}
 \newcommand{\bw}{\bm{w}}
 \newcommand{\bu}{\bm{u}}
+\newcommand{\by}{\bm{y}}
+\newcommand{\bo}{\bm{o}}
 \newcommand{\ba}{\bm{a}}
 \newcommand{\bb}{\bm{b}}
-\newcommand{\bo}{\bm{o}}
 \newcommand{\balpha}{\bm{\alpha}}
-\newcommand{\bbeta}{\bm{\beta}}
 \newcommand{\bgamma}{\bm{\gamma}}
 \newcommand{\bmu}{\bm{\mu}}
 \newcommand{\bnu}{\bm{\nu}}
-\newcommand{\bell}{\bm{\ell}}
-\newcommand{\bS}{\bm{S}}
-\newcommand{\bD}{\bm{D}}
-\newcommand{\bK}{\bm{K}}
-\newcommand{\bQ}{\bm{Q}}
-\newcommand{\bV}{\bm{V}}
-\newcommand{\bW}{\bm{W}}
-\newcommand{\bU}{\bm{U}}
-\newcommand{\bY}{\bm{Y}}
-\newcommand{\bI}{\bm{I}}
-\newcommand{\bA}{\bm{A}}
-\newcommand{\bM}{\bm{M}}
-\newcommand{\bO}{\bm{O}}
-\newcommand{\bP}{\bm{P}}
-\newcommand{\bH}{\bm{H}}
-\newcommand{\bE}{\bm{E}}
-\newcommand{\bT}{\bm{T}}
-\newcommand{\bL}{\bm{L}}
-\newcommand{\bR}{\bm{R}}
+\newcommand{\bphi}{\bm{\phi}}
+\DeclareMathOperator{\Diag}{Diag}
+\DeclareMathOperator{\Tril}{Tril}
+\DeclareMathOperator{\StrictTril}{StrictTril}
+\DeclareMathOperator{\RMSNorm}{RMSNorm}
+\DeclareMathOperator{\ShortConv}{ShortConv}
+\DeclareMathOperator{\SiLU}{SiLU}
+\DeclareMathOperator{\sg}{sg}
+\DeclareMathOperator{\tr}{tr}
+\newcommand{\dred}[1]{\textcolor{decayRed}{#1}}
+\newcommand{\bblue}[1]{\textcolor{betaBlue}{#1}}
 
-\setlength{\parskip}{3.5pt}
-\setlength{\parindent}{0pt}
-\emergencystretch=2em
-
+% ============================================================================
 \begin{document}
+\thispagestyle{plain}
 
-% ============================================================================
-% TITLE BLOCK (Exact Kimi Linear Technical Report Front-Page Design)
-% ============================================================================
-\thispagestyle{firstpage}
-
-\vspace*{-18pt}
-\noindent\rule{\linewidth}{1.8pt}
-\vspace{4pt}
+% ---- KIMI-LINEAR TITLE PAGE WITH STRAIGHT CENTERED MANUS LOGO LOCKUP ----
 \begin{center}
-  {\Large\scshape
-    \raisebox{-0.22\height}{\includegraphics[height=1.55em]{assets/manus_logo.png}}\hspace{0.45em}SHRF \& SHRF-Omega:\\[3pt]
-    Dual-Mode Householder Delta-Rule and\\[1pt]
-    Randomized Associative Sequence Memory
-  }
-\end{center}
-\vspace{3pt}
-\noindent\rule{\linewidth}{1.8pt}
-
-\vspace{4pt}
-\begin{center}
-  {\small\scshape Technical Report of SHRF \& SHRF-Omega}\\[6pt]
-  {\normalsize\bfseries Manus Labs}\\[3pt]
+  % Clean, straight, centered brand mark above the top rule (never drooping inline!)
+  \includegraphics[height=20pt]{assets/manus_logo.png}\\[6pt]
+  \rule{\linewidth}{1.5pt}\\[7pt]
+  {\Large\scshape SHRF \& SHRF-Omega v3:\\[2pt]
+  Dual-Mode Householder Delta-Forest, Randomized Associative Routing,\\[1pt]
+  and Zero-Dependency Native Rust Inference}\\[6pt]
+  \rule{\linewidth}{1.5pt}\\[6pt]
+  {\small\scshape Technical Report of Manus Labs}\\[6pt]
+  {\normalsize\bfseries Manus Labs Research Team}\\[3pt]
   {\small
-    \faGithub\;\url{https://github.com/qaddasd/SHRF}
-    \qquad\qquad
-    \faTelegramPlane\;\url{https://t.me/manus_labs}
+    \faGithub~\href{https://github.com/qaddasd/SHRF}{\texttt{https://github.com/qaddasd/SHRF}}
+    \qquad
+    \faTelegram~\href{https://t.me/manus_labs}{\texttt{https://t.me/manus\_labs}}
   }
 \end{center}
 
 \vspace{2pt}
 
-% ---- Sections ----
 \input{sections/01_intro}
 \input{sections/02_prelim}
 \input{sections/03_omega_v3}
@@ -265,11 +381,10 @@
 \input{sections/05_experiments}
 \input{sections/06_discussions_related_conclusion}
 
-% ---- References ----
+\vspace{10pt}
 \bibliographystyle{plain}
 \bibliography{references}
 
-% ---- Appendices ----
 \clearpage
 \appendix
 \input{sections/07_appendices}

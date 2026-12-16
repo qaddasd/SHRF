@@ -1,172 +1,335 @@
 % ============================================================================
-% SECTION 4: HYBRID ARCHITECTURE, PACKED ISOLATION & SYSTEMS STACK
-% ============================================================================
-\section{The Hybrid-v3 Architecture, Packed Isolation, and Systems Stack}
+\section{Hybrid-v3 Architecture, Training Isolation, and Native Systems Stack}
 \label{sec:arch_systems}
 
-\subsection{Modular Layer Composition and the Hybrid-v3 (3:1) Schedule}
-\label{sec:hybrid_v3}
+A recurrent sequence layer achieves frontier utility only when co-designed with its macro decoder topology, packed-training isolation guarantees, GPU execution runtime, and edge deployment engine. This section details our 3:1 \texttt{hybrid\_v3} decoder, end-to-end \texttt{reset\_mask} isolation, static-cache pinned-AMP CUDA Graphs, and zero-dependency native Rust ecosystem.
 
-Pure linear-state models offer strictly constant per-token memory and $O(T)$ prefill, whereas softmax attention excels at verbatim multi-token span copying and arbitrary random-access retrieval \cite{jelassi2024repeat,wen2024rnns}. \texttt{SHRFDecoder} supports arbitrary per-layer schedules mixing \texttt{"omega"}, \texttt{"omega\_v2"}, \texttt{"omega\_v3"}, \texttt{"shrf"}, \texttt{"gqa"}, \texttt{"swa"}, \texttt{"local"}, and \texttt{"gated\_local"} blocks, paired with dense SwiGLU or static trace-safe \texttt{SwiGLUMoE} channel-mixing layers and optional fixed-step PonderNet adaptive computation \cite{banino2021pondernet}. Following the empirically established 3:1 linear-to-attention trade-off \cite{lieber2024jamba,kimi2025linear}, our canonical \textbf{\texttt{hybrid\_v3}} preset interleaves three \texttt{omega\_v3} layers with one Grouped-Query Attention (\texttt{gqa}) layer \cite{ainslie2023gqa}:
+\subsection{Hybrid-v3 (3:1) Inter-Layer Composition, SwiGLU/MoE, and PonderNet}
+\label{sec:hybrid_arch}
+
+\texttt{SHRFDecoder} (\texttt{shrf/decoder.py}) composes arbitrary per-layer token-mixer schedules from \texttt{"omega"}, \texttt{"omega\_v2"}, \texttt{"omega\_v3"}, \texttt{"shrf"}, \texttt{"gqa"}, \texttt{"swa"}, \texttt{"local"}, and \texttt{"gated\_local"} blocks, each paired with pre-norm RMSNorm and either dense SwiGLU or static trace-safe \texttt{SwiGLUMoE} channel mixers (plus optional fixed-step PonderNet \cite{banino2021pondernet} adaptive compute with a geometric halting KL penalty). Following the empirical 3:1 linear-to-global ratio established across modern hybrid models \cite{lieber2024jamba,blakeman2025nemotronh,kimi2025linear}, our canonical \texttt{hybrid\_v3} schedule interleaves three \texttt{omega\_v3} layers per one Grouped-Query Attention (\texttt{gqa}) layer \cite{ainslie2023gqa}:
 \begin{equation}
   \mathrm{layer\_types}(\texttt{"hybrid\_v3"}, L)
-  = \bigl(\underbrace{\texttt{omega\_v3},\; \texttt{omega\_v3},\; \texttt{omega\_v3},\; \texttt{gqa}}_{4\text{-layer block}}\bigr)^{\times \lceil L/4 \rceil}_{1:L},
-  \label{eq:hybrid_v3}
+  = \bigl(\texttt{omega\_v3},\; \texttt{omega\_v3},\; \texttt{omega\_v3},\; \texttt{gqa}\bigr)^{\times \lceil L/4 \rceil}_{1:L}.
+  \label{eq:hybrid_schedule}
 \end{equation}
-reducing KV-cache memory by $75\%$ relative to pure GQA while preserving both length-extrapolated Householder state tracking and verbatim multi-token span copy. All GQA layers use a zero-copy 4D broadcast view \texttt{[B*KV, groups, T, D]} so PyTorch's Memory-Efficient SDPA backend remains active even on Turing GPUs where \texttt{enable\_gqa=True} falls back to slow math attention, while Sliding-Window Attention (\texttt{swa}) replaces per-block Python loops with batched \texttt{unfold} windows ($2.70\times$ faster at $T{=}32\text{K}$). Figure~\ref{fig:arch} illustrates the complete \texttt{hybrid\_v3} and \texttt{SHRFDeltaLayer} micro-architecture.
+This uniform 3:1 pattern reduces KV-cache memory by exactly $75\%$ across arbitrary context lengths while retaining periodic global attention for unconstrained verbatim span recall. Within every \texttt{gqa} layer, we reshape queries into a zero-copy 4D tensor \texttt{[B*H\_kv, H\_q/H\_kv, T, d\_h]} so PyTorch's fused Memory-Efficient SDPA remains active on Turing GPUs without materializing $H_q$-replicated KV copies. Within \texttt{swa} (Sliding-Window Attention, $W{=}256$) layers, we replaced Python window loops with a batched \texttt{unfold} kernel, accelerating forward+backward by $1.83\times$ at $T{=}8\text{K}$ ($154.2 \to 84.3$\,ms) and $3.18\times$ at $T{=}32\text{K}$ ($957.1 \to 301.0$\,ms).
 
-% ---- FIGURE 3: Full-Width Kimi-Linear-Style Vector TikZ Architecture Diagram ----
-\begin{figure}[htbp]
+Figure~\ref{fig:arch} presents the complete \texttt{hybrid\_v3} macro architecture alongside two zoomed panels (styled after MiniMax M4's clean white-canvas schematic): the Top-Right panel visualizes our salted 3-round overlapping-WHT SORF and 2-table Power-of-Two-Choices router together with miniature $4{\times}8$ slot-load heatmaps comparing deterministic collapse ($8.00\times$ hard imbalance, $46.9\%$ recall) against salted load spreading ($1.76\times$ imbalance, $94.7\%$ recall), while the Bottom-Right panel details the internal dual-branch \texttt{SHRFDeltaLayer} dataflow.
+
+% ---- FIGURE 4: Pure-White MiniMax M4-Style Architecture + Slot-Collision Heatmaps ----
+\begin{figure}[t!]
 \centering
 \begin{tikzpicture}[
+  font=\sffamily,
   >=Stealth,
-  node distance=4.5mm and 6mm,
-  box/.style={draw=black!80, line width=0.7pt, rounded corners=2.5pt, minimum height=5.2mm, inner xsep=5pt, inner ysep=2pt, font=\scriptsize\sffamily, align=center},
-  sbox/.style={draw=black!75, line width=0.65pt, rounded corners=2pt, minimum height=4.5mm, inner xsep=3.5pt, inner ysep=1.5pt, font=\tiny\sffamily, align=center},
-  op/.style={draw=black!80, circle, line width=0.65pt, inner sep=0.6pt, minimum size=3.4mm, font=\tiny\bfseries, fill=white},
-  arr/.style={->, line width=0.65pt, black!80},
-  darr/.style={->, dashed, line width=0.65pt, kimiSlate}
+  scale=0.80,
+  transform shape,
+  scard/.style={draw=manusSlate!45, rounded corners=2.5pt, line width=0.55pt, inner sep=3.2pt, align=center, font=\sffamily\tiny},
+  mblk/.style={draw=manusSlate!55, rounded corners=2.5pt, line width=0.6pt, minimum width=21mm, minimum height=5.8mm, align=center, font=\sffamily\tiny\bfseries},
+  pcircle/.style={draw=manusInk!75, circle, inner sep=0.8pt, font=\sffamily\tiny\bfseries, fill=white},
+  arr/.style={->, line width=0.65pt, color=manusInk!80},
+  darr/.style={->, densely dashed, line width=0.65pt}
 ]
+  % ==================== LEFT: MACRO 3:1 HYBRID STACK (Pure White) ====================
+  \node[scard, fill=white, minimum width=19mm] (emb) at (0, 0.25) {\textbf{Embedding}\\{\tiny + \texttt{reset\_mask}}};
 
-  % ========== LEFT COLUMN: Macro 3:1 Hybrid-v3 Stack ==========
-  % Bottom 3x Omega-v3 block
-  \node[box, fill=boxCream, minimum width=22mm] (ln1a) {RMSNorm};
-  \node[box, fill=boxBlue, minimum width=22mm, above=4.5mm of ln1a] (om) {\textbf{Omega-v3}\\(\texttt{SHRFDelta})};
-  \node[op, above=3.5mm of om] (add1a) {$+$};
-  \node[box, fill=boxCream, minimum width=22mm, above=3.5mm of add1a] (ln2a) {RMSNorm};
-  \node[box, fill=boxPurple, minimum width=22mm, above=4.5mm of ln2a] (ffna) {SwiGLU / MoE};
-  \node[op, above=3.5mm of ffna] (add2a) {$+$};
+  \node[mblk, fill=accentAmberSoft, draw=accentAmber!85] (om1) at (0, 1.55) {Omega-v3\\[-1pt]{\tiny Layer $n{-}3$}};
+  \node[pcircle] (p1) at (0, 2.38) {$+$};
+  \node[mblk, fill=accentCoralSoft, draw=accentCoral!80] (ff1) at (0, 3.12) {SwiGLU / MoE};
+  \node[pcircle] (p2) at (0, 3.86) {$+$};
 
+  \node[mblk, fill=accentAmberSoft, draw=accentAmber!85] (om2) at (0, 4.66) {Omega-v3\\[-1pt]{\tiny Layers $n{-}2, n{-}1$}};
+  \node[pcircle] (p3) at (0, 5.48) {$+$};
+  \node[mblk, fill=accentCoralSoft, draw=accentCoral!80] (ff2) at (0, 6.22) {SwiGLU / MoE};
+  \node[pcircle] (p4) at (0, 6.96) {$+$};
+
+  \node[mblk, fill=manusBlue!14, draw=manusBlue] (gqa) at (0, 7.78) {GQA (RoPE)\\[-1pt]{\tiny Layer $n$ (1:3)}};
+  \node[pcircle] (p5) at (0, 8.60) {$+$};
+  \node[mblk, fill=accentCoralSoft, draw=accentCoral!80] (ff3) at (0, 9.34) {SwiGLU / MoE};
+  \node[pcircle] (p6) at (0, 10.08) {$+$};
+
+  \node[scard, fill=accentEmeraldSoft, draw=accentEmerald!85, minimum width=21mm] (lmh) at (0, 11.02) {\textbf{Chunked CE}\\{\tiny LM Head}};
+  \node[font=\sffamily\tiny\bfseries, text=manusInk] (outlbl) at (0, 11.95) {Output};
+
+  % Macro outer frame (pure white fill, thin gray border)
   \begin{scope}[on background layer]
-    \node[draw=black!70, line width=0.8pt, rounded corners=4pt, fill=gray!5, fit=(ln1a)(om)(add1a)(ln2a)(ffna)(add2a), inner xsep=7pt, inner ysep=5pt] (blkA) {};
+    \node[draw=manusSlate!50, fill=white, rounded corners=5pt, line width=0.7pt, fit=(om1)(ff3)(p6), inner xsep=7pt, inner ysep=5pt] (macroBox) {};
   \end{scope}
-  \node[left=2.5mm of blkA, font=\scriptsize\bfseries] {$3\times$};
 
-  % Top 1x GQA block
-  \node[box, fill=boxCream, minimum width=22mm, above=8mm of add2a] (ln1b) {RMSNorm};
-  \node[box, fill=boxRose, minimum width=22mm, above=4.5mm of ln1b] (gqa) {\textbf{GQA} (RoPE,\\QK-Norm)};
-  \node[op, above=3.5mm of gqa] (add1b) {$+$};
-  \node[box, fill=boxCream, minimum width=22mm, above=3.5mm of add1b] (ln2b) {RMSNorm};
-  \node[box, fill=boxPurple, minimum width=22mm, above=4.5mm of ln2b] (ffnb) {SwiGLU / MoE};
-  \node[op, above=3.5mm of ffnb] (add2b) {$+$};
+  % Residual connections & spine
+  \draw[arr] (emb) -- (om1);
+  \draw[arr] (om1) -- (p1); \draw[arr] (p1) -- (ff1); \draw[arr] (ff1) -- (p2);
+  \draw[arr] (p2) -- (om2); \draw[arr] (om2) -- (p3); \draw[arr] (p3) -- (ff2); \draw[arr] (ff2) -- (p4);
+  \draw[arr] (p4) -- (gqa); \draw[arr] (gqa) -- (p5); \draw[arr] (p5) -- (ff3); \draw[arr] (ff3) -- (p6);
+  \draw[arr] (p6) -- (lmh); \draw[arr] (lmh) -- (outlbl);
 
-  \begin{scope}[on background layer]
-    \node[draw=black!70, line width=0.8pt, rounded corners=4pt, fill=gray!5, fit=(ln1b)(gqa)(add1b)(ln2b)(ffnb)(add2b), inner xsep=7pt, inner ysep=5pt] (blkB) {};
-  \end{scope}
-  \node[left=2.5mm of blkB, font=\scriptsize\bfseries] {$1\times$};
+  \foreach \src/\dst/\yoff in {emb/p1/0.92, p1/p2/2.38, p2/p3/3.86, p3/p4/5.48, p4/p5/6.96, p5/p6/8.60} {
+    \draw[arr] (0, \yoff) -- (-1.22, \yoff) |- (\dst.west);
+  }
 
-  % Input / Output arrows for macro stack
-  \coordinate (inpt) at ($(ln1a.south)+(0,-6mm)$);
-  \coordinate (outpt) at ($(add2b.north)+(0,5.5mm)$);
-  \draw[arr] (inpt) node[below, font=\tiny\sffamily] {Tokens + \texttt{reset\_mask}} -- (ln1a);
-  \draw[arr] (ln1a) -- (om); \draw[arr] (om) -- (add1a);
-  \draw[arr] (add1a) -- (ln2a); \draw[arr] (ln2a) -- (ffna); \draw[arr] (ffna) -- (add2a);
-  \draw[arr] (add2a) -- (ln1b);
-  \draw[arr] (ln1b) -- (gqa); \draw[arr] (gqa) -- (add1b);
-  \draw[arr] (add1b) -- (ln2b); \draw[arr] (ln2b) -- (ffnb); \draw[arr] (ffnb) -- (add2b);
-  \draw[arr] (add2b) -- (outpt) node[above, font=\tiny\sffamily] {Chunked CE / Logits};
+  % Left ratio tags
+  \node[font=\sffamily\tiny\bfseries, text=manusBlueDeep, align=center] at (-1.95, 4.6) {$3\times$\\Omega};
+  \node[font=\sffamily\tiny\bfseries, text=accentCoral, align=center] at (-1.95, 7.8) {$1\times$\\GQA};
 
-  % Residual skip connections
-  \draw[arr] ($(ln1a.south)+(0,-2.5mm)$) -- ++(-13.5mm,0) |- (add1a.west);
-  \draw[arr] ($(add1a.north)+(0,1.6mm)$) -- ++(-13.5mm,0) |- (add2a.west);
-  \draw[arr] ($(ln1b.south)+(0,-2.5mm)$) -- ++(-13.5mm,0) |- (add1b.west);
-  \draw[arr] ($(add1b.north)+(0,1.6mm)$) -- ++(-13.5mm,0) |- (add2b.west);
+  % ==================== TOP-RIGHT: SALTED SORF + 2-TABLE + HEATMAPS ====================
+  \draw[draw=manusSlate!60, densely dashed, rounded corners=5pt, fill=white, line width=0.75pt]
+    (2.15, 6.72) rectangle (13.35, 11.20);
 
-  % ========== RIGHT LOWER BOX: Zoomed SHRFDeltaLayer (Omega-v3) ==========
-  \node[sbox, fill=boxBlue, minimum width=22mm] (fproj) at (7.35, 0.25) {\textbf{Fused Linear Projection} (\texttt{\_w\_cat\_cache})};
+  % Mini legend inside top-right box
+  \fill[accentCoral!80, rounded corners=1pt] (7.85, 10.78) rectangle (8.12, 11.02);
+  \node[anchor=west, font=\sffamily\tiny\bfseries, text=manusInk] at (8.18, 10.90) {Hot-Slot Collision};
+  \fill[manusBlue!85, rounded corners=1pt] (10.15, 10.78) rectangle (10.42, 11.02);
+  \node[anchor=west, font=\sffamily\tiny\bfseries, text=manusInk] at (10.48, 10.90) {Salted SORF Spread};
 
-  % Semantic branch (left half of zoom)
-  \node[sbox, fill=boxCream, above left=6mm and 8mm of fproj.north] (sconv) {ShortConv + SiLU\\L2Norm + RoPE};
-  \node[sbox, fill=boxRose, above=5mm of sconv, minimum width=29mm] (semkda) {\textbf{Semantic Householder KDA}\\$\beta_t\!\in\!(0,2]$, $\Diag(\balpha_t)$\\Chunkwise WY (\texttt{return\_pred})};
+  % Left side of Top-Right: 3-Round SORF + 2-Table Router + Top-k bar chart
+  \node[scard, fill=accentVioletSoft, draw=accentViolet, minimum width=24mm] (sorf) at (3.80, 7.55) {\textbf{64-bit \texttt{route\_salt} $s_b$}\\{\tiny 3-Round WHT SORF $\bQ_{a,t}$}};
+  \node[scard, fill=manusBlue!12, draw=manusBlue, minimum width=24mm] (twotab) at (3.80, 8.85) {\textbf{2-Table Dual-Hash}\\{\tiny $J_0{=}\lfloor J/2\rfloor \mid J_1{=}J{-}J_0$}};
 
-  % Associative branch (right half of zoom)
-  \node[sbox, fill=boxGreen, above right=6mm and 8mm of fproj.north] (sorf) {\textbf{3-Round SORF / 2-Table}\\Salted $\bQ_{a,t}(s_b)$ + Top-$k$ Router};
-  \node[sbox, fill=boxBlue, above=5mm of sorf, minimum width=30mm] (assoc) {\textbf{Sparse Assoc.\ Delta Slots}\\$H_a \times J$ slots ($\beta_t^{\text{assoc}} r_t$)\\Broadcast WY (\texttt{\_\_ballot\_sync})};
+  % Mini Joint Top-k Softmax bar histogram
+  \node[font=\sffamily\tiny\bfseries, text=manusBlueDeep] at (3.80, 10.72) {Joint Top-$k$ Softmax};
+  \draw[manusSlate!60, line width=0.5pt] (2.65, 9.80) -- (4.95, 9.80);
+  \foreach \i/\h/\hi in {0/0.22/0, 1/0.68/1, 2/0.16/0, 3/0.28/0, 4/0.18/0, 5/0.64/1, 6/0.24/0, 7/0.14/0} {
+    \pgfmathsetmacro{\bx}{2.72 + \i*0.275}
+    \ifnum\hi=1
+      \fill[manusBlue!85, rounded corners=0.6pt] (\bx, 9.81) rectangle (\bx+0.20, 9.81+\h);
+    \else
+      \fill[peerBot, rounded corners=0.6pt] (\bx, 9.81) rectangle (\bx+0.20, 9.81+\h);
+    \fi
+  }
+  \draw[arr, manusBlue] (sorf) -- (twotab);
+  \draw[arr, manusBlue] (twotab) -- (3.80, 9.75);
 
-  % Prior surprise link from Semantic to Associative
-  \draw[arr, kimiRed, line width=0.75pt] (semkda.east) -- node[above, font=\tiny, text=kimiRed, fill=boxBlue!18, inner sep=1pt] {$\bm{e}_t^{\text{prior}}$} (assoc.west);
+  % Right side of Top-Right: TWO miniature 4x8 slot-load heatmaps
+  % Heatmap 1: Deterministic A_route (hot-slot collapse!)
+  \draw[draw=manusSlate!45, fill=white, rounded corners=3pt] (6.05, 7.25) rectangle (9.35, 10.35);
+  \node[font=\sffamily\tiny\bfseries, text=accentCoral] at (7.70, 10.10) {Deterministic $\hat{\bA}_{\text{route}}$};
+  \node[font=\sffamily\fontsize{5}{5}\selectfont, text=manusSlate] at (7.70, 9.78) {Imbal.\ $8.00\times$ $\cdot$ Recall $46.9\%$};
+  \foreach \row in {0,1,2,3} {
+    \foreach \col in {0,1,2,3,4,5,6,7} {
+      \pgfmathsetmacro{\cx}{6.28 + \col*0.36}
+      \pgfmathsetmacro{\cy}{7.68 + \row*0.44}
+      \ifnum\col=0
+        \fill[accentCoral!88] (\cx, \cy) rectangle (\cx+0.28, \cy+0.34);
+      \else\ifnum\col=1
+        \fill[accentCoral!28] (\cx, \cy) rectangle (\cx+0.28, \cy+0.34);
+      \else
+        \fill[gridLight!70] (\cx, \cy) rectangle (\cx+0.28, \cy+0.34);
+      \fi\fi
+    }
+  }
+  \node[font=\sffamily\fontsize{5}{5}\selectfont, text=manusSlate] at (7.70, 7.45) {Slots $j = 0 \dots 7$};
 
-  % Concat + RMSNorm + Sigmoid Gate + W_o
-  \coordinate (midtop) at ($(semkda.north)!0.5!(assoc.north)$);
-  \node[sbox, fill=boxCream, minimum width=34mm] (onorm) at ($(midtop)+(0, 8.5mm)$) {Concat + Per-Head RMSNorm};
-  \node[op, above=4mm of onorm] (ogate) {$\times$};
-  \node[sbox, fill=boxGreen, right=7mm of ogate] (sigg) {$\sigma(\bW_{o,\text{gate}}\bx_t)$};
-  \node[sbox, fill=boxGray, minimum width=28mm, above=4mm of ogate] (wo) {Output Projection $\bW_o$};
+  % Heatmap 2: Salted SORF / 2-Table (uniform spread!)
+  \draw[draw=manusBlue!55, fill=white, rounded corners=3pt] (9.75, 7.25) rectangle (13.05, 10.35);
+  \node[font=\sffamily\tiny\bfseries, text=manusBlueDeep] at (11.40, 10.10) {Salted SORF / 2-Table};
+  \node[font=\sffamily\fontsize{5}{5}\selectfont, text=manusBlueDeep] at (11.40, 9.78) {Imbal.\ $1.76\times$ $\cdot$ Recall $94.7\%$};
+  \foreach \row in {0,1,2,3} {
+    \foreach \col in {0,1,2,3,4,5,6,7} {
+      \pgfmathsetmacro{\cx}{9.98 + \col*0.36}
+      \pgfmathsetmacro{\cy}{7.68 + \row*0.44}
+      \fill[gridLight!70] (\cx, \cy) rectangle (\cx+0.28, \cy+0.34);
+    }
+  }
+  \foreach \r/\c/\colc in {0/1/manusBlue, 0/5/accentEmerald, 1/2/manusBlue, 1/7/accentEmerald, 2/0/manusBlue, 2/4/accentEmerald, 3/3/manusBlue, 3/6/accentEmerald} {
+    \pgfmathsetmacro{\cx}{9.98 + \c*0.36}
+    \pgfmathsetmacro{\cy}{7.68 + \r*0.44}
+    \fill[\colc!82] (\cx, \cy) rectangle (\cx+0.28, \cy+0.34);
+  }
+  \draw[manusSlate!45, densely dashed] (11.39, 7.64) -- (11.39, 9.48);
+  \node[font=\sffamily\fontsize{5}{5}\selectfont, text=manusSlate] at (11.40, 7.45) {Table 0 $\mid$ Table 1};
 
-  \draw[arr] (fproj.north) -- ++(0,2.5mm) -| (sconv.south);
-  \draw[arr] (fproj.north) -- ++(0,2.5mm) -| (sorf.south);
-  \draw[arr] (sconv) -- (semkda);
-  \draw[arr] (sorf) -- (assoc);
-  \draw[arr] (semkda.north) |- ($(onorm.south)+(0,-2.2mm)$) -- (onorm.south);
-  \draw[arr] (assoc.north) |- ($(onorm.south)+(0,-2.2mm)$) -- (onorm.south);
-  \draw[arr] (onorm) -- (ogate);
-  \draw[arr] (sigg) -- (ogate);
-  \draw[arr] (ogate) -- (wo);
+  % Connector from Router to Heatmaps
+  \draw[darr, accentCoral] (twotab.east) -- (5.98, 8.85);
+  \draw[darr, manusBlue] (9.38, 8.85) -- (9.72, 8.85);
 
-  \begin{scope}[on background layer]
-    \node[draw=kimiBlue!80, line width=0.85pt, rounded corners=4pt, fill=boxBlue!18,
-          fit=(fproj)(sconv)(semkda)(sorf)(assoc)(onorm)(ogate)(sigg)(wo), inner xsep=7pt, inner ysep=6pt] (zoomOm) {};
-  \end{scope}
-  \node[above=1mm of zoomOm.north, font=\scriptsize\bfseries\sffamily, text=kimiBlue] {Inside \texttt{SHRFDeltaLayer} (\texttt{omega\_v3})};
+  % ==================== BOTTOM-RIGHT: DUAL-BRANCH SHRFDeltaLayer ====================
+  \draw[draw=manusSlate!60, densely dashed, rounded corners=5pt, fill=white, line width=0.75pt]
+    (2.15, 0.25) rectangle (13.35, 6.20);
 
-  % ========== RIGHT UPPER BOX: Systems & Rust Ecosystem ==========
-  \node[sbox, fill=boxGreen, minimum width=33mm] (rusteng) at (5.45, 7.10) {\textbf{Rust \texttt{DecoderEngine}}\\FP32 / Q8\_0 / Q4\_0 AVX2\\Tiled Prefill + \texttt{MatvecPool}};
-  \node[sbox, fill=boxCream, minimum width=33mm, right=6mm of rusteng] (rustepi) {\textbf{Rust \texttt{EpisodicStore}}\\Keyed SipHash-1-3 Table\\+ AVX2 SIMD Recall};
-  \node[sbox, fill=boxPurple, minimum width=33mm, above=5mm of rusteng] (cgdec) {\textbf{Static CUDA Graphs}\\Pinned FP16 Weights\\$B{=}1$ \& $B{>}1$ Zero-Sync};
-  \node[sbox, fill=boxGray, minimum width=33mm, above=5mm of rustepi] (bins) {\textbf{Native Binaries \& Interop}\\\texttt{shrf-cli} $\cdot$ \texttt{shrf-serve} (SSE)\\\texttt{shrf-bench} $\cdot$ ONNX/GGUF/HF};
+  \node[scard, fill=rowTint, draw=manusSlate!50, minimum width=86mm] (proj) at (7.75, 0.85) {\textbf{Fused Linear Projection} (\texttt{\_w\_cat\_cache} $\cdot$ adaptive \texttt{\_FP32LinearFn})};
 
-  \draw[arr] (rusteng) -- (bins);
-  \draw[arr] (rustepi) -- (bins);
-  \draw[arr, dashed] (cgdec) -- (rusteng);
+  % Left branch: Semantic Householder
+  \node[scard, fill=accentAmberSoft, draw=accentAmber!85, minimum width=37mm] (sconv) at (4.75, 2.02) {\textbf{ShortConv ($k{=}4$) + SiLU}\\{\tiny L2Norm + Half-RoPE}};
+  \node[scard, fill=manusBlue!12, draw=manusBlue, minimum width=39mm] (semwy) at (4.75, 3.45) {\textbf{Semantic Householder WY}\\{\tiny $\beta_t \in (0, 2]$, $\Diag(\balpha_t)$}\\{\tiny Direct $\bD,\bE,\bP$ (exact at $\alpha{=}0$)}};
 
-  \begin{scope}[on background layer]
-    \node[draw=kimiTeal!85, line width=0.85pt, rounded corners=4pt, fill=boxGreen!18,
-          fit=(rusteng)(rustepi)(cgdec)(bins), inner xsep=7pt, inner ysep=6pt] (zoomSys) {};
-  \end{scope}
-  \node[above=1mm of zoomSys.north, font=\scriptsize\bfseries\sffamily, text=kimiTeal!90!black] {Runtime, CUDA Graph \& Zero-Dep Rust Stack};
+  % Right branch: Associative Sparse Forest
+  \node[scard, fill=accentVioletSoft, draw=accentViolet, minimum width=39mm] (asrf) at (10.75, 2.02) {\textbf{Shared Manifold + SORF}\\{\tiny $\bk_t^{\text{assoc}}, \bq_t^{\text{assoc}}$ + Salted Top-$k$}};
+  \node[scard, fill=accentEmeraldSoft, draw=accentEmerald, minimum width=39mm] (aswy) at (10.75, 3.45) {\textbf{Broadcast Assoc.\ Delta WY}\\{\tiny $H_a \times J$ Slots ($\beta_t^{\text{assoc}} r_{t,j}$)}\\{\tiny Warp \texttt{\_\_ballot\_sync} Skip}};
 
-  % Dashed callout arrows linking macro stack to right zoom panels
-  \draw[darr, kimiBlue] (om.east) -- ++(9mm,0) |- (zoomOm.west);
-  \draw[darr, kimiTeal] (gqa.east) -- ++(9mm,0) |- (zoomSys.west);
+  % Causal Prior Surprise bridge
+  \draw[arr, accentCoral, line width=0.9pt] (semwy.east) -- (aswy.west)
+    node[midway, above, font=\sffamily\tiny\bfseries, text=accentCoral, align=center] {single-pass $\bm{e}_t^{\text{prior}}$};
+
+  % Merge: Per-head RMSNorm + Output Gate + W_o
+  \node[scard, fill=rowTint, draw=manusSlate!50, minimum width=44mm] (onorm) at (7.75, 4.65) {\textbf{Concat + Per-Head RMSNorm}};
+  \node[pcircle] (og) at (7.75, 5.28) {$\times$};
+  \node[scard, fill=accentCoralSoft, draw=accentCoral, minimum width=22mm] (sgate) at (10.65, 5.28) {$\sigma(\bW_{o,\text{gate}}\bx_t + \bb_o)$};
+  \node[scard, fill=manusBlue!14, draw=manusBlue, minimum width=28mm] (wout) at (7.75, 5.82) {\textbf{Output Linear} $\bW_o$};
+
+  \draw[arr] (proj.north) -- ++(0, 0.20) -| (sconv.south);
+  \draw[arr] (proj.north) -- ++(0, 0.20) -| (asrf.south);
+  \draw[arr] (sconv) -- (semwy);
+  \draw[arr] (asrf) -- (aswy);
+  \draw[arr] (semwy.north) |- ($(onorm.south)+(0,-0.16)$) -- (onorm.south);
+  \draw[arr] (aswy.north) |- ($(onorm.south)+(0,-0.16)$) -- (onorm.south);
+  \draw[arr] (onorm) -- (og);
+  \draw[arr] (sgate) -- (og);
+  \draw[arr] (og) -- (wout);
+
+  % Callout connectors from left stack to dashed zoom panels
+  \draw[darr, manusSlate] (macroBox.north east) -- (2.15, 11.20);
+  \draw[darr, manusSlate] (macroBox.south east) -- (2.15, 0.25);
 \end{tikzpicture}
-\caption{Illustration of the \textbf{\texttt{hybrid\_v3}} architecture and systems stack. \textbf{Left:} Macro 3:1 inter-layer hybrid repeating three \texttt{omega\_v3} (\texttt{SHRFDeltaLayer}) blocks per one \texttt{gqa} block under end-to-end \texttt{reset\_mask} isolation. \textbf{Bottom Right:} Dual-branch internals of \texttt{SHRFDeltaLayer}, coupling semantic Householder KDA ($\beta_t \in (0, 2]$, single-pass prior surprise $\bm{e}_t^{\text{prior}}$) with salted 3-round SORF / 2-table sparse associative Delta slots. \textbf{Top Right:} Static-cache CUDA Graph decoding and the zero-dependency native Rust ecosystem (\texttt{shrf-core}).}
+\caption{\textbf{SHRF \texttt{hybrid\_v3} macro architecture and randomized slot-routing mechanics} (pure-white MiniMax M4 style schematic). \textbf{Left:} Uniform 3:1 hybrid block interleaving three \texttt{omega\_v3} layers with one GQA layer under end-to-end \texttt{reset\_mask} isolation. \textbf{Top Right:} Per-stream 3-round overlapping-WHT SORF and 2-table Power-of-Two-Choices router, with miniature slot-load heatmaps contrasting deterministic hot-slot collapse ($8.00\times$ imbalance, $46.9\%$ recall) against uniform salted spreading ($1.76\times$ imbalance, $94.7\%$ recall). \textbf{Bottom Right:} Dual-branch \texttt{SHRFDeltaLayer} coupling zero-decay-safe Semantic Householder WY ($\beta_t \in (0,2]$) with single-pass prior surprise $\bm{e}_t^{\text{prior}}$ and warp-skipped Broadcast Associative WY.}
 \label{fig:arch}
 \end{figure}
 
-\subsection{End-to-End Packed Document Isolation (\texttt{reset\_mask}) and Binary Shards}
+\subsection{Packed Document Isolation (\texttt{reset\_mask}) and \texorpdfstring{$O(1)$}{O(1)} Feistel Shard Streaming}
 \label{sec:reset_mask}
 
-Efficient pretraining packs multiple unrelated documents $D_1, D_2, \dots, D_m$ into fixed-length sequences $X = [D_1 \Vert \dots \Vert D_m] \in \Z^{B \times T}$ using our zero-copy \texttt{BinaryMmapCorpus} (\texttt{shrf/data.py}), which streams \texttt{.bin/.idx} shards with $O(1)$ Feistel-permuted epoch resumption and emits a boolean \texttt{reset\_mask} $\in \{0, 1\}^{B \times T}$ marking each document start. Every module in SHRF enforces exact cross-document isolation (Proposition~\ref{prop:reset_mask}):
-\begin{enumerate}[leftmargin=16pt, itemsep=1.5pt, topsep=2pt]
-  \item \textbf{\texttt{SHRFDeltaLayer}:} Splits spans wherever \texttt{reset\_mask.any(dim=0)} holds, zeroing \texttt{(memory, previous\_key, count, conv\_state)} and re-salting \texttt{route\_salt} exclusively for reset batch rows.
-  \item \textbf{\texttt{AttentionLayer} (\texttt{gqa}/\texttt{swa}):} Computes monotonic per-row document IDs $d_{b,t} = \sum_{u \le t}\bm{1}[\texttt{reset\_mask}_{b,u}]$ (carried across streaming chunks), resets RoPE positions per document via \texttt{cummax}, and masks attention to $s \le t \wedge d_{b,t}{=}d_{b,s}$ (intersected with $t{-}s < W$ for SWA).
-  \item \textbf{\texttt{LocalLayer} \& \texttt{CausalLocalMixer}:} Masks FIR/convolution taps whose lag crosses a document boundary and clears lag history on reset rows.
-  \item \textbf{\texttt{EpisodicBridge} \& Loss:} Filters intra-chunk and FIFO episodic carry by \texttt{doc\_id} and sets shifted targets in \texttt{SHRFForCausalLM} to \texttt{ignore\_index=-100} across document boundaries (and left-pad transitions).
+Large-scale pretraining packs multiple variable-length documents into fixed $[B, T]$ sequences to maximize accelerator utilization. Without explicit cross-document isolation, recurrent matrix states, depthwise convolutions, RoPE positions, and attention KV pairs leak context and gradients from document $D_1$ into subsequent document $D_2$. Our zero-copy \texttt{BinaryMmapCorpus} (\texttt{shrf/data.py}) maps flat \texttt{.bin/.idx} shards through a 4-round balanced Feistel bijection over document indices (enabling $O(1)$ deterministic epoch-permuted checkpoint resumption without materializing shuffle arrays) and emits a boolean boundary mask $\bm{M}_{\text{rst}} \in \{0, 1\}^{B \times T}$ marking every document start.
+
+Inside every \texttt{AttentionLayer} (\texttt{gqa}/\texttt{swa}), monotonic document IDs and reset RoPE positions are computed strictly in vectorized tensor ops without host synchronization:
+\begin{equation}
+  d_{b,t} = \sum_{u=0}^{t} M_{\text{rst}}[b, u], \qquad
+  p_{b,t} = t - \max\bigl\{u \le t : M_{\text{rst}}[b, u] = 1\bigr\}, \qquad
+  \mathcal{A}_{b,t,s} = \mathbb{I}\bigl[(s \le t) \wedge (d_{b,t} = d_{b,s})\bigr].
+  \label{eq:reset_docid}
+\end{equation}
+In \texttt{chunked\_cross\_entropy} (\texttt{shrf/losses.py}), shifted labels across document boundaries ($\bm{M}_{\text{rst}}[:, 1{:}]$) are masked to \texttt{ignore\_index=-100}, and exact cross-entropy forward + backward are computed over token slices of width $N_{\text{chunk}}$ with zero-sync \texttt{reduction="sum"}---reducing peak logits VRAM from $O(B T V)$ to $O(N_{\text{chunk}} V)$ ($744.3 \to 193.3$\,MiB FP32, $3.85\times$ cut; $696.3 \to 136.5$\,MiB FP16, $5.10\times$ cut; and $2{,}056 \to 84.3$\,MiB at $N{=}4\text{K}, V{=}32\text{K}$, $24.4\times$ cut). Algorithm~\ref{alg:reset_mask} formalizes the complete end-to-end isolation protocol (empirically verified to $\le 9.54{\times}10^{-7}$ logit parity, $\le 4.77{\times}10^{-7}$ loss parity, and $0.0$ gradient leakage across all presets).
+
+\begin{algobox}[label={alg:reset_mask}]{End-to-End Packed Document Isolation (\texttt{reset\_mask}) \& $O(1)$ Feistel Streaming}
+\scriptsize
+\textbf{Input:} Packed batch $(\bX, \bY_{\text{tgt}}, \bm{M}_{\text{rst}})$ from \texttt{BinaryMmapCorpus}, decoder $\mathcal{M}$, loss chunk width $N_{\text{chunk}}$.\\
+\textbf{Output:} Cross-document isolated logits and loss $\mathcal{L}$ with strictly zero gradient flow across document boundaries.
+\begin{enumerate}[leftmargin=14pt, itemsep=1.8pt, topsep=3pt]
+  \item \textbf{$O(1)$ Seekable Feistel Shard Sampling:} Apply a 4-round balanced Feistel bijection to map global step offset to permuted shard document IDs; pack contiguous documents into $[B, T]$ and mark $\bm{M}_{\text{rst}}[b, t] = 1$ at each document start.
+  \item \textbf{Per-Block Causal Boundary Enforcement:}
+    \begin{itemize}[leftmargin=12pt, itemsep=0.6pt, topsep=1pt]
+      \item \texttt{SHRFDeltaLayer}: Partition $[0, T)$ at every $\bm{M}_{\text{rst}}[:, t].\text{any}()$; zero recurrent/conv states and re-salt $s_b$ strictly on reset rows.
+      \item \texttt{AttentionLayer} (\texttt{gqa}/\texttt{swa}): Compute $d_{b,t}$, reset RoPE positions $p_{b,t}$ via \texttt{cummax}, and enforce mask $\mathcal{A}_{b,t,s}$ of Eq.~\eqref{eq:reset_docid} (plus $t{-}s < W$ for SWA).
+      \item \texttt{LocalLayer} / \texttt{EpisodicBridge}: Zero finite-impulse-response taps crossing $\bm{M}_{\text{rst}}$ and filter episodic carry strictly by $d_{b,t}$.
+    \end{itemize}
+  \item \textbf{Memory-Bounded Boundary-Masked Cross-Entropy:} Mask shifted targets at $\bm{M}_{\text{rst}}[:, 1{:}]$ or pad positions to \texttt{ignore\_index=-100}, then accumulate gradients in $O(N_{\text{chunk}} V)$ VRAM via custom autograd \texttt{chunked\_cross\_entropy} with zero host-sync calls.
 \end{enumerate}
-Across all presets (\texttt{omega\_v3}, \texttt{hybrid\_v3}, \texttt{gqa}, \texttt{swa}, \texttt{foundation}), packed $[D_1 \Vert D_2]$ matches standalone $D_2$ to $\le 9.54{\times}10^{-7}$ max logit difference, $\le 4.77{\times}10^{-7}$ loss difference, and identically $0.0$ gradient leakage into $D_1$.
+\end{algobox}
 
-\subsection{Memory-Bounded Loss, Static-Cache CUDA Graphs, and Hardware-Adaptive AMP}
-\label{sec:gpu_systems}
+\subsection{Static-Cache Pinned-AMP CUDA Graphs and Hardware-Adaptive Training}
+\label{sec:cuda_graphs}
 
-\paragraph{O(chunk $\cdot$ V) Chunked Cross-Entropy and KL Divergence.}
-Large vocabularies ($V{=}32\text{K}$--$256\text{K}$) materialize gigabytes of \texttt{[B*T, V]} logits under standard cross-entropy. In \texttt{shrf/decoder.py}, \texttt{chunked\_cross\_entropy} and \texttt{chunked\_kl\_divergence} implement custom \texttt{autograd.Function} operators that compute logits and analytical softmax gradients in slices of $N_{\text{chunk}}$ tokens using zero-sync \texttt{reduction="sum"}, slashing FP16 peak VRAM for $N{=}4{,}096, V{=}32{,}768$ from $2{,}056.1$\,MiB (unchunked) / $640+$ MiB (naive chunking) down to \textbf{84.3\,MiB} ($0.0$\,MiB live forward activation storage; $7.6\times$--$24.4\times$ reduction).
+During small-batch autoregressive generation ($B{=}1$), eager PyTorch spends $>80\%$ of wall-clock latency in Python dispatch overhead and redundant per-step FP32$\to$FP16 autocast weight copies. \texttt{\_CUDAGraphDecodeRunner} (\texttt{shrf/hf.py}) eliminates both bottlenecks cleanly:
+\begin{enumerate}[leftmargin=18pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{Static Buffer Allocation \& Strictly In-Place $T{=}1$ Kernels:} Pre-allocates static Delta state, rolling \texttt{ShortConv}, RoPE, and GQA KV-cache buffers for batch $B$ and maximum context $T_{\max}$, executing strictly in-place fused $T{=}1$ CUDA kernels (\texttt{delta\_t1\_prep}/\texttt{post}, \texttt{delta\_assoc\_sparse\_inplace}, \texttt{delta\_salted\_route\_fwd}) for both $B{=}1$ and $B{>}1$.
+  \item \textbf{Pinned Pre-Cast AMP Weight Views:} Under FP16/BF16 autocast, \texttt{pinned\_amp\_weights} pre-casts FP32 parameters once before capture (inside an exception-safe \texttt{try/finally} guard that restores original tensors automatically), eliminating $1.33$\,ms/token of per-step autocast recast overhead while verifying weight freshness via \texttt{\_model\_param\_stamp()}.
+  \item \textbf{Shared Capture Stream \& Hardware-Adaptive Training Dispatch:} Reuses a single per-GPU CUDA capture stream across graph rebuilds (fixing an $8.125$\,MiB/graph cuBLAS workspace leak). During training, a cached microbenchmark \texttt{cuda\_fp16\_gemm\_faster(device)} dispatches \texttt{\_FP32LinearFn} on non-Tensor-Core GPUs (e.g., GTX~1650 TU117, avoiding cuBLAS's $5$--$9.5\times$ emulated FP16 GEMM penalty) while retaining native FP16 Tensor Cores on Ampere/Hopper GPUs.
+\end{enumerate}
 
-\paragraph{Static-Cache CUDA Graph Decode with Pinned AMP Weights.}
-Autoregressive decoding at $B{=}1$ in PyTorch suffers severe CPU launch overhead ($37.4$\,tok/s baseline on 8L $d{=}512$ \texttt{omega\_v2}). \texttt{\_CUDAGraphDecodeRunner} (\texttt{shrf/hf.py}) allocates fixed static buffers for Delta states, $O(W)$ rolling SWA/GQA KV caches, and sync-free \texttt{RotaryEmbedding.prewarm\_cache}, runs strictly in-place $T{=}1$ fused CUDA kernels (\texttt{delta\_t1\_prep\_fwd}, \texttt{delta\_t1\_post\_fwd}, \texttt{delta\_salted\_route\_fwd}), and supports both $B{=}1$ and $B{>}1$ static batches. Crucially, when capturing FP32 parameters under FP16/BF16 autocast, na\"ive \texttt{cache\_enabled=False} recasts every weight tensor on every replayed token (losing ${\sim}150$\,tok/s), while default autocast caching creates dangling pointers after context exit. Our runner pre-casts and pins FP16/BF16 weight views (invalidated via \texttt{\_model\_param\_stamp()}) and reuses a single side capture stream per GPU (eliminating an $8.125$\,MiB/graph cuBLAS workspace leak), lifting 8L $d{=}512$ FP16-AMP $B{=}1$ decode from $274.6 \to \mathbf{432.5\,\text{tok/s}}$ ($99.8\%$ of native FP16, $100\%$ exact token match). All CUDA scan operators are registered via \texttt{torch.library.custom\_op} with \texttt{register\_fake} and \texttt{register\_autograd}, achieving $0$ graph breaks under \texttt{torch.compile(fullgraph=True)}.
+Figure~\ref{fig:pipeline} illustrates both the decode launch-stall elimination and the overlapped super-chunk WY pipeline on a pure-white canvas, and Algorithm~\ref{alg:cuda_graph} summarizes the capture and replay protocol.
 
-\paragraph{Hardware-Adaptive FP16-AMP Training.}
-Profiling on Turing TU117 (GTX~1650, which lacks FP16 Tensor Cores) revealed that PyTorch autocast caused a $38$--$45\%$ training slowdown compared to FP32 because cuBLAS falls back to emulated FP16 GEMMs ($5$--$9.5\times$ slower than FP32). We introduced a cached one-time microbenchmark \texttt{cuda\_fp16\_gemm\_faster(device)} paired with \texttt{\_FP32LinearFn}: on Tensor-Core GPUs (Volta/RTX Turing/Ampere/Hopper), linear projections execute natively in FP16/BF16 Tensor Cores; on non-Tensor-Core GPUs, GEMMs execute in FP32 while preserving compact FP16 saved activations, doubling \texttt{omega\_v3} AMP throughput ($25.6\text{K} \to \mathbf{49.5\text{K}\,\text{tok/s}}$ at $T{=}8\text{K}$) while cutting VRAM by $14$--$18\%$ relative to FP32.
+% ---- FIGURE 5: Pure-White MiniMax M4 Multi-Lane Hardware Execution Timeline ----
+\begin{figure}[t!]
+\centering
+\begin{tikzpicture}[font=\sffamily]
+  % ---- Top Half: Eager PyTorch (hatched launch stalls) vs Static CUDA Graph ----
+  \node[anchor=west, font=\sffamily\footnotesize\bfseries, text=manusInk] at (0, 4.40) {(a) Autoregressive Decode Execution Timeline ($8\text{L}, d{=}512, B{=}1$, FP16-AMP)};
 
-\paragraph{Export and Hugging Face Ecosystem.}
-SHRF ships zero-dependency Hugging Face config translation (\texttt{shrf\_from\_hf\_config}), complete hybrid weight transplantation (including Qwen2 attention biases, 3-mode RoPE, and exact Eckart--Young SVD $\text{svd}(\bO_g \bV_g)$ warmstart), flat-tensor \texttt{export\_stateful\_torchscript} and \texttt{export\_stateful\_onnx} ($10/10$ exact greedy step parity across all presets), GGUF v3 export, and an optional \texttt{transformers} adapter (\texttt{SHRFHFConfig}, \texttt{SHRFHFForCausalLM} subclassing \texttt{PreTrainedModel} and \texttt{GenerationMixin}).
+  % Eager lane
+  \node[anchor=east, font=\sffamily\scriptsize\bfseries, text=manusSlate] at (2.25, 3.65) {Eager PyTorch};
+  \fill[pattern=north east lines, pattern color=manusMuted!65, draw=gridLight] (2.40, 3.39) rectangle (14.20, 3.91);
+  \foreach \x/\w/\col in {2.45/0.34/accentCoral, 3.45/0.30/manusBlue, 4.45/0.32/accentViolet, 5.55/0.34/accentCoral, 6.65/0.28/manusBlue, 7.70/0.32/accentEmerald, 8.85/0.34/accentCoral, 9.95/0.30/manusBlue, 11.05/0.32/accentViolet, 12.20/0.34/accentCoral, 13.35/0.30/accentEmerald} {
+    \fill[\col!88, rounded corners=1pt] (\x, 3.43) rectangle (\x+\w, 3.87);
+  }
+  \node[anchor=west, font=\sffamily\tiny\bfseries, text=accentCoral] at (14.30, 3.65) {18.7\,ms/tok};
+
+  % CUDA Graph lane (packed contiguous, 8.06x faster!)
+  \node[anchor=east, font=\sffamily\scriptsize\bfseries, text=manusBlueDeep] at (2.25, 2.80) {CUDA Graph};
+  \fill[white, draw=manusBlue!65, rounded corners=2pt, line width=0.6pt] (2.40, 2.54) rectangle (5.75, 3.06);
+  \fill[accentCoral!88, rounded corners=1pt] (2.44, 2.58) rectangle (3.02, 3.02) node[midway, font=\tiny\bfseries, text=white] {Proj};
+  \fill[manusBlue!92, rounded corners=1pt] (3.05, 2.58) rectangle (3.82, 3.02) node[midway, font=\tiny\bfseries, text=white] {T=1 Sem};
+  \fill[accentViolet!88, rounded corners=1pt] (3.85, 2.58) rectangle (4.45, 3.02) node[midway, font=\tiny\bfseries, text=white] {SORF};
+  \fill[accentEmerald!88, rounded corners=1pt] (4.48, 2.58) rectangle (5.18, 3.02) node[midway, font=\tiny\bfseries, text=white] {Assoc};
+  \fill[manusBlueDeep!88, rounded corners=1pt] (5.21, 2.58) rectangle (5.71, 3.02) node[midway, font=\tiny\bfseries, text=white] {FFN};
+  \draw[<->, >=Stealth, manusBlue, thick] (5.88, 2.80) -- (14.15, 2.80)
+    node[midway, fill=white, font=\sffamily\scriptsize\bfseries, text=manusBlueDeep, inner sep=2.5pt] {\textbf{8.06$\times$ faster} (2.31\,ms/tok, 0 CPU stalls, 0 AMP weight recasts)};
+
+  % ---- Bottom Half: Super-Chunk WY + Broadcast Assoc Pipeline (clean padded box text!) ----
+  \node[anchor=west, font=\sffamily\footnotesize\bfseries, text=manusInk] at (0, 2.02) {(b) Super-Chunk WY Training \& Warp-Skipped Broadcast Associative Multi-Lane Pipeline};
+
+  % Lane 1: Semantic WY Stream
+  \node[anchor=east, font=\sffamily\scriptsize\bfseries, text=manusSlate] at (2.25, 1.36) {Sem WY Lane};
+  \fill[manusBlue!88, rounded corners=1.5pt] (2.40, 1.13) rectangle (5.30, 1.59) node[midway, font=\tiny\bfseries, text=white] {Super-Chunk $m$ (WY + $\hat{\bV}_{\text{prior}}$)};
+  \fill[manusBlue!68, rounded corners=1.5pt] (5.38, 1.13) rectangle (8.32, 1.59) node[midway, font=\tiny\bfseries, text=white] {Super-Chunk $m{+}1$ (WY + $\hat{\bV}_{\text{prior}}$)};
+  \fill[manusBlue!88, rounded corners=1.5pt] (8.40, 1.13) rectangle (11.34, 1.59) node[midway, font=\tiny\bfseries, text=white] {Super-Chunk $m{+}2$ (WY + $\hat{\bV}_{\text{prior}}$)};
+  \fill[manusBlue!68, rounded corners=1.5pt] (11.42, 1.13) rectangle (14.20, 1.59) node[midway, font=\tiny\bfseries, text=white] {Chunked CE ($84.3$\,MiB)};
+
+  % Lane 2: Assoc Broadcast WY + SORF
+  \node[anchor=east, font=\sffamily\scriptsize\bfseries, text=manusSlate] at (2.25, 0.70) {Assoc WY Lane};
+  \fill[pattern=north east lines, pattern color=manusMuted!55, draw=gridLight] (2.40, 0.47) rectangle (14.20, 0.93);
+  \fill[accentViolet!88, rounded corners=1.5pt] (3.00, 0.49) rectangle (4.30, 0.91) node[midway, font=\tiny\bfseries, text=white] {SORF $s_b$};
+  \fill[accentEmerald!88, rounded corners=1.5pt] (5.38, 0.49) rectangle (7.45, 0.91) node[midway, font=\tiny\bfseries, text=white] {Bcast WY $m$ (skip $\emptyset$)};
+  \fill[accentEmerald!88, rounded corners=1.5pt] (8.40, 0.49) rectangle (10.42, 0.91) node[midway, font=\tiny\bfseries, text=white] {Bcast WY $m{+}1$};
+  \fill[accentEmerald!88, rounded corners=1.5pt] (11.42, 0.49) rectangle (13.45, 0.91) node[midway, font=\tiny\bfseries, text=white] {Bcast WY $m{+}2$};
+
+  % Dependency arrows
+  \draw[->, >=Stealth, densely dashed, accentCoral, line width=0.75pt] (5.30, 1.13) -- (5.38, 0.93);
+  \draw[->, >=Stealth, densely dashed, accentCoral, line width=0.75pt] (8.32, 1.13) -- (8.40, 0.93);
+  \draw[->, >=Stealth, densely dashed, accentCoral, line width=0.75pt] (11.34, 1.13) -- (11.42, 0.93);
+
+  % Time axis + clean pure-white legend strip
+  \draw[->, >=Stealth, manusInk!70, line width=0.65pt] (2.40, 0.16) -- (14.30, 0.16) node[above left, font=\tiny\bfseries, text=manusInk] {time};
+  \fill[accentCoral!88, rounded corners=1pt] (2.40, -0.32) rectangle (2.62, -0.14);
+  \node[anchor=west, font=\tiny, text=manusSlate] at (2.68, -0.23) {Fused Proj};
+  \fill[manusBlue!88, rounded corners=1pt] (4.35, -0.32) rectangle (4.57, -0.14);
+  \node[anchor=west, font=\tiny, text=manusSlate] at (4.63, -0.23) {Semantic WY};
+  \fill[accentViolet!88, rounded corners=1pt] (6.45, -0.32) rectangle (6.67, -0.14);
+  \node[anchor=west, font=\tiny, text=manusSlate] at (6.73, -0.23) {3-Round SORF};
+  \fill[accentEmerald!88, rounded corners=1pt] (8.65, -0.32) rectangle (8.87, -0.14);
+  \node[anchor=west, font=\tiny, text=manusSlate] at (8.93, -0.23) {Broadcast Assoc WY};
+  \fill[pattern=north east lines, pattern color=manusMuted!80, draw=manusMuted] (11.35, -0.32) rectangle (11.57, -0.14);
+  \node[anchor=west, font=\tiny, text=manusSlate] at (11.63, -0.23) {CPU Launch Stall / Skipped Slot};
+\end{tikzpicture}
+\caption{\textbf{Hardware execution timelines on a pure-white canvas} (MiniMax M4 style). \textbf{(a)}~Eager PyTorch spends most of each $18.7$\,ms token step in hatched CPU launch stalls and AMP weight recasts; static-cache pinned-AMP CUDA Graph replay packs all kernels contiguously into $2.31$\,ms/tok ($8.06\times$ faster, $100\%$ exact greedy match). \textbf{(b)}~Super-chunk WY feeds single-pass $\hat{\bV}_{\text{prior}}$ directly into warp-skipped Broadcast Associative WY while bounding peak activation VRAM.}
+\label{fig:pipeline}
+\end{figure}
+
+\begin{algobox}[label={alg:cuda_graph}]{Static-Cache Pinned-AMP CUDA Graph Capture \& Replay (\texttt{shrf/hf.py})}
+\scriptsize
+\textbf{Input:} \texttt{SHRFForCausalLM} model $\mathcal{M}$, batch size $B$, max sequence length $T_{\max}$, target AMP dtype $\tau_{\text{amp}}$.\\
+\textbf{Output:} Reusable graph runner guaranteeing $100\%$ exact greedy parity with eager decoding.
+\begin{enumerate}[leftmargin=14pt, itemsep=1.8pt, topsep=3pt]
+  \item \textbf{Stamp Verification \& Shared Stream:} Compute parameter version stamp \texttt{stamp = \_model\_param\_stamp($\mathcal{M}$)}; retrieve the singleton per-GPU capture stream (zero cuBLAS workspace leak across rebuilds).
+  \item \textbf{RoPE Prewarm \& Static Buffer Allocation:} Prewarm RoPE cosine/sine tables up to $T_{\max}$; allocate persistent static \texttt{tok}, \texttt{pos}, and \texttt{RecurrentCache} buffers on device.
+  \item \textbf{Exception-Safe Pinned AMP Capture:} Enter \texttt{pinned\_amp\_weights($\mathcal{M}, \tau_{\text{amp}}$)} (pre-casting FP32 weights once into contiguous $\tau_{\text{amp}}$ views, restoring original FP32 references in \texttt{finally:}); execute 3 warmup steps under \texttt{autocast(enabled=False)}, then capture \texttt{model.step\_inplace} into \texttt{torch.cuda.CUDAGraph()}.
+  \item \textbf{Zero-Overhead Replay:} On each generated token, copy \texttt{tok} and \texttt{pos} into static device buffers, call \texttt{graph.replay()}, and read \texttt{static\_logits} directly with zero Python layer dispatch or weight casting.
+\end{enumerate}
+\end{algobox}
 
 \subsection{Zero-Dependency Native Rust Ecosystem (\texttt{rust/shrf-core/})}
-\label{sec:rust_eco}
+\label{sec:rust_ecosystem}
 
-To provide high-speed, reproducible CPU deployment without Python or external crate bloat, \texttt{rust/shrf-core/} compiles with \textbf{zero external dependencies} (pure \texttt{std}) into both a shared C ABI library (\texttt{shrf\_core.dll}/\texttt{.so}/\texttt{.dylib}) and three standalone binaries (detailed in Appendix~\ref{app:rust_spec}):
-\begin{itemize}[leftmargin=15pt, itemsep=2pt, topsep=2pt]
-  \item \textbf{UB-Free \texttt{MatvecPool} \& Full Omega-v3/SORF Parity (\texttt{pool.rs}, \texttt{omega.rs}, \texttt{engine.rs}):} Replaces coarse locks and racy shared-pointer dispatch with cache-line-aligned per-worker slots (verified under 60k-dispatch stress tests). Backward-compatible C ABI v2 (\texttt{shrf\_omega\_new\_v2}, \texttt{shrf\_engine\_add\_omega\_block\_v2}) supports \texttt{beta\_scale}, \texttt{prior\_surprise}, \texttt{assoc\_heads=0}, and bit-exact 3-round overlapping-WHT SORF + 2-table dual-hash routing ($<10^{-4}$ parity vs.\ PyTorch).
-  \item \textbf{Block-32 \texttt{Q8\_0} \& \texttt{Q4\_0} AVX2+FMA Kernels and Tiled Prefill (\texttt{quant.rs}, \texttt{search.rs}):} Symmetric 32-element block \texttt{Q8\_0} (cos $0.99978$ vs.\ FP32; $0.9980$ under $100\times$ outliers) and packed nibble \texttt{Q4\_0} ($5.0$\,bits/weight, retaining small gates and embeddings at \texttt{Q8\_0}) with 2-row unrolled AVX2+FMA decode and cache-blocked $2{\times}4$ register-tiled batched prefill GEMMs ($<5{\times}10^{-5}$ parity vs.\ step decode).
-  \item \textbf{Keyed SipHash-1-3 \texttt{EpisodicStore} (\texttt{episodic.rs}):} Operationalizes \cite{yingchareonthawornchai2026dynamic} via an OS-CSPRNG 128-bit keyed SipHash-1-3 Robin-Hood hash table with backward-shift deletion (zero tombstones), $O(1)$ intrusive FIFO eviction, full revision history, and AVX2+FMA SIMD cosine/L2 approximate recall, exposed seamlessly to Python via \texttt{RustEpisodicTier} and \texttt{EpisodicTier(..., backend="rust")}.
-  \item \textbf{Native ByteLevel BPE Tokenizer \& Standalone Binaries (\texttt{tokenizer.rs}, \texttt{shrf-cli}, \texttt{shrf-serve}, \texttt{shrf-bench}):} Zero-dep Hugging Face \texttt{tokenizer.json} parser enabling pure-Rust UTF-8 text generation in \texttt{shrf-cli}, a multi-client OpenAI-compatible HTTP/1.1 + SSE inference server (\texttt{shrf-serve}: \texttt{/health}, \texttt{/v1/models}, \texttt{/v1/completions}, \texttt{/v1/chat/completions}), and a self-contained hardware benchmark suite (\texttt{shrf-bench}).
-\end{itemize}
+To enable deterministic CPU and edge deployment free of Python, PyTorch, or third-party crate bloat, \texttt{rust/shrf-core/} is implemented purely with the Rust standard library (\textbf{0 external crates}, compiled with \texttt{opt-level=3, lto=true, codegen-units=1}). It exports both a versioned C ABI v1/v2 shared library (\texttt{shrf\_core.dll/.so/.dylib}) and three standalone native binaries (\texttt{shrf-cli}, OpenAI SSE \texttt{shrf-serve}, and \texttt{shrf-bench}).
+
+\paragraph{Block-32 Quantization (\texttt{Q8\_0} and \texttt{Q4\_0}) and 2-Row AVX2+FMA Tiled GEMMs.}
+Given a weight row vector $\bw \in \R^K$ partitioned into blocks of $32$ consecutive weights $\bw_b \in \R^{32}$, symmetric block quantization computes scale $\Delta_b$ and quantized codes:
+\begin{align}
+  \texttt{Q8\_0}:\quad \Delta_b &= \frac{\max_j |w_{b,j}|}{127}, \qquad
+  q_{b,j} = \mathrm{clip}\bigl(\mathrm{round}(w_{b,j}/\Delta_b),\, -127, 127\bigr) \in \Z_8 \quad (36\text{\,B/blk},\; 9.0\text{\,b/wt}), \label{eq:q8_0} \\
+  \texttt{Q4\_0}:\quad \Delta_b &= \frac{\max_j |w_{b,j}|}{7}, \qquad
+  u_{b,j} = \mathrm{clip}\bigl(\mathrm{round}(w_{b,j}/\Delta_b),\, -8, 7\bigr) + 8 \in \{0,\dots,15\} \quad (20\text{\,B/blk},\; 5.0\text{\,b/wt}), \label{eq:q4_0}
+\end{align}
+packing two 4-bit nibbles per byte ($16\text{\,B} + 4\text{\,B scale} = 20\text{\,B}$ per 32 weights, yielding a \textbf{6.0$\times$} footprint cut on 8L $d{=}512$ \texttt{hybrid\_v3} while keeping sensitive embeddings and small router/decay gates at \texttt{Q8\_0}). During $T{=}1$ decode, our AVX2+FMA kernel unpacks two rows simultaneously via \texttt{\_mm256\_and\_si256} / \texttt{\_mm256\_cvtepi32\_ps} + \texttt{\_mm256\_fmadd\_ps}, amortizing input loads $2\times$; during batched prefill ($M > 1$), a $2{\times}4$ register-tiled GEMM reuses unpacked weight tiles across four activations simultaneously (verified $<5{\times}10^{-5}$ parity against step-by-step decode).
+
+\paragraph{Lock-Free \texttt{MatvecPool} and OS-CSPRNG Keyed SipHash-1-3 \texttt{EpisodicStore}.}
+Our thread pool (\texttt{pool.rs}) assigns each worker an isolated 64-byte cache-line-aligned \texttt{WorkerSlot} synchronized via atomic generation counters---eliminating shared mutable aliases and spin-lock use-after-free UB (verified under 60,000-dispatch concurrency stress tests). In \texttt{episodic.rs}, our discrete dynamic dictionary directly addresses Yingchareonthawornchai and Zuzic's lower bound \cite{yingchareonthawornchai2026dynamic} by seeding a per-instance 128-bit SipHash-1-3 key $(k_0, k_1)$ from OS CSPRNG entropy (\texttt{BCryptGenRandom} on Windows, \texttt{/dev/urandom} on Unix) inside a Robin-Hood hash table with backward-shift deletion (zero tombstones), $O(1)$ intrusive doubly-linked FIFO eviction, and AVX2+FMA approximate cosine/L2 vector search. Algorithm~\ref{alg:rust_runtime} summarizes the complete native runtime.
+
+\begin{algobox}[label={alg:rust_runtime}]{Zero-Dependency Native Rust Runtime (\texttt{rust/shrf-core/})}
+\scriptsize
+\textbf{Modules:} \texttt{pool.rs} (\texttt{MatvecPool}), \texttt{quant.rs} (\texttt{Q8\_0}/\texttt{Q4\_0}), \texttt{omega.rs} (ABI v2), \texttt{engine.rs} (\texttt{DecoderEngine}), \texttt{episodic.rs}, \texttt{tokenizer.rs}.
+\begin{enumerate}[leftmargin=14pt, itemsep=1.8pt, topsep=3pt]
+  \item \textbf{UB-Free Parallel Dispatch (\texttt{MatvecPool}):} Partition rows of $\bW \in \R^{M \times K}$ statically across workers owning 64-byte cache-line-aligned \texttt{WorkerSlot}s with atomic generation barriers (zero lock contention, zero UB).
+  \item \textbf{Block-32 \texttt{Q4\_0}/\texttt{Q8\_0} AVX2+FMA Matvec \& Tiled Prefill:} Quantize large linear weights via Eqs.~\eqref{eq:q8_0}--\eqref{eq:q4_0} while preserving embeddings and small gates at \texttt{Q8\_0}. Execute 2-row unrolled AVX2+FMA decode at $T{=}1$ and $2{\times}4$ register-tiled prefill GEMM for $M > 1$.
+  \item \textbf{Bit-Exact Omega-v3 \& 3-Round SORF Step:} Execute Householder $\beta_t \in (0, 2]$, causal \texttt{prior\_surprise}, and bit-exact 3-round overlapping-WHT SORF (Algorithm~\ref{alg:sorf}) with zero heap allocations inside the token loop ($512$\,MiB allocation ceiling, checked dimension arithmetic).
+  \item \textbf{Keyed SipHash-1-3 \texttt{EpisodicStore} \& Native ByteLevel BPE:} Seed $(k_0, k_1)$ from OS CSPRNG; resolve exact keys via Robin-Hood probing with backward-shift deletion and $O(1)$ FIFO eviction; execute approximate top-$k$ cosine/L2 recall via AVX2+FMA vectorized scans; decode/stream UTF-8 tokens natively via \texttt{shrf-cli} and OpenAI SSE \texttt{shrf-serve}.
+\end{enumerate}
+\end{algobox}

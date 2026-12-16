@@ -1,60 +1,161 @@
 % ============================================================================
-% SECTION 2: PRELIMINARY & NOTATION
-% ============================================================================
-\section{Preliminary}
+\section{Preliminary and Theoretical Foundations}
 \label{sec:prelim}
 
-In this section, we establish the mathematical notation used throughout this report, review the online-learning formulation connecting linear attention to gated Delta-Rule recurrences, and briefly position the Classic SHRF regression forest (\texttt{SHRFLayer}) that motivated the dual-mode SHRF-Omega design.
+This section defines our chunkwise notation and direct-product decay formulation, traces the mathematical evolution of gated fast-weight linear attention, analyzes the positive-eigenvalue state-tracking barrier, and situates SHRF-Omega v3 relative to Classic SHRF (\texttt{SHRFLayer}).
 
-\subsection{Notation and Chunk-Wise Indexing}
+\subsection{Notation, Chunking, and Zero-Decay-Safe Multiplicative Products}
 \label{sec:notation}
 
-For a sequence of length $T$ and batch size $B$, let $\bx_t \in \R^d$ denote the $t$-th token hidden representation ($t \in \{0, \dots, T-1\}$). For any memory head or slot with key dimension $r$ (\texttt{r\_key}) and value dimension $q$ (\texttt{d\_value}), we denote column vectors at timestep $t$ by $\bq_t, \bk_t, \balpha_t \in \R^r$ and $\bv_t, \bw_t, \by_t \in \R^q$, scalar write rates by $\beta_t \in \R_+$, and the matrix-valued recurrent memory state by $\bS_t \in \R^{r \times q}$ (with initial state $\bS_{-1} = \bm{0}$ or carried state from a previous stream chunk). We write $\bM$ and $\bM^-$ (or $\Tril$ and $\StrictTril$) for lower-triangular masks with and without the main diagonal, respectively, and $\odot$ for element-wise (Hadamard) multiplication.
+For batch size $B$ and sequence length $T$, let $\bx_t \in \R^d$ denote the $t$-th token hidden state ($t \in \{0, \dots, T{-}1\}$). Within each memory head or associative slot with key dimension $r$ (\texttt{r\_key}) and value dimension $q$ (\texttt{d\_value}), we write column vectors $\bq_t, \bk_t, \balpha_t \in \R^r$ and $\bv_t, \bw_t, \bu_t, \by_t \in \R^q$, scalar Householder step rate $\beta_t \in \R_+$, and matrix-valued recurrent memory state $\bS_t \in \R^{r \times q}$ ($\bS_{-1}{=}\bm{0}$ or carried across streaming segments). $\Tril$ and $\StrictTril$ denote lower-triangular masks with and without the main diagonal, and $\odot$ denotes the elementwise Hadamard product.
 
-\paragraph{Chunk-Wise Partitioning.}
-Partition the sequence into $N = \lceil T / C \rceil$ contiguous chunks of length $C$ (typically $C = 32$ in our CUDA WY kernels, grouped into super-chunks of $512$ tokens for activation checkpointing). Within chunk $n \in \{0, \dots, N-1\}$, local token indices are $i, j \in \{0, \dots, C-1\}$, and row-stacked chunk matrices are denoted $\bQ_{\text{raw}}, \bK_{\text{raw}} \in \R^{C \times r}$ and $\bV, \bW, \bY \in \R^{C \times q}$. The chunk-entry state is $\bS_0 := \bS_{nC - 1}$ and the chunk-exit state is $\bS_C := \bS_{(n+1)C - 1}$.
+\paragraph{Chunkwise Formulation.}
+Sequences are partitioned into $N = \lceil T/C \rceil$ chunks of length $C{=}32$ (grouped into super-chunks of $M{=}512$ tokens for two-level backward checkpointing). Within each chunk $n$, local token indices are $i, j \in \{0, \dots, C{-}1\}$, row-stacked matrices are $\bQ_{\text{raw}}, \bK_{\text{raw}}, \bA_{\text{raw}} \in \R^{C \times r}$ and $\bV, \bW, \bY, \hat{\bV}_{\text{prior}} \in \R^{C \times q}$, and chunk-boundary states satisfy $\bS_{[n]} := \bS_{[n]}^{(0)} = \bS_{[n-1]}^{(C)}$.
 
-\paragraph{Explicit Prefix and Suffix Decay Products.}
-Unlike log-domain formulations that compute $\exp(\mathrm{cumsum}(\log \balpha))$ and break at exact resets $\alpha_{m,c} = 0$, we define channel-wise cumulative decays strictly via direct multiplicative products for each key channel $c \in \{0, \dots, r-1\}$:
+\paragraph{Direct Multiplicative Decay Formulation (Zero-Decay Safe).}
+Prior chunkwise fine-grained linear attention formulations (such as GLA \cite{yang2024gla} and KDA \cite{kimi2025linear}) accumulate decays in the log domain via $g_i = \sum_{m=0}^i \log \alpha_m$ and form intra-chunk ratios $\Gamma^i / \Gamma^j = \exp(g_i - g_j)$. Whenever a hard memory reset occurs ($\alpha_{m,c} = 0$), $\log 0 = -\infty$ produces $\mathrm{NaN}$ in $\exp(g_i - g_j)$ and forces numerical clamping or secondary full-precision sub-chunking. SHRF-Omega v3 eliminates log/exp divisions completely by defining all cumulative channel decays as \emph{direct multiplicative products}:
 \begin{equation}
-  D_{i,c} := \prod_{m=0}^{i} \alpha_{m,c}, \qquad
-  E_{i,c} := \prod_{m=i+1}^{C-1} \alpha_{m,c}, \qquad
-  P_c := D_{C-1,c} = \prod_{m=0}^{C-1} \alpha_{m,c}, \qquad
-  \gamma_c^{j \to i} := \prod_{m=j+1}^{i} \alpha_{m,c} \;\; (i \ge j),
-  \label{eq:decay_products}
+  D_{i,c} := \prod_{m=0}^{i} \dred{\alpha_{m,c}}, \qquad
+  E_{i,c} := \prod_{m=i+1}^{C-1} \dred{\alpha_{m,c}}, \qquad
+  P_c := D_{C-1,c}, \qquad
+  \dred{\gamma_c^{j \to i}} := \prod_{m=j+1}^{i} \dred{\alpha_{m,c}} \quad (i \ge j),
+  \label{eq:direct_decay}
 \end{equation}
-with empty products equal to $1$. By construction, $D_{i,c} E_{i,c} = P_c$, and every quantity in Eq.~\eqref{eq:decay_products} remains exact, finite, and smoothly differentiable even when arbitrary subsets of $\alpha_{m,c}$ are identically zero.
+with empty products equal to $1$. Eq.~\eqref{eq:direct_decay} satisfies $D_{i,c} E_{i,c} = P_c$ and $\dred{\gamma_c^{j \to r}} = \dred{\alpha_{r,c}}\,\dred{\gamma_c^{j \to r-1}}$ identically, remaining exact, finite, and smoothly differentiable even when arbitrary subsets of channels satisfy $\alpha_{m,c} = 0$.
 
-\subsection{From Linear Attention to the Gated Delta Rule}
-\label{sec:online_learning}
+\subsection{Linear Attention, DeltaNet, Gated DeltaNet, and KDA as Online Learning}
+\label{sec:fast_weights}
 
-\paragraph{Linear Attention as Hebbian Fast Weights.}
-Linear attention \cite{katharopoulos2020transformers,schlag2021linear} accumulates rank-1 outer products into a matrix state $\bS_t = \bS_{t-1} + \bk_t \bv_t^\top$, reading $\bo_t = \bS_t^\top \bq_t$. From the test-time training (TTT) perspective \cite{sun2024ttt}, this corresponds to one step of gradient descent on the unbounded correlation loss $\mathcal{L}_t(\bS) = -\langle \bS^\top \bk_t, \bv_t \rangle$, which lacks any erasure criterion and quickly suffers memory saturation over long horizons.
-
-\paragraph{DeltaNet: Online Gradient Descent on Reconstruction Error.}
-DeltaNet \cite{schlag2021linear,yang2024deltanet} replaces Hebbian accumulation with a step of online gradient descent on the squared key--value reconstruction objective $\mathcal{L}_t(\bS) = \frac{1}{2}\|\bS^\top \bk_t - \bv_t\|_2^2$:
+\paragraph{Linear Attention as Hebbian Accumulation.}
+Vanilla linear attention \cite{katharopoulos2020transformers} maintains a matrix state accumulating key--value outer products:
 \begin{equation}
-  \bS_t = \bS_{t-1} - \beta_t \nabla_{\bS} \mathcal{L}_t(\bS_{t-1})
-        = \bigl(\bI - \beta_t \bk_t \bk_t^\top\bigr)\bS_{t-1} + \beta_t \bk_t \bv_t^\top.
+  \bS_t = \bS_{t-1} + \bk_t \bv_t^\top, \qquad \bo_t = \bS_t^\top \bq_t,
+\end{equation}
+corresponding to online gradient descent on the unbounded correlation objective $\mathcal{L}_t(\bS) = -\langle \bS^\top \bk_t, \bv_t \rangle$ \cite{schlag2021linear}. Without an erasure term, older associations interfere indefinitely as context grows.
+
+\paragraph{DeltaNet as Online Error-Correcting Descent.}
+DeltaNet \cite{schlag2021linear,yang2024deltanet} replaces Hebbian accumulation with one step of gradient descent (learning rate $\beta_t$) on the squared key--value reconstruction objective $\mathcal{L}_t(\bS) = \frac{1}{2}\|\bS^\top \bk_t - \bv_t\|_2^2$:
+\begin{equation}
+  \bS_t = \bS_{t-1} - \beta_t \nabla_{\bS}\mathcal{L}_t(\bS_{t-1})
+        = (\bI - \beta_t \bk_t \bk_t^\top)\bS_{t-1} + \beta_t \bk_t \bv_t^\top.
   \label{eq:deltanet}
 \end{equation}
-When $\|\bk_t\|_2 = 1$ and $\beta_t = 1$, Eq.~\eqref{eq:deltanet} performs an exact projection overwrite: the old value $\bS_{t-1}^\top \bk_t$ stored along direction $\bk_t$ is erased and replaced by $\bv_t$.
+When $\|\bk_t\|_2 = 1$ and $\beta_t = 1$, Eq.~\eqref{eq:deltanet} erases the exact previous value stored along direction $\bk_t$ before writing $\bv_t$.
 
-\paragraph{Gated DeltaNet (GDN) and Kimi Delta Attention (KDA).}
-Gated DeltaNet \cite{yang2025gdn} introduces a scalar forget gate $\alpha_t \in [0, 1]$ multiplying $\bS_{t-1}$, while KDA \cite{kimi2025linear} refines forgetting to a fine-grained per-channel diagonal matrix $\kred{\Diag(\balpha_t)} \in [0, 1]^{r \times r}$:
+\paragraph{Gated DeltaNet and Channel-Gated Delta Rules (KDA).}
+Gated DeltaNet (GDN) \cite{yang2025gdn} introduces a scalar forget gate $\alpha_t \in [0, 1]$ multiplying $\bS_{t-1}$, implementing data-dependent $L_2$ weight decay on fast weights. Fine-grained channel-gated Delta rules such as Kimi Delta Attention (KDA) \cite{kimi2025linear} and SHRF-Omega replace the scalar decay with a diagonal channel gate $\dred{\Diag(\balpha_t)} \in [0, 1]^{r \times r}$:
 \begin{equation}
-  \bS_t = \bigl(\bI - \beta_t \bk_t \bk_t^\top\bigr)\,\kred{\Diag(\balpha_t)}\,\bS_{t-1} + \beta_t \bk_t \bv_t^\top,
-  \qquad \beta_t \in (0, 1].
-  \label{eq:kda_base}
+  \bS_t = (\bI - \beta_t \bk_t \bk_t^\top)\,\dred{\Diag(\balpha_t)}\,\bS_{t-1} + \beta_t \bk_t \bv_t^\top.
+  \label{eq:kda_step}
 \end{equation}
-Per-channel decay acts as a learned, data-dependent multiplicative positional modulation across feature dimensions while enabling a constrained Diagonal-Plus-Low-Rank (DPLR) factorization that eliminates half the sub-chunk matrix multiplications of general DPLR \cite{kimi2025linear}.
+Assigning distinct decay rates across feature channels allows one head to retain long-horizon bindings on slow channels while rapidly refreshing local syntax on fast channels, acting as a data-dependent multiplicative positional encoding.
 
-\subsection{Classic SHRF: Shrinkage Heap Regression Forest}
-\label{sec:classic_shrf}
+\subsection{The Positive-Eigenvalue Bottleneck and Spectral Geometry of Householder Updates}
+\label{sec:spectral_geometry}
 
-The original SHRF layer (\texttt{SHRFLayer} in \texttt{shrf/layer.py}, fully formalized in Appendix~\ref{app:classic_shrf}) takes a nonparametric routing perspective on $O(1)$-state memory: $E$ fixed binary heaps of depth $D$ route projected keys $\bm{z}_{t,e} = \tanh(\bW_e \bx_t) \in \R^r$ via soft sigmoid beam search (retaining top-$B$ nodes per depth) and store additive sufficient statistics $(n, \bA, \bb, \bm{G}, \bm{C}, F)$ for local affine ridge regression plus optional random Fourier feature (RFF) residual sketches \cite{rahimi2007rff}, combined via hierarchical empirical-Bayes shrinkage.
+For unit keys $\|\bk_t\|_2 = 1$, the symmetric rank-1 factor $\bH(\bk_t, \beta_t) := \bI - \beta_t \bk_t \bk_t^\top$ has $r{-}1$ unit eigenvalues on the orthogonal complement $\bk_t^\perp$ and a single non-trivial eigenvalue $\lambda_1 = 1 - \beta_t$ along $\bk_t$:
+\begin{equation}
+  \mathrm{spec}\bigl(\bH(\bk_t, \beta_t)\bigr) = \bigl\{\underbrace{1, \dots, 1}_{r-1},\; 1 - \beta_t\bigr\}, \qquad
+  \|\bH(\bk_t, \beta_t)\|_2 = \max\bigl(1,\, |1 - \beta_t|\bigr).
+  \label{eq:householder_spec}
+\end{equation}
+When $\beta_t$ is parameterized by a standard sigmoid $\beta_t \in (0, 1]$ (as in DeltaNet, GDN, KDA, and our legacy \texttt{omega\_v2}), $\lambda_1 \in [0, 1)$ is strictly non-negative. Every transition matrix $\bT_t = \bH(\bk_t, \beta_t)\dred{\Diag(\balpha_t)}$ therefore maps projections monotonically without ever inverting sign along $\bk_t$---making length-extrapolated state tracking on parity ($\Z_2$) or cyclic groups mathematically unreachable \cite{merrill2024illusion,grazzi2025unlocking}.
 
-While Classic SHRF provides strong inductive bias for exact streaming snapshots, transactional rollbacks, and SQLite cold-tape consolidation (\texttt{IDTape}), two practical limitations surfaced under empirical profiling:
-(i)~each visited node requires a small-matrix FP64 Cholesky solve $(S + \rho I)^{-1} U$, which is poorly suited to GPU Tensor Cores; and
-(ii)~purely additive moment accumulation cannot perform instant key--value overwrites without exponential decay.
-\textbf{SHRF-Omega} retains the modular heap/forest intuition---routing sparse keys across specialized memory partitions---while replacing per-node Cholesky solves with a hardware-efficient dual-mode Householder Delta-Rule recurrence.
+Extending $\bblue{\beta_t \in (0, 2]}$ via $\beta_t = 2\,\sigma(\cdot)$ expands $\lambda_1$ smoothly across $[-1, 1)$ while keeping the spectral norm \emph{strictly bounded by $1$} ($\|\bH(\bk_t, \beta_t)\|_2 = 1$ for all $\beta_t \in [0, 2]$; Proposition~\ref{prop:spectral}). At $\beta_t = 2$, $\bH(\bk_t, 2) = \bI - 2\bk_t\bk_t^\top$ is an exact orthogonal Householder reflection ($\bH^\top \bH = \bI$, $\det \bH = -1$), enabling lossless sign inversion across arbitrary sequence lengths $T$ without gradient explosion. Figure~\ref{fig:spectral_geometry} contrasts both regimes on a clean white canvas.
+
+% ---- FIGURE 3: Pure-White SWE-2 / Anthropic Style Spectral Geometry Diagram ----
+\begin{figure}[t!]
+\centering
+\begin{tikzpicture}[font=\sffamily]
+  % ---- Left Panel: Positive-Eigenvalue Regime (beta in (0, 1]) ----
+  \begin{scope}[xshift=0cm]
+    \node[anchor=north west, font=\sffamily\footnotesize\bfseries, text=manusInk] at (0.15, 3.88) {Standard Gated Delta ($\beta_t \in (0, 1]$)};
+    \node[anchor=north west, font=\sffamily\tiny, text=manusSlate] at (0.15, 3.52) {Eigenvalue $\lambda_1 = 1 - \beta_t \in [0, 1)$: no sign inversion};
+
+    % Minimalist white-bg dotted gridlines (zero border box!)
+    \draw[gridLight, densely dotted, line width=0.6pt] (0.75, 0.50) -- (6.75, 0.50);
+    \draw[gridLight, densely dotted, line width=0.6pt] (0.75, 3.10) -- (6.75, 3.10);
+    \draw[manusMuted, dashed, line width=0.65pt] (0.75, 1.80) -- (6.75, 1.80);
+    \draw[gridLight, line width=0.6pt] (0.75, 0.45) -- (0.75, 3.20);
+
+    \node[anchor=east, font=\tiny, text=manusSlate] at (0.68, 3.10) {$+1$};
+    \node[anchor=east, font=\tiny, text=manusSlate] at (0.68, 1.80) {$0$};
+    \node[anchor=east, font=\tiny, text=manusSlate] at (0.68, 0.50) {$-1$};
+
+    % Light coral forbidden negative half-plane
+    \fill[accentCoralSoft, opacity=0.70] (0.76, 0.51) rectangle (6.74, 1.79);
+    \node[font=\tiny\sffamily\bfseries, text=accentCoral] at (3.75, 1.15) {Unreachable Negative Spectrum ($\lambda < 0$)};
+
+    % Smooth decaying positive trajectory
+    \draw[peerTop, very thick, smooth] plot coordinates {(1.1, 3.00) (2.1, 2.50) (3.1, 2.18) (4.1, 1.98) (5.1, 1.89) (6.1, 1.85)};
+    \foreach \px/\py in {1.1/3.00, 2.1/2.50, 3.1/2.18, 4.1/1.98, 5.1/1.89, 6.1/1.85} {
+      \fill[peerTop] (\px, \py) circle (2.3pt);
+    }
+    \draw[->, >=Stealth, accentCoral, thick] (2.25, 2.82) -- (3.35, 2.38)
+      node[midway, above right, font=\tiny, text=accentCoral] {monotone decay};
+    \node[anchor=north, font=\tiny, text=manusSlate] at (3.75, 0.36) {sequence step $t$ $\longrightarrow$};
+    \node[rotate=90, anchor=south, font=\tiny, text=manusSlate] at (0.28, 1.80) {state projection $\langle \bS_t, \bk \rangle$};
+  \end{scope}
+
+  % Subtle vertical center separator
+  \draw[gridLight, line width=0.6pt] (7.28, 0.35) -- (7.28, 3.85);
+
+  % ---- Right Panel: Householder Delta Regime (beta in (0, 2]) ----
+  \begin{scope}[xshift=7.55cm]
+    \node[anchor=north west, font=\sffamily\footnotesize\bfseries, text=manusInk] at (0.15, 3.88) {SHRF-Omega v3 Householder ($\beta_t \in (0, 2]$)};
+    \node[anchor=north west, font=\sffamily\tiny, text=manusBlueDeep] at (0.15, 3.52) {Eigenvalue $\lambda_1 = 1 - \beta_t \in [-1, 1)$: norm-preserving flips};
+
+    % Minimalist white-bg dotted gridlines
+    \draw[gridLight, densely dotted, line width=0.6pt] (0.75, 0.50) -- (6.75, 0.50);
+    \draw[gridLight, densely dotted, line width=0.6pt] (0.75, 3.10) -- (6.75, 3.10);
+    \draw[manusMuted, dashed, line width=0.65pt] (0.75, 1.80) -- (6.75, 1.80);
+    \draw[gridLight, line width=0.6pt] (0.75, 0.45) -- (0.75, 3.20);
+
+    \node[anchor=east, font=\tiny, text=manusSlate] at (0.68, 3.10) {$+1$};
+    \node[anchor=east, font=\tiny, text=manusSlate] at (0.68, 1.80) {$0$};
+    \node[anchor=east, font=\tiny, text=manusSlate] at (0.68, 0.50) {$-1$};
+
+    % Exact Householder oscillation between +1 and -1
+    \draw[manusBlue, very thick] (1.1, 3.00) -- (2.1, 0.60) -- (3.1, 0.60) -- (4.1, 3.00) -- (5.1, 0.60) -- (6.1, 3.00);
+    \foreach \px/\py in {1.1/3.00, 2.1/0.60, 3.1/0.60, 4.1/3.00, 5.1/0.60, 6.1/3.00} {
+      \fill[manusBlue] (\px, \py) circle (2.6pt);
+      \draw[white, line width=0.7pt] (\px, \py) circle (2.6pt);
+    }
+    % Clean non-overlapping annotations
+    \draw[->, >=Stealth, accentEmerald, thick, bend left=22] (1.28, 2.78) to node[right, font=\tiny\bfseries, text=accentEmerald] {$\beta{=}2$ flip} (1.96, 0.85);
+    \draw[<->, >=Stealth, manusBlueDeep, thick, dashed] (4.25, 3.00) -- (5.95, 3.00);
+    \node[anchor=north, font=\tiny\bfseries, text=manusBlueDeep, fill=white, inner sep=1.2pt] at (5.10, 2.88) {$\|\bH\|_2 \le 1$ (stable)};
+    \node[anchor=north, font=\tiny, text=manusSlate] at (3.75, 0.36) {sequence step $t$ $\longrightarrow$};
+  \end{scope}
+\end{tikzpicture}
+\caption{\textbf{Spectral geometry of Householder Delta-Rule updates} (pure-white canvas). \textbf{Left:} Restricting $\beta_t \in (0, 1]$ traps eigenvalues in $[0, 1)$, preventing sign inversion and causing $\Z_2$ parity to stall at chance. \textbf{Right:} Extending $\beta_t \in (0, 2]$ enables exact norm-preserving Householder reflections ($\lambda_1{=}-1$ at $\beta_t{=}2$) with $\|\bH(\bk_t, \beta_t)\|_2 \le 1$, sustaining length-extrapolated parity at $99.8$--$100.0\%$.}
+\label{fig:spectral_geometry}
+\end{figure}
+
+\subsection{Architectural Lineage: Classic SHRF vs.\ SHRF-Omega v2 vs.\ SHRF-Omega v3}
+\label{sec:lineage}
+
+The original \textbf{SHRF} layer (\texttt{SHRFLayer}, derived in Appendix~\ref{app:classic_shrf}) introduced soft beam-routed binary heaps ($E$ trees of depth $D$) accumulating additive node moments $(n, \bA, \bb, \bG, \bC, F)$ for FP64 affine ridge regression with Schur-complement RFF residual sketches \cite{rahimi2007rff}, hierarchical empirical-Bayes shrinkage, and cold SQLite archival replay (\texttt{IDTape}). While Classic SHRF pioneered our transactional copy-on-write state snapshot and $O(1)$-memory streaming interfaces (achieving $100\%$ synthetic needle recall up to $1\text{M}$ tokens on CPU; Section~\ref{sec:exp_classic}), per-node FP64 Cholesky solves underutilized GPU arithmetic and additive moments lacked instant key--value overwrite. Table~\ref{tab:lineage} summarizes the full architectural progression across Classic SHRF, SHRF-Omega v2, and SHRF-Omega v3.
+
+\begin{table}[ht!]
+\centering
+\caption{\textbf{Evolution of the Manus Labs SHRF sequence-memory family.} SHRF-Omega v3 preserves Classic SHRF's sparse routed-forest philosophy and transactional streaming contract while introducing Householder reflections, single-pass prior surprise, exact direct-product WY parallelism, and salted SORF collision resistance.}
+\label{tab:lineage}
+\scriptsize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Architectural Axis} & \textbf{Classic SHRF (\texttt{SHRFLayer})} & \textbf{SHRF-Omega v2 (\texttt{omega\_v2})} & \textbf{SHRF-Omega v3 (\texttt{omega\_v3} / \texttt{hybrid\_v3})} \\
+\midrule
+Memory State per Layer & $E$ binary heaps ($2^{D+1}$ additive nodes) & $H_s$ sem + $H_a{\times}J$ Delta slots ($\bS \in \R^{r\times q}$) & $H_s$ sem + $H_a{\times}J$ Householder Delta slots \\
+Update Dynamics & Additive ridge moments + RFF sketch & Gated Delta ($\beta_t \in (0, 1]$) & \textbf{Householder Delta ($\beta_t \in (0, 2]$, $\lambda_1 \in [-1,1)$)} \\
+Associative Gating & Learned token write gate $g_t^p$ & Post-update residual + \texttt{write\_lag=1} & \textbf{Single-pass \texttt{prior\_surprise} + \texttt{write\_lag=0}} \\
+Slot Routing & Soft top-$B$ beam heap routing & Deterministic linear $\hat{\bA}_{\text{route}}$ & \textbf{Salted 3-round WHT SORF + 2-table Po2C} \\
+Decay Parallelization & Sequential / chunked node accumulate & Log-domain / clamped chunk scan & \textbf{Zero-decay-safe direct-product WY + Bcast WY} \\
+Document Isolation & Single stream / pad mask & Pad mask only & \textbf{End-to-end packed \texttt{reset\_mask} (0.0 grad leak)} \\
+GPU Decode Acceleration & PyTorch eager / Rust FFI v5 & Eager Python loops ($37.4$\,tok/s) & \textbf{Pinned-AMP CUDA Graphs ($432.5$ / $1{,}492.9$\,tok/s)} \\
+Native Rust Runtime & Classic FP64 tree (\texttt{lib.rs} ABI v5) & \texttt{omega.rs} v1 (F32 / Q8\_0) & \textbf{ABI v2 + AVX2 \texttt{Q4\_0} + Keyed SipHash-1-3 + SSE} \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
