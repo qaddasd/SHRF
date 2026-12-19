@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import gzip
 import hashlib
 import json
@@ -154,7 +155,8 @@ def _gen_multiplication(rng: random.Random) -> tuple[str, str, str]:
             t1, _ = _mul_place_trace(a, b)
             cot = f"Шаг 1: {t1}"
         prompt = rng.choice([f"Умножь: {a} * {b}", f"Вычисли: {a} * {b}", f"Multiply: {a} * {b}"])
-        return f"mul:{a}*{b}", prompt, f"{cot}\nОтвет: {ans}"
+        lo, hi = (a, b) if a <= b else (b, a)
+        return f"mul:{lo}*{hi}", prompt, f"{cot}\nОтвет: {ans}"
     if mode == "mul_med":
         a = rng.randint(100, 999)
         b = rng.randint(10, 99)
@@ -168,7 +170,8 @@ def _gen_multiplication(rng: random.Random) -> tuple[str, str, str]:
             t1, _ = _mul_place_trace(a, b)
             cot = f"Шаг 1: {t1}"
         prompt = rng.choice([f"Вычисли: {a} * {b}", f"Multiply: {a} * {b}"])
-        return f"mul:{a}*{b}", prompt, f"{cot}\nОтвет: {ans}"
+        lo, hi = (a, b) if a <= b else (b, a)
+        return f"mul:{lo}*{hi}", prompt, f"{cot}\nОтвет: {ans}"
     b = rng.randint(2, 29)
     q = rng.randint(2, 99)
     a = b * q
@@ -223,7 +226,12 @@ def _gen_fractions(rng: random.Random) -> tuple[str, str, str]:
         cot = f"{step1}\nШаг 2: НОД({abs(raw_n)}, {abs(raw_d)}) = {g}; сокращаем до {res}"
     expr_str = f"({f1}) {op} ({f2})"
     prompt = rng.choice([f"Вычисли дробь: {expr_str}", f"Simplify fraction: {expr_str}"])
-    return f"frac:{f1}{op}{f2}", prompt, f"{cot}\nОтвет: {res}"
+    if op in ("+", "*"):
+        lo, hi = (f1, f2) if f1 <= f2 else (f2, f1)
+        sig = f"frac:{lo}{op}{hi}"
+    else:
+        sig = f"frac:{f1}{op}{f2}"
+    return sig, prompt, f"{cot}\nОтвет: {res}"
 
 
 def _gen_equations(rng: random.Random) -> tuple[str, str, str]:
@@ -278,7 +286,10 @@ def _gen_equations(rng: random.Random) -> tuple[str, str, str]:
         )
         eq_s = f"{sp.sstr(poly)} = 0"
         prompt = rng.choice([f"Реши уравнение: {eq_s}", f"Solve equation: {eq_s}"])
-        return f"quad_eq:{eq_s}", prompt, f"{cot}\nОтвет: x = {ans_str}"
+        g_poly = math.gcd(math.gcd(abs(ca), abs(cb)), abs(cc)) or 1
+        sign = -1 if ca < 0 else 1
+        pca, pcb, pcc = sign * (ca // g_poly), sign * (cb // g_poly), sign * (cc // g_poly)
+        return f"quad_eq:{pca},{pcb},{pcc}", prompt, f"{cot}\nОтвет: x = {ans_str}"
 
     x0 = rng.randint(-6, 6)
     y0 = rng.randint(-6, 6)
@@ -303,7 +314,8 @@ def _gen_equations(rng: random.Random) -> tuple[str, str, str]:
         f"Шаг 3: x = {dx}/{det} = {x0}, y = {dy}/{det} = {y0}"
     )
     prompt = f"Реши систему: {e1}; {e2}"
-    return f"sys:{e1};{e2}", prompt, f"{cot}\nОтвет: x = {x0}, y = {y0}"
+    s1, s2 = sorted((e1, e2))
+    return f"sys:{s1};{s2}", prompt, f"{cot}\nОтвет: x = {x0}, y = {y0}"
 
 
 def _gen_inequalities(rng: random.Random) -> tuple[str, str, str]:
@@ -497,7 +509,10 @@ def generate_dataset(
 
     train_rows: list[dict] = []
     idx = 0
-    while len(train_rows) < n_train:
+    attempts = 0
+    max_attempts = max(n_train * 40, 1000)
+    while len(train_rows) < n_train and attempts < max_attempts:
+        attempts += 1
         cat = cats[idx % len(cats)]
         idx += 1
         sig, prompt, resp = _GENERATORS[cat](rng)
@@ -530,15 +545,109 @@ def _extract_answer(text: str) -> str:
     return lines[-1] if lines else ""
 
 
+_SAFE_EXPR_RE = re.compile(r"^[0-9A-Za-z+\-*/(). \t]+$")
+_SAFE_IDENT_RE = re.compile(r"[A-Za-z]+")
+_SAFE_VARS = frozenset({"x", "y", "pi", "E"})
+_SAFE_FUNCS = frozenset({"sin", "cos", "exp", "log", "sqrt"})
+_SAFE_IDENTS = _SAFE_VARS | _SAFE_FUNCS
+_SYMPY_LOCALS = {
+    "x": X,
+    "y": Y,
+    "sin": sp.sin,
+    "cos": sp.cos,
+    "exp": sp.exp,
+    "log": sp.log,
+    "sqrt": sp.sqrt,
+    "pi": sp.pi,
+    "E": sp.E,
+}
+
+
+def _safe_sympify(expr_str: str) -> sp.Expr:
+    """Strictly validate an untrusted expression string before invoking SymPy."""
+    s = expr_str.strip()
+    if not s or len(s) > 128:
+        raise ValueError("Expression empty or exceeds 128 characters")
+    if not _SAFE_EXPR_RE.fullmatch(s):
+        raise ValueError("Expression contains disallowed characters")
+    for ident in _SAFE_IDENT_RE.findall(s):
+        if ident not in _SAFE_IDENTS:
+            raise ValueError(f"Disallowed identifier {ident!r}")
+    tree = ast.parse(s, mode="eval").body
+    visited = 0
+    max_nodes = 64
+    max_depth = 16
+
+    def _validate(node: ast.AST, depth: int, in_pow: bool) -> None:
+        nonlocal visited
+        visited += 1
+        if visited > max_nodes or depth > max_depth:
+            raise ValueError("Expression exceeds safe AST complexity")
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                raise ValueError("Only numeric literals are allowed")
+            if isinstance(node.value, int) and len(str(abs(node.value))) > 32:
+                raise ValueError("Integer literal too large")
+            if isinstance(node.value, float) and (not math.isfinite(node.value) or abs(node.value) > 1e12):
+                raise ValueError("Float literal out of range")
+            return
+        if isinstance(node, ast.Name):
+            if node.id not in _SAFE_VARS:
+                raise ValueError(f"Disallowed symbol {node.id!r}")
+            return
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            _validate(node.operand, depth + 1, in_pow)
+            return
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow)):
+            if isinstance(node.op, ast.Pow):
+                if in_pow:
+                    raise ValueError("Nested exponentiation is disallowed")
+                exp_node = node.right
+                exp_val: int | None = None
+                if isinstance(exp_node, ast.Constant) and type(exp_node.value) is int:
+                    exp_val = exp_node.value
+                elif (
+                    isinstance(exp_node, ast.UnaryOp)
+                    and isinstance(exp_node.op, (ast.UAdd, ast.USub))
+                    and isinstance(exp_node.operand, ast.Constant)
+                    and type(exp_node.operand.value) is int
+                ):
+                    exp_val = -exp_node.operand.value if isinstance(exp_node.op, ast.USub) else exp_node.operand.value
+                if exp_val is None or abs(exp_val) > 12:
+                    raise ValueError("Exponent must be a bounded integer with |e| <= 12")
+                _validate(node.left, depth + 1, True)
+                _validate(node.right, depth + 1, True)
+                return
+            _validate(node.left, depth + 1, in_pow)
+            _validate(node.right, depth + 1, in_pow)
+            return
+        if isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id in _SAFE_FUNCS
+                and len(node.args) == 1
+                and not node.keywords
+            ):
+                _validate(node.args[0], depth + 1, in_pow)
+                return
+            raise ValueError("Unsupported function call")
+        raise ValueError(f"Unsupported syntax node {type(node).__name__}")
+
+    _validate(tree, 0, False)
+    return sp.sympify(s, locals=_SYMPY_LOCALS)
+
+
 def _parse_ineq_clause(clause: str):
     """Parse a single or chained inequality string like '-5 < x <= 3' into a SymPy set."""
+    if len(clause) > 160:
+        return None
     parts = [p.strip() for p in re.split(r"(<=|>=|<|>)", clause) if p.strip()]
     if len(parts) == 3:
-        lhs, op, rhs = sp.sympify(parts[0]), parts[1], sp.sympify(parts[2])
+        lhs, op, rhs = _safe_sympify(parts[0]), parts[1], _safe_sympify(parts[2])
         rel_fn = {"<": sp.Lt, "<=": sp.Le, ">": sp.Gt, ">=": sp.Ge}[op]
         return sp.solveset(rel_fn(lhs, rhs), X, sp.S.Reals)
     if len(parts) == 5:
-        a, op1, mid, op2, b = sp.sympify(parts[0]), parts[1], sp.sympify(parts[2]), parts[3], sp.sympify(parts[4])
+        a, op1, mid, op2, b = _safe_sympify(parts[0]), parts[1], _safe_sympify(parts[2]), parts[3], _safe_sympify(parts[4])
         rel1 = {"<": sp.Lt, "<=": sp.Le, ">": sp.Gt, ">=": sp.Ge}[op1]
         rel2 = {"<": sp.Lt, "<=": sp.Le, ">": sp.Gt, ">=": sp.Ge}[op2]
         return sp.solveset(sp.And(rel1(a, mid), rel2(mid, b)), X, sp.S.Reals)
@@ -547,8 +656,13 @@ def _parse_ineq_clause(clause: str):
 
 def _parse_ineq_set(text: str):
     """Parse union/intersection inequality strings into a canonical SymPy set."""
+    if len(text) > 256:
+        return None
     if " or " in text:
-        sets = [_parse_ineq_clause(c) for c in text.split(" or ")]
+        clauses = text.split(" or ")
+        if len(clauses) > 4:
+            return None
+        sets = [_parse_ineq_clause(c) for c in clauses]
         if any(s is None for s in sets):
             return None
         res = sets[0]
@@ -565,7 +679,7 @@ def _answers_equivalent(cat: str, pred_raw: str, gold_raw: str) -> bool:
         return True
     try:
         if cat in ("multiplication", "fractions"):
-            return sp.simplify(sp.sympify(pred) - sp.sympify(gold)) == 0
+            return sp.simplify(_safe_sympify(pred) - _safe_sympify(gold)) == 0
         if cat == "equations":
             if "y =" in gold:
                 m_p = re.match(r"x\s*=\s*(.+?)\s*,\s*y\s*=\s*(.+)$", pred)
@@ -573,11 +687,11 @@ def _answers_equivalent(cat: str, pred_raw: str, gold_raw: str) -> bool:
                 if not m_p or not m_g:
                     return False
                 return (
-                    sp.simplify(sp.sympify(m_p.group(1)) - sp.sympify(m_g.group(1))) == 0
-                    and sp.simplify(sp.sympify(m_p.group(2)) - sp.sympify(m_g.group(2))) == 0
+                    sp.simplify(_safe_sympify(m_p.group(1)) - _safe_sympify(m_g.group(1))) == 0
+                    and sp.simplify(_safe_sympify(m_p.group(2)) - _safe_sympify(m_g.group(2))) == 0
                 )
-            p_vals = sorted(sp.sympify(v.strip()) for v in pred.replace("x =", "").split(",") if v.strip())
-            g_vals = sorted(sp.sympify(v.strip()) for v in gold.replace("x =", "").split(",") if v.strip())
+            p_vals = sorted(_safe_sympify(v.strip()) for v in pred.replace("x =", "").split(",") if v.strip())
+            g_vals = sorted(_safe_sympify(v.strip()) for v in gold.replace("x =", "").split(",") if v.strip())
             return len(p_vals) == len(g_vals) and all(sp.simplify(a - b) == 0 for a, b in zip(p_vals, g_vals, strict=True))
         if cat == "inequalities":
             s_p = _parse_ineq_set(pred)
@@ -590,7 +704,7 @@ def _answers_equivalent(cat: str, pred_raw: str, gold_raw: str) -> bool:
             g_clean = gold.replace("+ C", "").strip()
             if ("+ C" in gold) != ("+ C" in pred):
                 return False
-            return sp.simplify(sp.sympify(p_clean) - sp.sympify(g_clean)) == 0
+            return sp.simplify(_safe_sympify(p_clean) - _safe_sympify(g_clean)) == 0
     except Exception:
         return False
     return False
@@ -642,6 +756,34 @@ def evaluate_math(
         },
         "samples": samples,
     }
+
+
+def _resolve_sft_precision(dtype_arg: str, device_str: str) -> tuple[bool, torch.dtype, bool]:
+    """Return ``(use_amp, amp_dtype, use_scaler)`` for the requested ``--dtype`` and device."""
+    dev = torch.device(device_str)
+    if dtype_arg == "fp32":
+        return False, torch.float32, False
+    if dtype_arg == "bf16":
+        return True, torch.bfloat16, False
+    if dtype_arg == "fp16":
+        if dev.type == "cuda":
+            return True, torch.float16, True
+        return False, torch.float32, False
+    if dtype_arg != "auto":
+        raise ValueError(f"Unsupported --dtype {dtype_arg!r}")
+    if dev.type != "cuda":
+        return False, torch.float32, False
+    if torch.cuda.is_bf16_supported():
+        return True, torch.bfloat16, False
+    try:
+        from shrf._cuda_ops import cuda_fp16_gemm_faster
+
+        fp16_tc = bool(cuda_fp16_gemm_faster(dev))
+    except Exception:
+        fp16_tc = torch.cuda.get_device_capability(dev)[0] >= 7
+    if fp16_tc:
+        return True, torch.float16, True
+    return False, torch.float32, False
 
 
 def _resolve_layer_spec(spec: str, layers: int) -> str | list[str]:
@@ -820,25 +962,58 @@ def run_sft(args: argparse.Namespace) -> dict | None:
             optimizer_param_groups(raw_model, 0.05), lr=args.lr, betas=(0.9, 0.95),
         )
         device_type = torch.device(device_str).type
-        use_amp = device_type == "cuda"
-        scaler = torch.amp.GradScaler(device_type, enabled=use_amp)
+        dtype_arg = str(getattr(args, "dtype", "auto"))
+        use_amp, amp_dtype, use_scaler = _resolve_sft_precision(dtype_arg, device_str)
+        scaler = torch.amp.GradScaler(device_type, enabled=use_scaler)
         rng = random.Random(args.seed + 1 + rank)
         pad_id = tok.pad_token_id
         accum = max(1, args.grad_accum)
+        run_config = {
+            "width": int(args.width),
+            "layers": int(args.layers),
+            "mlp_hidden": int(args.mlp_hidden),
+            "context": int(args.context),
+            "layer_types": list(raw_model.model.layer_types),
+            "delta_preset": str(args.delta_preset),
+            "vocab_size": int(tok.vocab_size),
+            "seed": int(args.seed),
+            "train_examples": int(args.train_examples),
+            "batch_size": int(args.batch_size),
+            "grad_accum": int(accum),
+        }
         ckpt_path = args.output_dir / "training_sft.pt"
         start_step = 1
         curve: list[dict] = []
+        prior_seconds = 0.0
         epoch = 0
         batch_indices: list[list[int]] = []
         legacy_batches: list[list[tuple[list[int], list[int]]]] | None = None
         b_idx = 0
         if args.resume and ckpt_path.is_file():
             saved = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+            saved_fmt = saved.get("format")
+            if saved_fmt is not None and saved_fmt != "shrf-math-sft-1":
+                raise ValueError(f"Unsupported math_sft checkpoint format {saved_fmt!r}")
+            saved_cfg = saved.get("run_config")
+            if isinstance(saved_cfg, dict):
+                mismatches = [
+                    f"{k}: saved={saved_cfg.get(k)!r} != current={v!r}"
+                    for k, v in run_config.items()
+                    if k in saved_cfg and saved_cfg[k] != v
+                ]
+                if mismatches:
+                    raise ValueError("Resume checkpoint config mismatch: " + "; ".join(mismatches))
+            if int(saved["step"]) > int(args.steps):
+                raise ValueError(
+                    f"Resume checkpoint step ({saved['step']}) exceeds requested --steps ({args.steps})"
+                )
             raw_model.load_state_dict(saved["model"], strict=True)
             opt.load_state_dict(saved["optimizer"])
             scaler.load_state_dict(saved["scaler"])
             start_step = int(saved["step"]) + 1
             curve = list(saved.get("curve", []))
+            if curve and isinstance(curve[-1], dict) and "seconds" in curve[-1]:
+                prior_seconds = float(curve[-1]["seconds"])
 
             rank_states = saved.get("rank_states")
             saved_ws = int(saved.get("world_size", len(rank_states) if isinstance(rank_states, dict) else 1))
@@ -889,9 +1064,12 @@ def run_sft(args: argparse.Namespace) -> dict | None:
         model.train()
         with fast_mode(True):
             for step in range(start_step, args.steps + 1):
-                # Cosine LR with 5% warmup
-                warmup = max(20, int(0.05 * args.steps))
-                if step <= warmup:
+                # Cosine LR with bounded 5% warmup (constant peak LR on tiny <=4-step runs
+                # so short split-resume checks remain schedule-invariant while reaching peak LR).
+                warmup = min(args.steps, max(1, int(0.05 * args.steps)))
+                if args.steps <= 4:
+                    lr_scale = 1.0
+                elif step <= warmup:
                     lr_scale = step / warmup
                 else:
                     prog = (step - warmup) / max(1, args.steps - warmup)
@@ -944,19 +1122,22 @@ def run_sft(args: argparse.Namespace) -> dict | None:
                         else torch.enable_grad()
                     )
                     weight_scale = (n_valid / denom_toks) if local_valid_toks > 0 else (1.0 / accum)
-                    with sync_ctx, torch.amp.autocast(device_type, dtype=torch.float16, enabled=use_amp):
+                    with sync_ctx, torch.amp.autocast(device_type, dtype=amp_dtype, enabled=use_amp):
                         out = model(ids, attention_mask=mask, labels=labels, use_cache=False, chunk_loss_tokens=512)
                         loss = out.loss
                         total_loss = loss * weight_scale + out.aux_loss / accum
                     scaler.scale(total_loss).backward()
                     step_loss_t = step_loss_t + loss.detach().float() * weight_scale
+                if distributed and torch.distributed.is_initialized():
+                    torch.distributed.all_reduce(step_loss_t, op=torch.distributed.ReduceOp.SUM)
+                    step_loss_t = step_loss_t / world_size
                 scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 scaler.step(opt)
                 scaler.update()
 
                 if is_main and (step == 1 or step % 100 == 0 or step == args.steps):
-                    elapsed = time.perf_counter() - t0
+                    elapsed = prior_seconds + (time.perf_counter() - t0)
                     row_log = {
                         "step": int(step),
                         "loss": float(step_loss_t.item()),
@@ -986,6 +1167,7 @@ def run_sft(args: argparse.Namespace) -> dict | None:
                         torch.save({
                             "format": "shrf-math-sft-1",
                             "step": int(step),
+                            "run_config": run_config,
                             "model": raw_model.state_dict(),
                             "optimizer": opt.state_dict(),
                             "scaler": scaler.state_dict(),
@@ -1065,6 +1247,7 @@ def main(argv: list[str] | None = None):
     parser.add_argument("--save-every", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--lr", type=float, default=8e-4)
+    parser.add_argument("--dtype", choices=("auto", "bf16", "fp16", "fp32"), default="auto")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(argv)

@@ -169,18 +169,20 @@ def test_cuda_graph_decode_clean_fallback():
     device = torch.device("cuda")
     p_cu = p_cpu.to(device)
 
-    # fast=False, attention_mask, short auto-enable (<8), episodic_retrieval, MoE, and shrf all fall back cleanly.
+    # fast=False, padded attention_mask, short auto-enable (<8), episodic_retrieval, and shrf all fall back cleanly;
+    # all-ones attention_mask and SwiGLUMoE now accelerate via CUDA Graphs with bit-exact parity.
     m_cu = SHRFForCausalLM(cfg_cpu).to(device).eval()
     _ = m_cu.generate(p_cu, max_new_tokens=10, fast=False, use_cuda_graph=True)
     assert not m_cu._last_generate_used_cuda_graph
-    _ = m_cu.generate(p_cu, max_new_tokens=10, attention_mask=torch.ones_like(p_cu, dtype=torch.bool), use_cuda_graph=True)
+    padded_mask = torch.ones_like(p_cu, dtype=torch.bool)
+    padded_mask[:, 0] = False
+    _ = m_cu.generate(p_cu, max_new_tokens=10, attention_mask=padded_mask, use_cuda_graph=True)
     assert not m_cu._last_generate_used_cuda_graph
     _ = m_cu.generate(p_cu, max_new_tokens=4, fast=True, use_cuda_graph=None)
     assert not m_cu._last_generate_used_cuda_graph
 
     for extra in (
         {"episodic_retrieval": True, "episodic_capacity": 32},
-        {"num_experts": 2, "num_experts_per_tok": 1},
         {"layer_types": "shrf"},
     ):
         cfg_fb = SHRFUniversalConfig(
@@ -192,6 +194,16 @@ def test_cuda_graph_decode_clean_fallback():
         out_ref = m_fb.generate(p_cu, max_new_tokens=10, temperature=0.0, fast=True, use_cuda_graph=False)
         assert not m_fb._last_generate_used_cuda_graph
         assert torch.equal(out_fb, out_ref)
+
+    cfg_moe = SHRFUniversalConfig(
+        vocab_size=64, hidden_size=32, num_hidden_layers=2, intermediate_size=64,
+        eos_token_id=None, num_experts=2, num_experts_per_tok=1,
+    )
+    m_moe = SHRFForCausalLM(cfg_moe).to(device).eval()
+    out_moe_g = m_moe.generate(p_cu, max_new_tokens=10, temperature=0.0, fast=True, use_cuda_graph=True)
+    assert m_moe._last_generate_used_cuda_graph
+    out_moe_e = m_moe.generate(p_cu, max_new_tokens=10, temperature=0.0, fast=True, use_cuda_graph=False)
+    assert torch.equal(out_moe_g, out_moe_e)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

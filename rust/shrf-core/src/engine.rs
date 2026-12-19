@@ -1077,30 +1077,32 @@ impl AttnBlockMem {
                 // Mode 1 ("half"): half = rotary_dim / 2 (rotates [:rotary_dim], leaves [rotary_dim:] untouched)
                 // Mode 2 ("half_zerotail"): rotary_dim == hd, half = hd / 2 (zero-tail frequencies)
                 let half = rotary_dim / 2;
-                for h in 0..heads {
-                    let v = &mut buf[h * hd..(h + 1) * hd];
-                    for (k, &inv_f) in inv_freqs.iter().take(half).enumerate() {
-                        if inv_f == 0.0 {
-                            continue;
-                        }
-                        let (sin_a, cos_a) = (p * inv_f).sin_cos();
-                        let x1 = v[k];
-                        let x2 = v[k + half];
-                        v[k] = x1 * cos_a - x2 * sin_a;
-                        v[k + half] = x2 * cos_a + x1 * sin_a;
+                for (k, &inv_f) in inv_freqs.iter().take(half).enumerate() {
+                    if inv_f == 0.0 {
+                        continue;
+                    }
+                    let (sin_a, cos_a) = (p * inv_f).sin_cos();
+                    for h in 0..heads {
+                        let base = h * hd;
+                        let x1 = buf[base + k];
+                        let x2 = buf[base + k + half];
+                        buf[base + k] = x1 * cos_a - x2 * sin_a;
+                        buf[base + k + half] = x2 * cos_a + x1 * sin_a;
                     }
                 }
             }
             _ => {
                 let pairs = rotary_dim / 2;
-                for h in 0..heads {
-                    let v = &mut buf[h * hd..(h + 1) * hd];
-                    for (k, &inv_f) in inv_freqs.iter().take(pairs).enumerate() {
-                        let (sin_a, cos_a) = (p * inv_f).sin_cos();
-                        let x1 = v[2 * k];
-                        let x2 = v[2 * k + 1];
-                        v[2 * k] = x1 * cos_a - x2 * sin_a;
-                        v[2 * k + 1] = x1 * sin_a + x2 * cos_a;
+                for (k, &inv_f) in inv_freqs.iter().take(pairs).enumerate() {
+                    let (sin_a, cos_a) = (p * inv_f).sin_cos();
+                    let k0 = 2 * k;
+                    let k1 = k0 + 1;
+                    for h in 0..heads {
+                        let base = h * hd;
+                        let x1 = buf[base + k0];
+                        let x2 = buf[base + k1];
+                        buf[base + k0] = x1 * cos_a - x2 * sin_a;
+                        buf[base + k1] = x1 * sin_a + x2 * cos_a;
                     }
                 }
             }
@@ -2146,6 +2148,27 @@ impl DecoderEngine {
             }
             hidden.copy_from_slice(&hs[(m - 1) * d..m * d]);
         }
+        if let Some(ponder) = &self.ponder {
+            let steps = self.meta.ponder_steps;
+            let eps = self.meta.rms_norm_eps;
+            self.ponder_acc.fill(0.0);
+            let mut rem = 1.0f32;
+            for step in 0..steps {
+                let halt_p = sigmoid_f32(dot_f32(&ponder.halt_w, &self.hidden) + ponder.halt_b);
+                let weight = if step + 1 == steps { rem } else { rem * halt_p };
+                rms_norm_slice(&self.hidden, &ponder.norm_w, eps, &mut self.ponder_norm);
+                ponder
+                    .proj_w
+                    .matvec(&self.ponder_norm, &mut self.ponder_delta);
+                for i in 0..d {
+                    let cur = self.hidden[i] + silu_f32(self.ponder_delta[i]);
+                    self.hidden[i] = cur;
+                    self.ponder_acc[i] += weight * cur;
+                }
+                rem *= 1.0 - halt_p;
+            }
+            self.hidden.copy_from_slice(&self.ponder_acc);
+        }
         true
     }
 
@@ -2204,58 +2227,82 @@ impl DecoderEngine {
                 }
                 best_i as u32
             } else {
-                let inv_t = 1.0 / temperature;
+                let eff_t = temperature.max(1e-5);
+                let inv_t = 1.0 / eff_t;
                 let k = if top_k == 0 || top_k > v { v } else { top_k };
                 if k == v {
                     let max_v = self
                         .logits_buf
                         .iter()
                         .copied()
+                        .filter(|x| x.is_finite())
                         .fold(f32::NEG_INFINITY, f32::max);
                     let mut sum = 0.0f32;
                     for (i, &val) in self.logits_buf.iter().enumerate() {
-                        let p = ((val - max_v) * inv_t).exp();
+                        let p = if val.is_finite() && max_v.is_finite() {
+                            ((val - max_v) * inv_t).exp()
+                        } else {
+                            0.0
+                        };
                         self.top_k_buf[i] = (i, p);
                         sum += p;
                     }
-                    let u = self.next_rand_f32() * sum;
-                    let mut acc = 0.0f32;
-                    let mut chosen = self.top_k_buf[v - 1].0;
-                    for &(id, p) in &self.top_k_buf {
-                        acc += p;
-                        if acc >= u {
-                            chosen = id;
-                            break;
+                    if sum > 0.0 && sum.is_finite() {
+                        let u = self.next_rand_f32() * sum;
+                        let mut acc = 0.0f32;
+                        let mut chosen = self.top_k_buf[v - 1].0;
+                        for &(id, p) in &self.top_k_buf {
+                            acc += p;
+                            if acc >= u {
+                                chosen = id;
+                                break;
+                            }
                         }
+                        chosen as u32
+                    } else {
+                        0u32
                     }
-                    chosen as u32
                 } else {
                     for (i, &val) in self.logits_buf.iter().enumerate() {
-                        self.top_k_buf[i] = (i, val * inv_t);
+                        let s = if val.is_finite() {
+                            val * inv_t
+                        } else {
+                            f32::NEG_INFINITY
+                        };
+                        self.top_k_buf[i] = (i, s);
                     }
                     self.top_k_buf
                         .select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
                     let max_v = self.top_k_buf[..k]
                         .iter()
                         .map(|item| item.1)
+                        .filter(|x| x.is_finite())
                         .fold(f32::NEG_INFINITY, f32::max);
                     let mut sum = 0.0f32;
                     for item in &mut self.top_k_buf[..k] {
-                        let p = (item.1 - max_v).exp();
+                        let p = if item.1.is_finite() && max_v.is_finite() {
+                            (item.1 - max_v).exp()
+                        } else {
+                            0.0
+                        };
                         item.1 = p;
                         sum += p;
                     }
-                    let u = self.next_rand_f32() * sum;
-                    let mut acc = 0.0f32;
-                    let mut chosen = self.top_k_buf[k - 1].0;
-                    for &(id, p) in &self.top_k_buf[..k] {
-                        acc += p;
-                        if acc >= u {
-                            chosen = id;
-                            break;
+                    if sum > 0.0 && sum.is_finite() {
+                        let u = self.next_rand_f32() * sum;
+                        let mut acc = 0.0f32;
+                        let mut chosen = self.top_k_buf[k - 1].0;
+                        for &(id, p) in &self.top_k_buf[..k] {
+                            acc += p;
+                            if acc >= u {
+                                chosen = id;
+                                break;
+                            }
                         }
+                        chosen as u32
+                    } else {
+                        self.top_k_buf[0].0 as u32
                     }
-                    chosen as u32
                 }
             };
             let keep_going = on_token(next_id);

@@ -70,9 +70,9 @@ __global__ void delta_step_fwd_kernel(
     const float* __restrict__ Q,     // [B, H, R]
     const float* __restrict__ A,     // [B, H, R]
     const float* __restrict__ B,     // [B, H]
-    const float* __restrict__ S0,    // [B, H, R, Q] (arbitrary BH stride)
+    const float* S0,                 // [B, H, R, Q] (arbitrary BH stride; may alias S_out)
     float* __restrict__ Y,           // [B, H, Q]
-    float* __restrict__ S_out,       // [B, H, R, Q] (may alias S0 for inplace!)
+    float* S_out,                    // [B, H, R, Q] (may alias S0 for inplace!)
     int H, int R, int Q_dim,
     int64_t s0_stride_b, int64_t s0_stride_h,
     int64_t so_stride_b, int64_t so_stride_h
@@ -182,22 +182,38 @@ __global__ void delta_assoc_sparse_inplace_kernel(
     }
 
     const float v_val = V[static_cast<int64_t>(ba) * Q_dim + j];
-    float k_reg[MAX_R];
-    for (int i = 0; i < R; ++i) {
-        k_reg[i] = sk[i];
-    }
-
-    for (int m = 0; m < k_top; ++m) {
-        const int slot = sw_idx[m];
-        const float beta = sw_beta[m];
-        float* m_ptr = base_mem + static_cast<int64_t>(slot) * mem_stride_h;
-        float pred = 0.0f;
+    if constexpr (MAX_R <= 64) {
+        float k_reg[MAX_R];
         for (int i = 0; i < R; ++i) {
-            pred = fmaf(k_reg[i], m_ptr[static_cast<int64_t>(i) * Q_dim], pred);
+            k_reg[i] = sk[i];
         }
-        const float delta = beta * (v_val - pred);
-        for (int i = 0; i < R; ++i) {
-            m_ptr[static_cast<int64_t>(i) * Q_dim] = fmaf(k_reg[i], delta, m_ptr[static_cast<int64_t>(i) * Q_dim]);
+
+        for (int m = 0; m < k_top; ++m) {
+            const int slot = sw_idx[m];
+            const float beta = sw_beta[m];
+            float* m_ptr = base_mem + static_cast<int64_t>(slot) * mem_stride_h;
+            float pred = 0.0f;
+            for (int i = 0; i < R; ++i) {
+                pred = fmaf(k_reg[i], m_ptr[static_cast<int64_t>(i) * Q_dim], pred);
+            }
+            const float delta = beta * (v_val - pred);
+            for (int i = 0; i < R; ++i) {
+                m_ptr[static_cast<int64_t>(i) * Q_dim] = fmaf(k_reg[i], delta, m_ptr[static_cast<int64_t>(i) * Q_dim]);
+            }
+        }
+    } else {
+        for (int m = 0; m < k_top; ++m) {
+            const int slot = sw_idx[m];
+            const float beta = sw_beta[m];
+            float* m_ptr = base_mem + static_cast<int64_t>(slot) * mem_stride_h;
+            float pred = 0.0f;
+            for (int i = 0; i < R; ++i) {
+                pred = fmaf(sk[i], m_ptr[static_cast<int64_t>(i) * Q_dim], pred);
+            }
+            const float delta = beta * (v_val - pred);
+            for (int i = 0; i < R; ++i) {
+                m_ptr[static_cast<int64_t>(i) * Q_dim] = fmaf(sk[i], delta, m_ptr[static_cast<int64_t>(i) * Q_dim]);
+            }
         }
     }
 
@@ -674,20 +690,8 @@ __global__ void wy_stage1_fwd_kernel(
     __shared__ float sB[C];
 
     const int64_t seq_base = (static_cast<int64_t>(bh) * T + t_base) * R;
-    for (int idx = tx; idx < C * 64; idx += blockDim.x) {
-        const int i = idx >> 6;
-        const int r = idx & 63;
-        if (i < clen && r < R) {
-            const int64_t off = seq_base + static_cast<int64_t>(i) * R + r;
-            sK[idx] = K[off];
-            sQ[idx] = Q[off];
-            sA[idx] = A[off];
-        } else {
-            sK[idx] = 0.0f;
-            sQ[idx] = 0.0f;
-            sA[idx] = (r < R) ? 1.0f : 0.0f;
-        }
-    }
+    float* qk_chunk = QK_out + static_cast<int64_t>(chunk_id) * C * C;
+
     if (tx < C) {
         sB[tx] = (B != nullptr && tx < clen) ? B[static_cast<int64_t>(bh) * T + t_base + tx] : 0.0f;
     }
@@ -696,54 +700,81 @@ __global__ void wy_stage1_fwd_kernel(
         const int j = idx & 31;
         if (j > i) {
             sKK[idx] = 0.0f;
-            QK_out[static_cast<int64_t>(chunk_id) * C * C + idx] = 0.0f;
-        }
-    }
-    __syncthreads();
-
-    // Compute K_dec0, Q_dec0, K_end, end_dec in parallel across r = 0..R-1
-    if (tx < R) {
-        const int r = tx;
-        const int64_t c_base = static_cast<int64_t>(chunk_id) * C * R + r;
-        float p = 1.0f;
-        for (int i = 0; i < C; ++i) {
-            p *= sA[i * 64 + r];
-            K_dec0[c_base + i * R] = sK[i * 64 + r] * p;
-            Q_dec0[c_base + i * R] = sQ[i * 64 + r] * p;
-        }
-        end_dec[static_cast<int64_t>(chunk_id) * R + r] = p;
-
-        float pe = 1.0f;
-        for (int i = C - 1; i >= 0; --i) {
-            K_end[c_base + i * R] = sK[i * 64 + r] * pe;
-            pe *= sA[i * 64 + r];
+            qk_chunk[idx] = 0.0f;
         }
     }
 
-    // Compute lower-triangular sKK (i > j) and QK_out (i >= j) using 8 warps
-    float* qk_chunk = QK_out + static_cast<int64_t>(chunk_id) * C * C;
-    for (int j = warp; j < C; j += 8) {
-        float v0 = sK[j * 64 + lane];
-        float v1 = sK[j * 64 + lane + 32];
-        float qk0 = sQ[j * 64 + lane] * v0 + sQ[j * 64 + lane + 32] * v1;
-        qk0 = warp_sum<32>(qk0);
-        if (lane == 0) {
-            sKK[j * C + j] = 0.0f;
-            qk_chunk[j * C + j] = qk0;
-        }
-        for (int i = j + 1; i < C; ++i) {
-            v0 *= sA[i * 64 + lane];
-            v1 *= sA[i * 64 + lane + 32];
-            float kk = sK[i * 64 + lane] * v0 + sK[i * 64 + lane + 32] * v1;
-            float qk = sQ[i * 64 + lane] * v0 + sQ[i * 64 + lane + 32] * v1;
-            warp_sum2<32>(kk, qk);
-            if (lane == 0) {
-                sKK[i * C + j] = kk;
-                qk_chunk[i * C + j] = qk;
+    for (int r0 = 0; r0 < R; r0 += 64) {
+        const int r_tile = min(64, R - r0);
+        for (int idx = tx; idx < C * 64; idx += blockDim.x) {
+            const int i = idx >> 6;
+            const int rl = idx & 63;
+            if (i < clen && rl < r_tile) {
+                const int64_t off = seq_base + static_cast<int64_t>(i) * R + (r0 + rl);
+                sK[idx] = K[off];
+                sQ[idx] = Q[off];
+                sA[idx] = A[off];
+            } else {
+                sK[idx] = 0.0f;
+                sQ[idx] = 0.0f;
+                sA[idx] = (rl < r_tile) ? 1.0f : 0.0f;
             }
         }
+        __syncthreads();
+
+        // Compute K_dec0, Q_dec0, K_end, end_dec in parallel across rl = 0..r_tile-1
+        if (tx < r_tile) {
+            const int rl = tx;
+            const int r = r0 + rl;
+            const int64_t c_base = static_cast<int64_t>(chunk_id) * C * R + r;
+            float p = 1.0f;
+            for (int i = 0; i < C; ++i) {
+                p *= sA[i * 64 + rl];
+                K_dec0[c_base + i * R] = sK[i * 64 + rl] * p;
+                Q_dec0[c_base + i * R] = sQ[i * 64 + rl] * p;
+            }
+            end_dec[static_cast<int64_t>(chunk_id) * R + r] = p;
+
+            float pe = 1.0f;
+            for (int i = C - 1; i >= 0; --i) {
+                K_end[c_base + i * R] = sK[i * 64 + rl] * pe;
+                pe *= sA[i * 64 + rl];
+            }
+        }
+
+        // Accumulate lower-triangular sKK (i > j) and QK_out (i >= j) using 8 warps
+        for (int j = warp; j < C; j += 8) {
+            float v0 = sK[j * 64 + lane];
+            float v1 = sK[j * 64 + lane + 32];
+            float qk0 = sQ[j * 64 + lane] * v0 + sQ[j * 64 + lane + 32] * v1;
+            qk0 = warp_sum<32>(qk0);
+            if (lane == 0) {
+                if (r0 == 0) {
+                    sKK[j * C + j] = 0.0f;
+                    qk_chunk[j * C + j] = qk0;
+                } else {
+                    qk_chunk[j * C + j] += qk0;
+                }
+            }
+            for (int i = j + 1; i < C; ++i) {
+                v0 *= sA[i * 64 + lane];
+                v1 *= sA[i * 64 + lane + 32];
+                float kk = sK[i * 64 + lane] * v0 + sK[i * 64 + lane + 32] * v1;
+                float qk = sQ[i * 64 + lane] * v0 + sQ[i * 64 + lane + 32] * v1;
+                warp_sum2<32>(kk, qk);
+                if (lane == 0) {
+                    if (r0 == 0) {
+                        sKK[i * C + j] = kk;
+                        qk_chunk[i * C + j] = qk;
+                    } else {
+                        sKK[i * C + j] += kk;
+                        qk_chunk[i * C + j] += qk;
+                    }
+                }
+            }
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     if (KK_out != nullptr) {
         float* kk_chunk = KK_out + static_cast<int64_t>(chunk_id) * C * C;
@@ -822,10 +853,14 @@ __global__ void wy_solve_tinv_broadcast_kernel(
     }
 
     __shared__ float sB[C];
+    __shared__ float sKK[C * C];
     sB[col] = b_col;
+    const float* kk = KK_a + static_cast<int64_t>(ba_m) * C * C;
+    for (int i = 0; i < C; ++i) {
+        sKK[i * C + col] = kk[i * C + col];
+    }
     __syncwarp(0xffffffffu);
 
-    const float* kk = KK_a + static_cast<int64_t>(ba_m) * C * C;
     float tcol[C];
     for (int i = 0; i < C; ++i) {
         float val;
@@ -839,8 +874,9 @@ __global__ void wy_solve_tinv_broadcast_kernel(
                 val = 0.0f;
             } else {
                 float acc = 0.0f;
+                const float* kk_row = sKK + i * C;
                 for (int k_m = col; k_m < i; ++k_m) {
-                    acc = fmaf(-bi * kk[i * C + k_m], tcol[k_m], acc);
+                    acc = fmaf(-bi * kk_row[k_m], tcol[k_m], acc);
                 }
                 val = acc;
             }
@@ -890,98 +926,102 @@ __global__ void wy_stage1_bwd_kernel(
     }
     __syncthreads();
 
-    if (tx >= R || clen == 0) return;
-    const int r = tx;
-    const int64_t seq_base = (static_cast<int64_t>(bh) * T + t_base) * R + r;
-    const int64_t c_base = static_cast<int64_t>(chunk_id) * C * R + r;
+    if (clen == 0) return;
 
-    float q_col[C];
-    float dq_col[C];
-    for (int i = 0; i < clen; ++i) {
-        const int64_t off = seq_base + static_cast<int64_t>(i) * R;
-        sK[i * 64 + r] = K[off];
-        sA[i * 64 + r] = A[off];
-        q_col[i] = Q[off];
-        dq_col[i] = 0.0f;
-        s_dk[i * 64 + r] = 0.0f;
-        s_da[i * 64 + r] = 0.0f;
-    }
+    for (int r0 = 0; r0 < R; r0 += 64) {
+        const int r = r0 + tx;
+        if (r >= R) continue;
+        const int64_t seq_base = (static_cast<int64_t>(bh) * T + t_base) * R + r;
+        const int64_t c_base = static_cast<int64_t>(chunk_id) * C * R + r;
 
-    float p_arr[C];
-
-    // 1. Backprop through KK (i > j) and QK (i >= j) using cached sK, sA, q_col
-    for (int j = 0; j < clen; ++j) {
-        float p = sK[j * 64 + r];
-        p_arr[j] = p;
-        for (int i = j + 1; i < clen; ++i) {
-            p *= sA[i * 64 + r];
-            p_arr[i] = p;
-        }
-        float dp = 0.0f;
-        for (int i = clen - 1; i >= j; --i) {
-            const float g_qk = sdQK[i * C + j];
-            const float pi = p_arr[i];
-            dq_col[i] = fmaf(g_qk, pi, dq_col[i]);
-            dp = fmaf(g_qk, q_col[i], dp);
-            if (i > j) {
-                const float g_kk = sdKK[i * C + j];
-                const float ai = sA[i * 64 + r];
-                s_dk[i * 64 + r] = fmaf(g_kk, pi, s_dk[i * 64 + r]);
-                dp = fmaf(g_kk, sK[i * 64 + r], dp);
-                s_da[i * 64 + r] = fmaf(dp, p_arr[i - 1], s_da[i * 64 + r]);
-                dp *= ai;
-            }
-        }
-        s_dk[j * 64 + r] += dp;
-    }
-
-    // 2. Backprop through K_dec0, Q_dec0, end_dec
-    {
-        float d0 = 1.0f;
+        float q_col[C];
+        float dq_col[C];
         for (int i = 0; i < clen; ++i) {
-            d0 *= sA[i * 64 + r];
-            p_arr[i] = d0;
+            const int64_t off = seq_base + static_cast<int64_t>(i) * R;
+            sK[i * 64 + tx] = K[off];
+            sA[i * 64 + tx] = A[off];
+            q_col[i] = Q[off];
+            dq_col[i] = 0.0f;
+            s_dk[i * 64 + tx] = 0.0f;
+            s_da[i * 64 + tx] = 0.0f;
         }
-        float dp = dEnd_dec[static_cast<int64_t>(chunk_id) * R + r];
-        for (int i = clen - 1; i >= 0; --i) {
-            const float g_kd = dK_dec0[c_base + i * R];
-            const float g_qd = dQ_dec0[c_base + i * R];
-            s_dk[i * 64 + r] = fmaf(g_kd, p_arr[i], s_dk[i * 64 + r]);
-            dq_col[i] = fmaf(g_qd, p_arr[i], dq_col[i]);
-            dp = fmaf(g_kd, sK[i * 64 + r], dp);
-            dp = fmaf(g_qd, q_col[i], dp);
-            const float prev_d0 = (i > 0) ? p_arr[i - 1] : 1.0f;
-            s_da[i * 64 + r] = fmaf(dp, prev_d0, s_da[i * 64 + r]);
-            dp *= sA[i * 64 + r];
-        }
-    }
 
-    // 3. Backprop through K_end
-    {
-        float we = 1.0f;
-        for (int i = clen - 1; i >= 0; --i) {
-            p_arr[i] = we;
-            if (i > 0) {
-                we *= sA[i * 64 + r];
+        float p_arr[C];
+
+        // 1. Backprop through KK (i > j) and QK (i >= j) using cached sK, sA, q_col
+        for (int j = 0; j < clen; ++j) {
+            float p = sK[j * 64 + tx];
+            p_arr[j] = p;
+            for (int i = j + 1; i < clen; ++i) {
+                p *= sA[i * 64 + tx];
+                p_arr[i] = p;
+            }
+            float dp = 0.0f;
+            for (int i = clen - 1; i >= j; --i) {
+                const float g_qk = sdQK[i * C + j];
+                const float pi = p_arr[i];
+                dq_col[i] = fmaf(g_qk, pi, dq_col[i]);
+                dp = fmaf(g_qk, q_col[i], dp);
+                if (i > j) {
+                    const float g_kk = sdKK[i * C + j];
+                    const float ai = sA[i * 64 + tx];
+                    s_dk[i * 64 + tx] = fmaf(g_kk, pi, s_dk[i * 64 + tx]);
+                    dp = fmaf(g_kk, sK[i * 64 + tx], dp);
+                    s_da[i * 64 + tx] = fmaf(dp, p_arr[i - 1], s_da[i * 64 + tx]);
+                    dp *= ai;
+                }
+            }
+            s_dk[j * 64 + tx] += dp;
+        }
+
+        // 2. Backprop through K_dec0, Q_dec0, end_dec
+        {
+            float d0 = 1.0f;
+            for (int i = 0; i < clen; ++i) {
+                d0 *= sA[i * 64 + tx];
+                p_arr[i] = d0;
+            }
+            float dp = dEnd_dec[static_cast<int64_t>(chunk_id) * R + r];
+            for (int i = clen - 1; i >= 0; --i) {
+                const float g_kd = dK_dec0[c_base + i * R];
+                const float g_qd = dQ_dec0[c_base + i * R];
+                s_dk[i * 64 + tx] = fmaf(g_kd, p_arr[i], s_dk[i * 64 + tx]);
+                dq_col[i] = fmaf(g_qd, p_arr[i], dq_col[i]);
+                dp = fmaf(g_kd, sK[i * 64 + tx], dp);
+                dp = fmaf(g_qd, q_col[i], dp);
+                const float prev_d0 = (i > 0) ? p_arr[i - 1] : 1.0f;
+                s_da[i * 64 + tx] = fmaf(dp, prev_d0, s_da[i * 64 + tx]);
+                dp *= sA[i * 64 + tx];
             }
         }
-        float dp = 0.0f;
+
+        // 3. Backprop through K_end
+        {
+            float we = 1.0f;
+            for (int i = clen - 1; i >= 0; --i) {
+                p_arr[i] = we;
+                if (i > 0) {
+                    we *= sA[i * 64 + tx];
+                }
+            }
+            float dp = 0.0f;
+            for (int i = 0; i < clen; ++i) {
+                const float g_ke = dK_end[c_base + i * R];
+                s_dk[i * 64 + tx] = fmaf(g_ke, p_arr[i], s_dk[i * 64 + tx]);
+                dp = fmaf(g_ke, sK[i * 64 + tx], dp);
+                if (i + 1 < clen) {
+                    s_da[(i + 1) * 64 + tx] = fmaf(dp, p_arr[i + 1], s_da[(i + 1) * 64 + tx]);
+                    dp *= sA[(i + 1) * 64 + tx];
+                }
+            }
+        }
+
         for (int i = 0; i < clen; ++i) {
-            const float g_ke = dK_end[c_base + i * R];
-            s_dk[i * 64 + r] = fmaf(g_ke, p_arr[i], s_dk[i * 64 + r]);
-            dp = fmaf(g_ke, sK[i * 64 + r], dp);
-            if (i + 1 < clen) {
-                s_da[(i + 1) * 64 + r] = fmaf(dp, p_arr[i + 1], s_da[(i + 1) * 64 + r]);
-                dp *= sA[(i + 1) * 64 + r];
-            }
+            const int64_t out_off = seq_base + static_cast<int64_t>(i) * R;
+            dK[out_off] = s_dk[i * 64 + tx];
+            dQ[out_off] = dq_col[i];
+            dA[out_off] = s_da[i * 64 + tx];
         }
-    }
-
-    for (int i = 0; i < clen; ++i) {
-        const int64_t out_off = seq_base + static_cast<int64_t>(i) * R;
-        dK[out_off] = s_dk[i * 64 + r];
-        dQ[out_off] = dq_col[i];
-        dA[out_off] = s_da[i * 64 + r];
     }
 }
 
@@ -1261,8 +1301,15 @@ void launch_wy_stage2_fwd(
             S_cur.data_ptr<float>(), S_chunks.data_ptr<float>(), W_all.data_ptr<float>(),
             J, M, R, Q_dim, has_alpha, update_last_state
         );
-    } else {
+    } else if (R <= 64) {
         wy_stage2_fwd_kernel<64><<<grid, threads, 0, stream>>>(
+            U.data_ptr<float>(), W_mat.data_ptr<float>(), K_end.data_ptr<float>(), end_dec_ptr,
+            S_cur.data_ptr<float>(), S_chunks.data_ptr<float>(), W_all.data_ptr<float>(),
+            J, M, R, Q_dim, has_alpha, update_last_state
+        );
+    } else {
+        TORCH_CHECK(R <= 128, "wy_stage2_fwd supports R <= 128");
+        wy_stage2_fwd_kernel<128><<<grid, threads, 0, stream>>>(
             U.data_ptr<float>(), W_mat.data_ptr<float>(), K_end.data_ptr<float>(), end_dec_ptr,
             S_cur.data_ptr<float>(), S_chunks.data_ptr<float>(), W_all.data_ptr<float>(),
             J, M, R, Q_dim, has_alpha, update_last_state
@@ -1293,8 +1340,16 @@ void launch_wy_stage2_bwd(
             dS_chunks.data_ptr<float>(), dW_all.data_ptr<float>(),
             J, M, R, Q_dim, has_alpha
         );
-    } else {
+    } else if (R <= 64) {
         wy_stage2_bwd_kernel<64><<<grid, threads, 0, stream>>>(
+            dW_y.data_ptr<float>(), dS_y.data_ptr<float>(), K_end.data_ptr<float>(),
+            W_mat.data_ptr<float>(), end_dec_ptr, dS_cur.data_ptr<float>(),
+            dS_chunks.data_ptr<float>(), dW_all.data_ptr<float>(),
+            J, M, R, Q_dim, has_alpha
+        );
+    } else {
+        TORCH_CHECK(R <= 128, "wy_stage2_bwd supports R <= 128");
+        wy_stage2_bwd_kernel<128><<<grid, threads, 0, stream>>>(
             dW_y.data_ptr<float>(), dS_y.data_ptr<float>(), K_end.data_ptr<float>(),
             W_mat.data_ptr<float>(), end_dec_ptr, dS_cur.data_ptr<float>(),
             dS_chunks.data_ptr<float>(), dW_all.data_ptr<float>(),
@@ -1347,8 +1402,8 @@ __global__ void delta_t1_prep_kernel(
     const int ab_off = sb_off + H_s;
     const int aa_off = ab_off + ah;
 
-    __shared__ float buf0[64];
-    __shared__ float buf1[64];
+    __shared__ float buf0[128];
+    __shared__ float buf1[128];
     __shared__ float warp_red0[4];
     __shared__ float warp_red1[4];
 
@@ -1621,7 +1676,7 @@ __global__ void delta_salted_route_kernel(
     const int a = ba - b * ah;
     const int tx = threadIdx.x;
 
-    __shared__ float sv[64];
+    __shared__ float sv[128];
     const int64_t in_off = (static_cast<int64_t>(a) * J + j_slot) * R;
     if (tx < R) {
         sv[tx] = base_dir[in_off + tx];
@@ -1725,8 +1780,16 @@ std::vector<torch::Tensor> delta_step_fwd(
             Y.data_ptr<float>(), S_out.data_ptr<float>(), heads, R, Q_dim,
             s0_sb, s0_sh, so_sb, so_sh
         );
-    } else {
+    } else if (R <= 64) {
         delta_step_fwd_kernel<64><<<grid, threads, smem, stream>>>(
+            K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
+            A_c.data_ptr<float>(), B_c.data_ptr<float>(), S0_v.data_ptr<float>(),
+            Y.data_ptr<float>(), S_out.data_ptr<float>(), heads, R, Q_dim,
+            s0_sb, s0_sh, so_sb, so_sh
+        );
+    } else {
+        TORCH_CHECK(R <= 128, "delta_step_fwd supports R <= 128");
+        delta_step_fwd_kernel<128><<<grid, threads, smem, stream>>>(
             K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
             A_c.data_ptr<float>(), B_c.data_ptr<float>(), S0_v.data_ptr<float>(),
             Y.data_ptr<float>(), S_out.data_ptr<float>(), heads, R, Q_dim,
@@ -1779,8 +1842,15 @@ torch::Tensor delta_step_inplace_fwd(
             A_c.data_ptr<float>(), B_c.data_ptr<float>(), s_ptr,
             Y.data_ptr<float>(), s_ptr, heads, R, Q_dim, sb, sh, sb, sh
         );
-    } else {
+    } else if (R <= 64) {
         delta_step_fwd_kernel<64><<<grid, threads, smem, stream>>>(
+            K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
+            A_c.data_ptr<float>(), B_c.data_ptr<float>(), s_ptr,
+            Y.data_ptr<float>(), s_ptr, heads, R, Q_dim, sb, sh, sb, sh
+        );
+    } else {
+        TORCH_CHECK(R <= 128, "delta_step_inplace_fwd supports R <= 128");
+        delta_step_fwd_kernel<128><<<grid, threads, smem, stream>>>(
             K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
             A_c.data_ptr<float>(), B_c.data_ptr<float>(), s_ptr,
             Y.data_ptr<float>(), s_ptr, heads, R, Q_dim, sb, sh, sb, sh
@@ -1837,8 +1907,15 @@ torch::Tensor delta_assoc_sparse_inplace_fwd(
             wi_c.data_ptr<int64_t>(), wb_c.data_ptr<float>(), ri_c.data_ptr<int64_t>(), rp_c.data_ptr<float>(),
             S_sub.data_ptr<float>(), Y.data_ptr<float>(), ah, static_cast<int>(J), R, Q_dim, k_top, has_alpha, sb, sh
         );
-    } else {
+    } else if (R <= 64) {
         delta_assoc_sparse_inplace_kernel<64><<<grid, threads, smem, stream>>>(
+            K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(), a_ptr,
+            wi_c.data_ptr<int64_t>(), wb_c.data_ptr<float>(), ri_c.data_ptr<int64_t>(), rp_c.data_ptr<float>(),
+            S_sub.data_ptr<float>(), Y.data_ptr<float>(), ah, static_cast<int>(J), R, Q_dim, k_top, has_alpha, sb, sh
+        );
+    } else {
+        TORCH_CHECK(R <= 128, "delta_assoc_sparse_inplace_fwd supports R <= 128");
+        delta_assoc_sparse_inplace_kernel<128><<<grid, threads, smem, stream>>>(
             K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(), a_ptr,
             wi_c.data_ptr<int64_t>(), wb_c.data_ptr<float>(), ri_c.data_ptr<int64_t>(), rp_c.data_ptr<float>(),
             S_sub.data_ptr<float>(), Y.data_ptr<float>(), ah, static_cast<int>(J), R, Q_dim, k_top, has_alpha, sb, sh
@@ -1882,7 +1959,7 @@ std::vector<torch::Tensor> delta_scan_fwd(
 
     const int threads = (Q_dim <= 16) ? 16 : ((Q_dim <= 32) ? 32 : 64);
     const dim3 grid(BH, (Q_dim + threads - 1) / threads);
-    const int max_r = (R <= 16) ? 16 : ((R <= 32) ? 32 : 64);
+    const int max_r = (R <= 16) ? 16 : ((R <= 32) ? 32 : ((R <= 64) ? 64 : 128));
     const size_t smem = 3 * max_r * sizeof(float);
     float* chk_ptr = save_chk ? S_chk.data_ptr<float>() : nullptr;
 
@@ -1898,8 +1975,15 @@ std::vector<torch::Tensor> delta_scan_fwd(
             A_c.data_ptr<float>(), B_c.data_ptr<float>(), S0_c.data_ptr<float>(),
             Y.data_ptr<float>(), S_out.data_ptr<float>(), chk_ptr, T, R, Q_dim, n_chk
         );
-    } else {
+    } else if (R <= 64) {
         delta_scan_fwd_kernel<64, 64><<<grid, threads, smem, stream>>>(
+            K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
+            A_c.data_ptr<float>(), B_c.data_ptr<float>(), S0_c.data_ptr<float>(),
+            Y.data_ptr<float>(), S_out.data_ptr<float>(), chk_ptr, T, R, Q_dim, n_chk
+        );
+    } else {
+        TORCH_CHECK(R <= 128, "delta_scan_fwd supports R <= 128");
+        delta_scan_fwd_kernel<128, 64><<<grid, threads, smem, stream>>>(
             K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
             A_c.data_ptr<float>(), B_c.data_ptr<float>(), S0_c.data_ptr<float>(),
             Y.data_ptr<float>(), S_out.data_ptr<float>(), chk_ptr, T, R, Q_dim, n_chk
@@ -1922,8 +2006,8 @@ std::vector<torch::Tensor> delta_scan_bwd(
     const int BH = batch * heads;
     const int outer_chk = (R <= 16) ? 16 : ((R <= 32) ? 32 : 64);
     const int n_chk = (T + outer_chk - 1) / outer_chk;
-    const int sub = (R <= 16) ? 8 : ((R <= 32) ? 4 : 2);
-    const int max_r = (R <= 16) ? 16 : ((R <= 32) ? 32 : 64);
+    const int sub = (R <= 16) ? 8 : ((R <= 32) ? 4 : ((R <= 64) ? 2 : 1));
+    const int max_r = (R <= 16) ? 16 : ((R <= 32) ? 32 : ((R <= 64) ? 64 : 128));
     const int bq = (Q_dim <= 16) ? 16 : 32;
     const int num_warps = 1;
     const int q_tiles = (Q_dim + bq - 1) / bq;
@@ -2005,7 +2089,7 @@ std::vector<torch::Tensor> delta_scan_bwd(
                 T, R, Q_dim, n_chk
             );
         }
-    } else {
+    } else if (R <= 64) {
         if (bq == 16) {
             delta_scan_bwd_kernel<64, 64, 2, 16><<<grid, 16, smem, stream>>>(
                 K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
@@ -2017,6 +2101,27 @@ std::vector<torch::Tensor> delta_scan_bwd(
             );
         } else {
             delta_scan_bwd_kernel<64, 64, 2, 32><<<grid, 32, smem, stream>>>(
+                K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
+                A_c.data_ptr<float>(), B_c.data_ptr<float>(), S_chk_c.data_ptr<float>(),
+                dY_c.data_ptr<float>(), dS_c.data_ptr<float>(), S_sub.data_ptr<float>(),
+                dK.data_ptr<float>(), dV.data_ptr<float>(), dQ.data_ptr<float>(),
+                dA.data_ptr<float>(), dB.data_ptr<float>(), dS0.data_ptr<float>(),
+                T, R, Q_dim, n_chk
+            );
+        }
+    } else {
+        TORCH_CHECK(R <= 128, "delta_scan_bwd supports R <= 128");
+        if (bq == 16) {
+            delta_scan_bwd_kernel<128, 64, 1, 16><<<grid, 16, smem, stream>>>(
+                K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
+                A_c.data_ptr<float>(), B_c.data_ptr<float>(), S_chk_c.data_ptr<float>(),
+                dY_c.data_ptr<float>(), dS_c.data_ptr<float>(), S_sub.data_ptr<float>(),
+                dK.data_ptr<float>(), dV.data_ptr<float>(), dQ.data_ptr<float>(),
+                dA.data_ptr<float>(), dB.data_ptr<float>(), dS0.data_ptr<float>(),
+                T, R, Q_dim, n_chk
+            );
+        } else {
+            delta_scan_bwd_kernel<128, 64, 1, 32><<<grid, 32, smem, stream>>>(
                 K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
                 A_c.data_ptr<float>(), B_c.data_ptr<float>(), S_chk_c.data_ptr<float>(),
                 dY_c.data_ptr<float>(), dS_c.data_ptr<float>(), S_sub.data_ptr<float>(),
@@ -2673,7 +2778,8 @@ std::vector<torch::Tensor> delta_t1_prep_fwd(
     auto if_c = has_rope ? inv_freq.contiguous() : inv_freq;
     auto cnt_c = count.contiguous();
 
-    const int threads = (Q_dim > 64) ? 128 : 64;
+    TORCH_CHECK(R >= 1 && R <= 128, "delta_t1_prep_fwd supports 1 <= R <= 128");
+    const int threads = (Q_dim > 64 || R > 64) ? 128 : 64;
     const dim3 grid(batch, static_cast<unsigned int>(H_s + ah));
 
     AT_DISPATCH_FLOATING_TYPES_AND2(
@@ -2770,7 +2876,7 @@ torch::Tensor delta_salted_route_fwd(
     const int ah = base_dir.size(0);
     const int J = base_dir.size(1);
     const int R = base_dir.size(2);
-    TORCH_CHECK(R >= 1 && R <= 64, "delta_salted_route_fwd supports 1 <= R <= 64");
+    TORCH_CHECK(R >= 1 && R <= 128, "delta_salted_route_fwd supports 1 <= R <= 128");
 
     auto out = torch::empty({batch, ah, J, R}, base_dir.options());
     if (batch == 0 || ah == 0 || J == 0) {
@@ -2779,7 +2885,7 @@ torch::Tensor delta_salted_route_fwd(
 
     auto bd_c = base_dir.contiguous();
     auto salt_c = salt.contiguous();
-    const int threads = (R <= 32) ? 32 : 64;
+    const int threads = (R <= 32) ? 32 : ((R <= 64) ? 64 : 128);
     const dim3 grid(batch * ah, J);
     delta_salted_route_kernel<<<grid, threads, 0, stream>>>(
         bd_c.data_ptr<float>(),
@@ -2903,7 +3009,7 @@ def get_delta_cuda_module():
         if os.name == "nt":
             extra_cuda.append("-allow-unsupported-compiler")
         return load_inline(
-            name="shrf_delta_cuda_v5_p3_w3",
+            name="shrf_delta_cuda_v5_p3_w6",
             cpp_sources=[_CPP_DECL],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
@@ -2997,11 +3103,11 @@ if _HAS_TORCH_LIBRARY_CUSTOM_OP:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         s0_shape = (k.shape[0], k.shape[1], k.shape[3], v.shape[-1])
         return (
-            torch.empty_like(k),
-            torch.empty_like(v),
-            torch.empty_like(q),
-            torch.empty_like(alpha),
-            torch.empty_like(beta),
+            k.new_empty(k.shape),
+            v.new_empty(v.shape),
+            q.new_empty(q.shape),
+            alpha.new_empty(alpha.shape),
+            beta.new_empty(beta.shape),
             k.new_empty(s0_shape),
         )
 
@@ -3095,11 +3201,11 @@ if _HAS_TORCH_LIBRARY_CUSTOM_OP:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         s0_shape = (k.shape[0], k.shape[1], k.shape[3], v.shape[-1])
         return (
-            torch.empty_like(k),
-            torch.empty_like(v),
-            torch.empty_like(q),
-            torch.empty_like(alpha),
-            torch.empty_like(beta),
+            k.new_empty(k.shape),
+            v.new_empty(v.shape),
+            q.new_empty(q.shape),
+            alpha.new_empty(alpha.shape),
+            beta.new_empty(beta.shape),
             k.new_empty(s0_shape),
         )
 
@@ -3196,14 +3302,14 @@ if _HAS_TORCH_LIBRARY_CUSTOM_OP:
         batch, ah, _, r = k.shape
         q_dim = v.shape[-1]
         slots = w_beta.shape[2]
-        da = torch.empty_like(a_opt) if a_opt.numel() > 0 else k.new_empty((0,))
+        da = a_opt.new_empty(a_opt.shape) if a_opt.numel() > 0 else k.new_empty((0,))
         return (
-            torch.empty_like(k),
-            torch.empty_like(v),
-            torch.empty_like(q),
+            k.new_empty(k.shape),
+            v.new_empty(v.shape),
+            q.new_empty(q.shape),
             da,
-            torch.empty_like(w_beta),
-            torch.empty_like(r_prob),
+            w_beta.new_empty(w_beta.shape),
+            r_prob.new_empty(r_prob.shape),
             k.new_empty((batch, ah, slots, r, q_dim)),
         )
 
@@ -3519,15 +3625,15 @@ def _should_use_wy_scan(k: torch.Tensor, v: torch.Tensor, *, return_pred: bool =
     r = k.shape[3]
     q_dim = v.shape[-1]
     if return_pred:
-        return length >= 2 and r <= 64
-    if q_dim > 128:
-        return length >= 2 and r <= 64
+        return length >= 2 and r <= 128
+    if q_dim > 128 or r > 64:
+        return length >= 2 and r <= 128
     return r >= 32 and length >= 64
 
 
 def cuda_delta_scan_available(k: torch.Tensor, v: torch.Tensor, state: torch.Tensor | None = None) -> bool:
     """Return True if shapes, dtype, and device qualify for the fused float32 CUDA scan."""
-    if not k.is_cuda or k.shape[-1] > 64 or k.shape[2] <= 1:
+    if not k.is_cuda or k.shape[-1] > 128 or k.shape[2] <= 1:
         return False
     if v.shape[-1] > 128 and k.shape[2] < 2:
         return False
@@ -3540,7 +3646,7 @@ def cuda_delta_assoc_wy_available(
     k: torch.Tensor, v: torch.Tensor, state: torch.Tensor | None = None
 ) -> bool:
     """Return True if shapes, dtype, and device qualify for broadcasted associative WY CUDA scan."""
-    if not k.is_cuda or k.shape[-1] > 64 or k.shape[2] <= 1:
+    if not k.is_cuda or k.shape[-1] > 128 or k.shape[2] <= 1:
         return False
     if k.dtype != torch.float32 or v.dtype != torch.float32 or (state is not None and state.dtype != torch.float32):
         return False
@@ -3549,7 +3655,7 @@ def cuda_delta_assoc_wy_available(
 
 def cuda_delta_step_available(k: torch.Tensor, v: torch.Tensor, state: torch.Tensor | None = None) -> bool:
     """Return True if shapes, dtype, and device qualify for the fused float32 single-step kernel."""
-    if not k.is_cuda or k.shape[-1] > 64 or v.shape[-1] > 128:
+    if not k.is_cuda or k.shape[-1] > 128 or v.shape[-1] > 128:
         return False
     if k.dtype != torch.float32 or v.dtype != torch.float32 or (state is not None and state.dtype != torch.float32):
         return False
@@ -3678,7 +3784,7 @@ def cuda_fp16_gemm_faster(device: torch.device) -> bool:
     cached = _FP16_GEMM_FASTER_CACHE.get(idx)
     if cached is not None:
         return cached
-    if torch.cuda.is_current_stream_capturing():
+    if torch.compiler.is_compiling() or torch.cuda.is_current_stream_capturing():
         return True
     try:
         with torch.inference_mode(False), torch.no_grad(), torch.amp.autocast("cuda", enabled=False):

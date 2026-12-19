@@ -34,6 +34,20 @@ class UniversalModalityConfig:
 
 def _sincos_2d_pos(height: int, width: int, dim: int, device, dtype) -> Tensor:
     """Generate 2D sinusoidal positional embeddings [1, H*W, dim] for arbitrary image grids."""
+    if dim < 4:
+        half_y = max(1, dim // 2)
+        half_x = dim - half_y
+        y = torch.arange(height, device=device, dtype=torch.float32).unsqueeze(1).expand(height, width)
+        x = torch.arange(width, device=device, dtype=torch.float32).unsqueeze(0).expand(height, width)
+        chans = [y.sin()]
+        if half_y > 1:
+            chans.append(y.cos())
+        if half_x >= 1:
+            chans.append(x.sin())
+        if half_x >= 2:
+            chans.append(x.cos())
+        emb = torch.stack(chans[:dim], dim=-1).reshape(height * width, dim)
+        return emb.unsqueeze(0).to(dtype=dtype)
     half = dim // 2
     quarter = max(1, half // 2)
     omega = torch.exp(
@@ -79,6 +93,11 @@ class UniversalInputAdapter(nn.Module):
         self.reward_proj = nn.Linear(2, cfg.d_model, bias=True)  # [reward, done]
 
     def _tag_modality(self, tokens: Tensor, modality_id: int) -> Tensor:
+        if modality_id >= self.cfg.num_modalities:
+            raise ValueError(
+                f"modality_id={modality_id} requires num_modalities > {modality_id} "
+                f"(configured num_modalities={self.cfg.num_modalities})"
+            )
         tag = self.modality_embed.weight[modality_id].to(dtype=tokens.dtype)
         return tokens + tag.view(1, 1, -1)
 
@@ -104,6 +123,10 @@ class UniversalInputAdapter(nn.Module):
             waveforms = waveforms.unsqueeze(1)
         if waveforms.ndim != 3:
             raise ValueError("Expected waveforms of shape [B, C, T] or [B, T]")
+        if waveforms.shape[-1] == 0:
+            return waveforms.new_empty(
+                (waveforms.shape[0], 0, self.cfg.d_model), dtype=self.audio_proj.weight.dtype
+            )
         if waveforms.shape[-1] < self.cfg.audio_kernel:
             waveforms = F.pad(waveforms, (0, self.cfg.audio_kernel - waveforms.shape[-1]))
         feats = self.audio_proj(waveforms.to(self.audio_proj.weight.dtype)).transpose(1, 2)
@@ -120,15 +143,27 @@ class UniversalInputAdapter(nn.Module):
         if obs_embeds.ndim != 3 or obs_embeds.shape[-1] != self.cfg.d_model:
             raise ValueError("Expected obs_embeds of shape [B, T, d_model]")
         B, T, D = obs_embeds.shape
+        if actions.dtype == torch.bool:
+            raise TypeError("actions must be integer discrete IDs or floating-point continuous vectors, not bool")
         if actions.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
-            act_emb = self.action_embed(actions.long())
+            act_emb = self.action_embed(actions.to(device=obs_embeds.device, dtype=torch.long))
         else:
             if self.continuous_action_proj is None:
                 raise ValueError("Continuous actions require continuous_action_dim > 0")
-            act_emb = self.continuous_action_proj(actions.to(self.continuous_action_proj.weight.dtype))
+            act_emb = self.continuous_action_proj(
+                actions.to(device=obs_embeds.device, dtype=self.continuous_action_proj.weight.dtype)
+            )
 
-        r = torch.zeros((B, T), device=obs_embeds.device, dtype=self.reward_proj.weight.dtype) if rewards is None else rewards.to(self.reward_proj.weight.dtype)
-        d = torch.zeros((B, T), device=obs_embeds.device, dtype=self.reward_proj.weight.dtype) if dones is None else dones.to(self.reward_proj.weight.dtype)
+        r = (
+            torch.zeros((B, T), device=obs_embeds.device, dtype=self.reward_proj.weight.dtype)
+            if rewards is None
+            else rewards.to(device=obs_embeds.device, dtype=self.reward_proj.weight.dtype)
+        )
+        d = (
+            torch.zeros((B, T), device=obs_embeds.device, dtype=self.reward_proj.weight.dtype)
+            if dones is None
+            else dones.to(device=obs_embeds.device, dtype=self.reward_proj.weight.dtype)
+        )
         rd_emb = self.reward_proj(torch.stack((r, d), dim=-1))
         act_tok = self._tag_modality(act_emb.to(obs_embeds.dtype) + rd_emb.to(obs_embeds.dtype), 3)
         obs_tok = self._tag_modality(obs_embeds, 1)

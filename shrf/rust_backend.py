@@ -408,22 +408,6 @@ class RustSHRF:
                 partial = self._fit_output(out[:accepted].detach().clone(), x.dtype)
                 raise NativePrefillError(accepted, partial)
 
-    def set_route_salt(self, layer_idx: int, salt: int) -> None:
-        if not self._has_route_salt:
-            raise RuntimeError("Rebuild the native library for shrf_engine_set_route_salt support")
-        with self._lock:
-            if not self.lib.shrf_engine_set_route_salt(
-                self._live_handle(), int(layer_idx), int(salt) & 0xFFFFFFFFFFFFFFFF,
-            ):
-                raise ValueError(f"Failed setting route_salt on layer {layer_idx}")
-
-    @property
-    def weight_bytes(self) -> int:
-        if not self._has_weight_bytes:
-            return 0
-        with self._lock:
-            return int(self.lib.shrf_engine_weight_bytes(self._live_handle()))
-
     def reset(self):
         with self._lock:
             self.lib.shrf_reset(self._live_handle())
@@ -653,6 +637,12 @@ class RustOmega:
         src = np.ascontiguousarray(x.detach().to(torch.float32).numpy())
         dst_t = torch.empty((self.batch, self.d), dtype=torch.float32)
         dst = dst_t.numpy()
+        if write_weight is not None:
+            if write_weight.device.type != "cpu" or write_weight.shape != (self.batch,):
+                raise ValueError(f"Expected CPU write_weight of shape ({self.batch},)")
+        if valid_mask is not None:
+            if valid_mask.device.type != "cpu" or valid_mask.shape != (self.batch,):
+                raise ValueError(f"Expected CPU valid_mask of shape ({self.batch},)")
         ww = None if write_weight is None else np.ascontiguousarray(write_weight.detach().to(torch.float32).numpy().reshape(-1))
         vm = None if valid_mask is None else np.ascontiguousarray(valid_mask.detach().to(torch.uint8).numpy().reshape(-1))
         with self._lock:
@@ -682,6 +672,12 @@ class RustOmega:
         src = np.ascontiguousarray(x.detach().to(torch.float32).numpy())
         dst_t = torch.empty(x.shape, dtype=torch.float32)
         dst = dst_t.numpy()
+        if write_weight is not None:
+            if write_weight.device.type != "cpu" or write_weight.shape != (self.batch, t_len):
+                raise ValueError(f"Expected CPU write_weight of shape ({self.batch}, {t_len})")
+        if valid_mask is not None:
+            if valid_mask.device.type != "cpu" or valid_mask.shape != (self.batch, t_len):
+                raise ValueError(f"Expected CPU valid_mask of shape ({self.batch}, {t_len})")
         ww = None if write_weight is None else np.ascontiguousarray(write_weight.detach().to(torch.float32).numpy())
         vm = None if valid_mask is None else np.ascontiguousarray(valid_mask.detach().to(torch.uint8).numpy())
         with self._lock:
@@ -696,22 +692,6 @@ class RustOmega:
             if accepted != t_len:
                 raise ValueError(f"Native Omega prefill failed after {accepted}/{t_len} steps")
         return dst_t.to(x.dtype)
-
-    def set_route_salt(self, layer_idx: int, salt: int) -> None:
-        if not self._has_route_salt:
-            raise RuntimeError("Rebuild the native library for shrf_engine_set_route_salt support")
-        with self._lock:
-            if not self.lib.shrf_engine_set_route_salt(
-                self._live_handle(), int(layer_idx), int(salt) & 0xFFFFFFFFFFFFFFFF,
-            ):
-                raise ValueError(f"Failed setting route_salt on layer {layer_idx}")
-
-    @property
-    def weight_bytes(self) -> int:
-        if not self._has_weight_bytes:
-            return 0
-        with self._lock:
-            return int(self.lib.shrf_engine_weight_bytes(self._live_handle()))
 
     def reset(self):
         with self._lock:

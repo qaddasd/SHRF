@@ -173,14 +173,17 @@ class IDTape:
     @contextmanager
     def _transaction(self):
         # An outer transaction, if any, stays owned by the caller.
-        self.db.execute("SAVEPOINT shrf_tape")
+        sp_id = getattr(self, "_sp_counter", 0) + 1
+        self._sp_counter = sp_id
+        sp_name = f"shrf_tape_{sp_id}"
+        self.db.execute(f"SAVEPOINT {sp_name}")
         try:
             yield
-            self.db.execute("RELEASE shrf_tape")
+            self.db.execute(f"RELEASE {sp_name}")
         except BaseException:
             if self.db.in_transaction:
-                self.db.execute("ROLLBACK TO shrf_tape")
-                self.db.execute("RELEASE shrf_tape")
+                self.db.execute(f"ROLLBACK TO {sp_name}")
+                self.db.execute(f"RELEASE {sp_name}")
             raise
 
     def record(self, starts, keys, values, gate, leaves, mass, *, valid_batch=None):
@@ -224,9 +227,16 @@ class IDTape:
                     continue
                 payload.append((b, t, self._encode(keys[b, s]), self._encode(values[b, s]), g))
                 for e in range(E):
+                    seen_leaves: set[int] = set()
                     for leaf, w in zip(leaves[b, s, e], mass[b, s, e], strict=False):
                         if w > 0:
-                            routes.append((b, e, int(leaf), t, float(w)))
+                            leaf_i = int(leaf)
+                            if leaf_i in seen_leaves:
+                                raise ValueError(
+                                    f"Duplicate leaf {leaf_i} for batch={b}, t={t}, tree={e}"
+                                )
+                            seen_leaves.add(leaf_i)
+                            routes.append((b, e, leaf_i, t, float(w)))
         with self._transaction():
             self._check_observation_schema(payload)
             try:
@@ -411,8 +421,10 @@ class IDTape:
         value = np.stack([self._decode(v) for v in values])
         total = len(rows) if total is None else total
         coverage = (int(time[0]), int(time[-1]) + 1)
-        return Recovery(torch.tensor(time), torch.from_numpy(key if tree is None else key[:, tree]),
-                        torch.from_numpy(value), torch.tensor(weights, dtype=torch.from_numpy(key).dtype),
+        key_t = torch.from_numpy(key if tree is None else key[:, tree])
+        w_dtype = torch.float64 if key_t.dtype == torch.float64 else torch.float32
+        return Recovery(torch.tensor(time), key_t,
+                        torch.from_numpy(value), torch.tensor(weights, dtype=w_dtype),
                         truncated=len(rows) < total, total=total, coverage=coverage)
 
     def close(self):

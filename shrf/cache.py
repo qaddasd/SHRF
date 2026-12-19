@@ -190,9 +190,11 @@ class RecurrentCache:
 
     def clone(self) -> RecurrentCache:
         """Return an independent full copy of the current recurrent state."""
-        episodic = None if self.episodic is None else EpisodicTier.restore(self.episodic.snapshot())
+        episodic = None if self.episodic is None else EpisodicTier.restore(
+            self.episodic.snapshot(), backend=self.episodic.backend,
+        )
         row_ep = (None if self.row_episodic is None
-                  else [EpisodicTier.restore(t.snapshot()) for t in self.row_episodic])
+                  else [EpisodicTier.restore(t.snapshot(), backend=t.backend) for t in self.row_episodic])
         return RecurrentCache(_copy_states(self.states), episodic=episodic, row_episodic=row_ep)
 
     fork = clone
@@ -235,9 +237,11 @@ class RecurrentCache:
                     branches[branch] = uuid4().hex
                 cloned_mem._decoder_binding = weights, branches[branch]
             cow_states.append(cloned_mem if _is_memory_state(state) else (cloned_mem, state[1]))
-        episodic = None if self.episodic is None else EpisodicTier.restore(self.episodic.snapshot())
+        episodic = None if self.episodic is None else EpisodicTier.restore(
+            self.episodic.snapshot(), backend=self.episodic.backend,
+        )
         row_ep = (None if self.row_episodic is None
-                  else [EpisodicTier.restore(t.snapshot()) for t in self.row_episodic])
+                  else [EpisodicTier.restore(t.snapshot(), backend=t.backend) for t in self.row_episodic])
         return RecurrentCache(cow_states, episodic=episodic, row_episodic=row_ep)
 
     def snapshot(self) -> RecurrentCache:
@@ -252,9 +256,11 @@ class RecurrentCache:
             raise TypeError("prefix must be a RecurrentCache snapshot")
         restored = _copy_states(prefix.states)
         self.states[:] = restored
-        self.episodic = None if prefix.episodic is None else EpisodicTier.restore(prefix.episodic.snapshot())
+        self.episodic = None if prefix.episodic is None else EpisodicTier.restore(
+            prefix.episodic.snapshot(), backend=prefix.episodic.backend,
+        )
         self.row_episodic = (None if prefix.row_episodic is None
-                             else [EpisodicTier.restore(t.snapshot()) for t in prefix.row_episodic])
+                             else [EpisodicTier.restore(t.snapshot(), backend=t.backend) for t in prefix.row_episodic])
         return self
 
     rollback = restore
@@ -278,7 +284,7 @@ class RecurrentCache:
         self.states[:] = reordered
         if self.row_episodic is not None:
             self.row_episodic = [
-                EpisodicTier.restore(self.row_episodic[idx].snapshot())
+                EpisodicTier.restore(self.row_episodic[idx].snapshot(), backend=self.row_episodic[idx].backend)
                 for idx in indices
             ]
         return self

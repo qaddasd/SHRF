@@ -61,7 +61,6 @@ fn gpt2_split(text: &str) -> Vec<String> {
 
     let is_letter = |c: char| c.is_alphabetic();
     let is_digit = |c: char| c.is_numeric();
-    let is_word = |c: char| c.is_alphanumeric() || c == '_';
 
     while i < n {
         let start_byte = chars[i].0;
@@ -128,10 +127,18 @@ fn gpt2_split(text: &str) -> Vec<String> {
             continue;
         }
 
-        // 4.  ?[^\s\w]+
-        if j0 < n && !chars[j0].1.is_whitespace() && !is_word(chars[j0].1) {
+        // 4.  ?(?:[^\s\w]|_)+  (matches punctuation and underscores, matching Python _SPLIT_RE)
+        if j0 < n
+            && !chars[j0].1.is_whitespace()
+            && !is_letter(chars[j0].1)
+            && !is_digit(chars[j0].1)
+        {
             let mut j = j0 + 1;
-            while j < n && !chars[j].1.is_whitespace() && !is_word(chars[j].1) {
+            while j < n
+                && !chars[j].1.is_whitespace()
+                && !is_letter(chars[j].1)
+                && !is_digit(chars[j].1)
+            {
                 j += 1;
             }
             let end_byte = if j < n { chars[j].0 } else { text.len() };
@@ -140,11 +147,14 @@ fn gpt2_split(text: &str) -> Vec<String> {
             continue;
         }
 
-        // 5. \s+
+        // 5. \s+(?!\S)|\s+
         if c0.is_whitespace() {
             let mut j = i + 1;
             while j < n && chars[j].1.is_whitespace() {
                 j += 1;
+            }
+            if j < n && j - i > 1 {
+                j -= 1;
             }
             let end_byte = if j < n { chars[j].0 } else { text.len() };
             out.push(text[start_byte..end_byte].to_string());
@@ -421,6 +431,9 @@ impl BpeTokenizer {
                 let Some(content) = entry.get("content").and_then(JsonVal::as_str) else {
                     continue;
                 };
+                if content.is_empty() {
+                    continue;
+                }
                 let tid = tid as u32;
                 added_map.insert(content.to_string(), tid);
                 id_to_token.insert(tid, content.to_string());
@@ -942,6 +955,9 @@ impl BpeTokenizer {
             while pos < text.len() {
                 let mut best: Option<(usize, usize, u32)> = None;
                 for (tok, tid) in &self.added_sorted {
+                    if tok.is_empty() {
+                        continue;
+                    }
                     if let Some(rel) = text[pos..].find(tok.as_str()) {
                         let start = pos + rel;
                         let better = match best {
@@ -1450,5 +1466,20 @@ mod tests {
         assert_eq!(ids, vec![266, 260, 265, u32::from(b'!'), 267]);
         assert_eq!(tok.decode(&ids, true), "hello world!");
         assert_eq!(tok.decode(&ids, false), "<|bos|>hello world!<|eos|>");
+
+        // Empty added_tokens content must not infinite-loop; underscores & spaces must roundtrip
+        let json_empty = format!(
+            r#"{{
+              "model": {{"type": "BPE", "vocab": {{{}}}, "merges": []}},
+              "added_tokens": [{{"id": 266, "content": "", "special": true}}],
+              "pre_tokenizer": {{"type": "ByteLevel", "add_prefix_space": false, "use_regex": true}},
+              "decoder": {{"type": "ByteLevel"}}
+            }}"#,
+            vocab_entries.join(",")
+        );
+        let tok2 = BpeTokenizer::from_json_bytes(json_empty.as_bytes(), None).unwrap();
+        let code = "def my_func(a_b):   return _x";
+        let c_ids = tok2.encode(code, false, false);
+        assert_eq!(tok2.decode(&c_ids, true), code);
     }
 }

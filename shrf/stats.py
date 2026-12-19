@@ -76,7 +76,12 @@ def ridge(stats: Tensor, k: Tensor, lay: StatLayout, rho: float) -> dict:
 
 def shrinkage_lambda(n, sigma2, tau2, kappa_min, kappa_max):
     limits = torch.finfo(n.dtype)
-    if kappa_min < limits.tiny or kappa_max > limits.max:
+    if (
+        n.dtype in (torch.float16, torch.bfloat16)
+        or limits.tiny > 1e-8
+        or kappa_min < limits.tiny
+        or kappa_max > limits.max
+    ):
         kappa = (sigma2.double() / tau2.double().clamp_min(1e-8)).clamp(kappa_min, kappa_max)
         return (n.double() / (n.double() + kappa)).to(n.dtype)
     kappa = (sigma2 / tau2.clamp_min(1e-8)).clamp(kappa_min, kappa_max)

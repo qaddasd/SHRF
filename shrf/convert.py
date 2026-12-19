@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -49,7 +50,28 @@ def shrf_from_hf_config(
     hidden_size = int(cfg["hidden_size"])
     layers = int(cfg["num_hidden_layers"])
     vocab_size = int(cfg["vocab_size"])
-    intermediate = int(cfg.get("intermediate_size", cfg.get("ffn_hidden_size", int(2.7 * hidden_size))))
+    raw_experts = cfg.get("num_local_experts")
+    if raw_experts is None:
+        raw_experts = cfg.get("num_experts")
+    if raw_experts is None:
+        raw_experts = cfg.get("n_routed_experts")
+    num_experts = max(1, int(raw_experts)) if raw_experts is not None else 1
+    raw_top_k = cfg.get("num_experts_per_tok")
+    if raw_top_k is None:
+        raw_top_k = cfg.get("num_selected_experts")
+    if num_experts > 1:
+        num_experts_per_tok = (
+            max(1, min(int(raw_top_k), num_experts))
+            if raw_top_k is not None
+            else min(2, num_experts)
+        )
+    else:
+        num_experts_per_tok = 2
+    default_inter = cfg.get("intermediate_size", cfg.get("ffn_hidden_size", int(2.7 * hidden_size)))
+    if num_experts > 1 and cfg.get("moe_intermediate_size"):
+        intermediate = int(cfg["moe_intermediate_size"])
+    else:
+        intermediate = int(default_inter)
     num_heads = int(cfg.get("num_attention_heads", max(1, hidden_size // 64)))
     num_kv_heads = int(cfg.get("num_key_value_heads", num_heads))
     head_dim = cfg.get("head_dim")
@@ -121,14 +143,20 @@ def shrf_from_hf_config(
     else:
         resolved = resolve_layer_types(layer_types, layers, memory_mode="omega")
 
+    preset_low = layer_types.lower() if isinstance(layer_types, str) else ""
     layer_types_field: list[str] | str = (
         layer_types
-        if isinstance(layer_types, str) and layer_types.lower() in ("omega_v2", "foundation", "universal")
+        if preset_low in ("omega_v2", "omega_v3", "hybrid_v3", "foundation", "universal")
         else list(resolved)
     )
-    is_v2 = isinstance(layer_types_field, str)
+    is_v3 = preset_low in ("omega_v3", "hybrid_v3")
+    is_v2 = preset_low in ("omega_v2", "foundation", "universal")
     eff_delta = dict(delta_config or {})
-    if is_v2 and not eff_delta:
+    if is_v3 and not eff_delta:
+        from .decoder import omega_v3_defaults
+
+        eff_delta = omega_v3_defaults(hidden_size)
+    elif is_v2 and not eff_delta:
         r_k = 64 if hidden_size >= 512 else (12 if hidden_size >= 32 else max(4, hidden_size - (hidden_size % 2)))
         d_v = 64 if hidden_size >= 512 else (16 if hidden_size >= 32 else max(4, hidden_size))
         eff_delta = {
@@ -175,12 +203,14 @@ def shrf_from_hf_config(
         rope_layout=rope_layout,
         sliding_rope_theta=swa_rope_theta,
         sliding_partial_rotary_factor=swa_partial_rope,
-        qk_norm=bool(cfg.get("qk_norm", False) or cfg.get("use_qk_norm", False) or is_lfm3),
+        qk_norm=bool(cfg.get("qk_norm", False) or cfg.get("use_qk_norm", False) or is_lfm3 or model_type in ("qwen3", "qwen3_moe")),
         head_gate=bool(cfg.get("head_gate", False) or is_lfm3),
         sandwich_norm=bool(cfg.get("use_sandwich_norm", False)),
         local_lags=conv_lags,
         conv_include_current=bool(is_lfm3 or "conv_L_cache" in cfg),
         episodic_retrieval=is_v2,
+        num_experts=num_experts,
+        num_experts_per_tok=num_experts_per_tok,
         delta_config=eff_delta,
         bos_token_id=bos,
         eos_token_id=eos,
@@ -191,11 +221,17 @@ def shrf_from_hf_config(
 
 def _strip_prefix(state_dict: Mapping[str, Tensor]) -> dict[str, Tensor]:
     cleaned: dict[str, Tensor] = {}
+    prefixes = ("_orig_mod.", "module.", "model.language_model.", "language_model.")
     for key, val in state_dict.items():
         name = key
-        for prefix in ("module.", "language_model."):
-            if name.startswith(prefix):
-                name = name[len(prefix) :]
+        changed = True
+        while changed:
+            changed = False
+            for prefix in prefixes:
+                if name.startswith(prefix):
+                    name = name[len(prefix) :]
+                    changed = True
+                    break
         cleaned[name] = val
     return cleaned
 
@@ -251,8 +287,19 @@ def _project_rows_top_k(mat: Tensor, k: int) -> Tensor:
     return (s[:k].unsqueeze(-1) * vh[:k]).to(mat.dtype)
 
 
-def _svd_factor_product(og: Tensor, vg: Tensor, rank: int) -> tuple[Tensor, Tensor]:
-    """Exact Eckart-Young rank-`rank` factorization of `og @ vg` -> `(wo_g [D_out, rank], sv_g [rank, D_in])`."""
+def _svd_factor_product(
+    og: Tensor,
+    vg: Tensor,
+    rank: int,
+    *,
+    absorb_s_in_wo: bool = False,
+) -> tuple[Tensor, Tensor]:
+    """Exact Eckart-Young rank-`rank` factorization of `og @ vg` -> `(wo_g [D_out, rank], sv_g [rank, D_in])`.
+
+    When ``absorb_s_in_wo=True`` (e.g. ``SHRFDeltaLayer`` with ``use_output_norm=True``), all
+    singular values ``s`` are placed on ``wo_g`` and ``sv_g`` keeps orthonormal rows ``Vh`` so
+    per-head RMSNorm does not normalize away ``sqrt(s)`` and under-scale ``W_o``.
+    """
     d_out, m = og.shape
     _, d_in = vg.shape
     if m < min(d_out, d_in):
@@ -265,9 +312,14 @@ def _svd_factor_product(og: Tensor, vg: Tensor, rank: int) -> tuple[Tensor, Tens
     else:
         u, s, vh = torch.linalg.svd(og @ vg, full_matrices=False)
     keep = min(rank, s.shape[0])
-    root_s = s[:keep].clamp_min(0.0).sqrt()
-    wo_g = u[:, :keep] * root_s.unsqueeze(0)
-    sv_g = root_s.unsqueeze(1) * vh[:keep]
+    s_keep = s[:keep].clamp_min(0.0)
+    if absorb_s_in_wo:
+        wo_g = u[:, :keep] * s_keep.unsqueeze(0)
+        sv_g = vh[:keep]
+    else:
+        root_s = s_keep.sqrt()
+        wo_g = u[:, :keep] * root_s.unsqueeze(0)
+        sv_g = root_s.unsqueeze(1) * vh[:keep]
     if keep < rank:
         wo_g = torch.cat((wo_g, wo_g.new_zeros((d_out, rank - keep))), dim=1)
         sv_g = torch.cat((sv_g, sv_g.new_zeros((rank - keep, d_in))), dim=0)
@@ -284,12 +336,75 @@ def _init_short_conv_identity(delta: SHRFDeltaLayer) -> None:
         delta.short_conv.bias.zero_()
 
 
+def _infer_gqa_head_dim(
+    q_w: Tensor,
+    k_w: Tensor,
+    v_w: Tensor,
+    o_w: Tensor,
+    src: Mapping[str, Tensor],
+    attn_p: str,
+    *,
+    num_kv_heads: int | None,
+    num_heads: int | None,
+    head_dim: int | None,
+    q_norm: Tensor | None,
+    k_norm: Tensor | None,
+) -> tuple[int, int]:
+    """Infer `(kv_heads, head_dim)` cleanly from metadata and projection shapes."""
+    q_dim, k_dim, v_dim = int(q_w.shape[0]), int(k_w.shape[0]), int(v_w.shape[0])
+    o_in, d_model = int(o_w.shape[1]), int(o_w.shape[0])
+    common = math.gcd(math.gcd(q_dim, k_dim), math.gcd(v_dim, o_in))
+
+    if num_kv_heads is not None and num_kv_heads > 0 and k_dim % num_kv_heads == 0:
+        hd = k_dim // num_kv_heads
+        if hd > 0 and q_dim % hd == 0 and o_in % hd == 0:
+            return num_kv_heads, hd
+    if head_dim is not None and head_dim > 0 and common % head_dim == 0:
+        return k_dim // head_dim, head_dim
+    if num_heads is not None and num_heads > 0 and q_dim % num_heads == 0:
+        cand = q_dim // num_heads
+        if cand > 0 and common % cand == 0:
+            return k_dim // cand, cand
+    for norm in (q_norm, k_norm):
+        if norm is not None and norm.ndim == 1 and norm.shape[0] > 0 and common % int(norm.shape[0]) == 0:
+            hd = int(norm.shape[0])
+            return k_dim // hd, hd
+    gate_w = src.get(f"{attn_p}.gate_proj.weight")
+    if gate_w is not None and gate_w.ndim == 2 and gate_w.shape[0] > 0 and q_dim % int(gate_w.shape[0]) == 0:
+        cand = q_dim // int(gate_w.shape[0])
+        if cand > 0 and common % cand == 0:
+            return k_dim // cand, cand
+
+    # Infer from q_proj.weight + o_proj.weight (and k/v) before falling back to guessing 128.
+    std_cands = (128, 96, 80, 64, 48, 32, 24, 16, 12, 8, 4, 2)
+    min_q_heads = 4 if q_dim >= 16 else 2
+    for cand in std_cands:
+        if common % cand != 0:
+            continue
+        q_heads_cand = q_dim // cand
+        kv_heads_cand = k_dim // cand
+        if q_heads_cand < min_q_heads:
+            continue
+        if d_model < 2048 and kv_heads_cand < 2 and common > cand:
+            continue
+        return kv_heads_cand, cand
+
+    for cand in std_cands:
+        if common % cand == 0:
+            return k_dim // cand, cand
+
+    hd = max(1, common)
+    return k_dim // hd, hd
+
+
 def _warmstart_delta_from_attention(
     delta: SHRFDeltaLayer,
     src: Mapping[str, Tensor],
     attn_p: str,
     *,
     num_kv_heads: int | None = None,
+    num_heads: int | None = None,
+    head_dim: int | None = None,
 ) -> bool:
     """Subspace-aligned SVD initialization of SHRFDeltaLayer from HF GQA/MHA weights."""
     q_w = src.get(f"{attn_p}.q_proj.weight")
@@ -303,6 +418,8 @@ def _warmstart_delta_from_attention(
     d_model = c.d_model
     if q_w.shape[1] != d_model or k_w.shape[1] != d_model or v_w.shape[1] != d_model or o_w.shape[0] != d_model:
         return False
+    if o_w.shape[1] != q_w.shape[0]:
+        return False
 
     q_norm = src.get(f"{attn_p}.q_norm.weight", src.get(f"{attn_p}.q_norm"))
     k_norm = src.get(f"{attn_p}.k_norm.weight", src.get(f"{attn_p}.k_norm"))
@@ -314,17 +431,23 @@ def _warmstart_delta_from_attention(
     # Expand GQA K/V rows to match Q query dimension.
     if q_w.shape[0] != k_w.shape[0] and q_w.shape[0] % k_w.shape[0] == 0:
         groups = q_w.shape[0] // k_w.shape[0]
-        if num_kv_heads is not None and num_kv_heads > 0 and k_w.shape[0] % num_kv_heads == 0:
-            kv_heads = num_kv_heads
-            hd = k_w.shape[0] // kv_heads
-        elif q_norm is not None and q_norm.ndim == 1 and k_w.shape[0] % q_norm.shape[0] == 0:
-            hd = q_norm.shape[0]
-            kv_heads = k_w.shape[0] // hd
-        else:
-            hd = next((cand for cand in (128, 96, 80, 64, 32, 16, 8, 4) if k_w.shape[0] % cand == 0), k_w.shape[0])
-            kv_heads = k_w.shape[0] // hd
+        kv_heads, hd = _infer_gqa_head_dim(
+            q_w,
+            k_w,
+            v_w,
+            o_w,
+            src,
+            attn_p,
+            num_kv_heads=num_kv_heads,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            q_norm=q_norm,
+            k_norm=k_norm,
+        )
         k_w = k_w.view(kv_heads, hd, d_model).repeat_interleave(groups, dim=0).reshape(-1, d_model)
-        v_w = v_w.view(kv_heads, hd, d_model).repeat_interleave(groups, dim=0).reshape(-1, d_model)
+        if v_w.shape[0] % kv_heads == 0:
+            v_hd = v_w.shape[0] // kv_heads
+            v_w = v_w.view(kv_heads, v_hd, d_model).repeat_interleave(groups, dim=0).reshape(-1, d_model)
 
     total_q = q_w.shape[0]
     total_v = v_w.shape[0]
@@ -339,6 +462,7 @@ def _warmstart_delta_from_attention(
     v_groups = list(v_w.float().chunk(min(h_s, total_v), dim=0))
     o_groups = list(o_w.float().chunk(min(h_s, total_q), dim=1))
 
+    absorb_s_in_wo = bool(c.use_output_norm)
     sq_list, sk_list, sv_list, wo_list = [], [], [], []
     for i in range(h_s):
         qg = q_groups[i % len(q_groups)]
@@ -358,7 +482,7 @@ def _warmstart_delta_from_attention(
 
         # True Eckart-Young optimal rank-d_v factorization of O_g @ V_g.
         if vg.shape[0] == og.shape[1]:
-            wo_g, sv_g = _svd_factor_product(og, vg, d_v)
+            wo_g, sv_g = _svd_factor_product(og, vg, d_v, absorb_s_in_wo=absorb_s_in_wo)
             wo_list.append(wo_g)
             sv_list.append(sv_g)
         else:
@@ -405,6 +529,7 @@ def _warmstart_delta_from_conv(
     k_chunks = b_gate.chunk(h_s, dim=0)
     v_chunks = x_proj.chunk(h_s, dim=0)
     o_chunks = o_mat.chunk(h_s, dim=1)
+    absorb_s_in_wo = bool(c.use_output_norm)
     sq_list, sk_list, sv_list, wo_list = [], [], [], []
     for i in range(h_s):
         kg = k_chunks[i]
@@ -413,7 +538,7 @@ def _warmstart_delta_from_conv(
         k_sub = _project_rows_top_k(kg, r_k)
         sq_list.append(k_sub)
         sk_list.append(k_sub)
-        wo_g, sv_g = _svd_factor_product(og, vg, d_v)
+        wo_g, sv_g = _svd_factor_product(og, vg, d_v, absorb_s_in_wo=absorb_s_in_wo)
         sv_list.append(sv_g)
         wo_list.append(wo_g)
 
@@ -508,43 +633,49 @@ def transplant_hf_weights(
         if hasattr(block.mlp, "experts"):
             _copy_if_compatible(
                 block.mlp.router.weight,
-                src.get(
+                _get_first(
+                    src,
                     f"{prefix}.mlp.gate.weight",
-                    src.get(f"{prefix}.block_sparse_moe.gate.weight", src.get(f"{prefix}.mlp.router.weight")),
+                    f"{prefix}.block_sparse_moe.gate.weight",
+                    f"{prefix}.feed_forward.gate.weight",
+                    f"{prefix}.mlp.router.weight",
                 ),
                 f"blocks.{idx}.mlp.router.weight", copied, skipped,
             )
             for e_idx, expert in enumerate(block.mlp.experts):
                 _copy_if_compatible(
                     expert.w1.weight,
-                    src.get(
+                    _get_first(
+                        src,
                         f"{prefix}.mlp.experts.{e_idx}.gate_proj.weight",
-                        src.get(
-                            f"{prefix}.block_sparse_moe.experts.{e_idx}.w1.weight",
-                            src.get(f"{prefix}.mlp.experts.{e_idx}.w1.weight"),
-                        ),
+                        f"{prefix}.block_sparse_moe.experts.{e_idx}.w1.weight",
+                        f"{prefix}.block_sparse_moe.experts.{e_idx}.gate_proj.weight",
+                        f"{prefix}.feed_forward.experts.{e_idx}.w1.weight",
+                        f"{prefix}.mlp.experts.{e_idx}.w1.weight",
                     ),
                     f"blocks.{idx}.mlp.experts.{e_idx}.w1.weight", copied, skipped,
                 )
                 _copy_if_compatible(
                     expert.w3.weight,
-                    src.get(
+                    _get_first(
+                        src,
                         f"{prefix}.mlp.experts.{e_idx}.up_proj.weight",
-                        src.get(
-                            f"{prefix}.block_sparse_moe.experts.{e_idx}.w3.weight",
-                            src.get(f"{prefix}.mlp.experts.{e_idx}.w3.weight"),
-                        ),
+                        f"{prefix}.block_sparse_moe.experts.{e_idx}.w3.weight",
+                        f"{prefix}.block_sparse_moe.experts.{e_idx}.up_proj.weight",
+                        f"{prefix}.feed_forward.experts.{e_idx}.w3.weight",
+                        f"{prefix}.mlp.experts.{e_idx}.w3.weight",
                     ),
                     f"blocks.{idx}.mlp.experts.{e_idx}.w3.weight", copied, skipped,
                 )
                 _copy_if_compatible(
                     expert.w2.weight,
-                    src.get(
+                    _get_first(
+                        src,
                         f"{prefix}.mlp.experts.{e_idx}.down_proj.weight",
-                        src.get(
-                            f"{prefix}.block_sparse_moe.experts.{e_idx}.w2.weight",
-                            src.get(f"{prefix}.mlp.experts.{e_idx}.w2.weight"),
-                        ),
+                        f"{prefix}.block_sparse_moe.experts.{e_idx}.w2.weight",
+                        f"{prefix}.block_sparse_moe.experts.{e_idx}.down_proj.weight",
+                        f"{prefix}.feed_forward.experts.{e_idx}.w2.weight",
+                        f"{prefix}.mlp.experts.{e_idx}.w2.weight",
                     ),
                     f"blocks.{idx}.mlp.experts.{e_idx}.w2.weight", copied, skipped,
                 )
@@ -675,6 +806,8 @@ def transplant_hf_weights(
                 )
             if conv_w is not None and conv_w.ndim == 3 and conv_w.shape[1] == 1:
                 conv_w = conv_w.squeeze(1).T.contiguous()
+                if not block.mem.cfg.include_current:
+                    conv_w = conv_w.flip(0).contiguous()
             _copy_if_compatible(
                 block.mem.taps,
                 conv_w,
@@ -689,10 +822,29 @@ def transplant_hf_weights(
                         f"blocks.{idx}.mem.{p_name}", copied, skipped,
                     )
             elif warmstart_delta:
-                kv_h = getattr(getattr(target, "config", None), "num_key_value_heads", None)
+                cfg_obj = getattr(target, "config", None)
+                kv_h = getattr(cfg_obj, "num_key_value_heads", None)
+                n_h = getattr(cfg_obj, "num_attention_heads", None)
+                h_dim = getattr(cfg_obj, "head_dim", None)
+                if kv_h is None or n_h is None or h_dim is None:
+                    for b in decoder.blocks:
+                        if isinstance(b.mem, AttentionLayer):
+                            if kv_h is None:
+                                kv_h = b.mem.cfg.num_kv_heads
+                            if n_h is None:
+                                n_h = b.mem.cfg.num_heads
+                            if h_dim is None:
+                                h_dim = b.mem.cfg.head_dim
+                            break
                 if (
-                    _warmstart_delta_from_attention(block.mem, src, f"{prefix}.self_attn", num_kv_heads=kv_h)
-                    or _warmstart_delta_from_attention(block.mem, src, f"{prefix}.mem", num_kv_heads=kv_h)
+                    _warmstart_delta_from_attention(
+                        block.mem, src, f"{prefix}.self_attn",
+                        num_kv_heads=kv_h, num_heads=n_h, head_dim=h_dim,
+                    )
+                    or _warmstart_delta_from_attention(
+                        block.mem, src, f"{prefix}.mem",
+                        num_kv_heads=kv_h, num_heads=n_h, head_dim=h_dim,
+                    )
                     or _warmstart_delta_from_conv(block.mem, src, f"{prefix}.conv")
                     or _warmstart_delta_from_conv(block.mem, src, f"{prefix}.mem")
                 ):

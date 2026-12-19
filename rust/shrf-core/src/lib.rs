@@ -89,7 +89,10 @@ pub struct State {
     heap: Vec<f64>,
     sketch: Vec<f64>,
     previous: Vec<f64>,
+    key_origin: Vec<f64>,
     value_origin: Vec<f64>,
+    feature_origin: Vec<f64>,
+    origin_set: bool,
     key_history: Vec<f64>,
     count: u64,
     times: Vec<u64>,
@@ -202,11 +205,14 @@ impl Config {
             weights_width,
             heap_width,
             sketch_len,
-            key_width, // previous
-            self.q,    // value_origin
+            key_width,  // previous
+            key_width,  // key_origin
+            self.q,     // value_origin
+            beta_width, // feature_origin
             key_history_width,
             key_width,              // raw
             key_width,              // keys
+            self.r.checked_mul(2)?, // query_key + write_key
             self.q,                 // value
             self.q,                 // avg
             self.q.checked_mul(2)?, // leaf_fit pred + mean
@@ -447,7 +453,6 @@ impl FitWork {
                 };
                 gram[i * p + j] = moment * scale - sum_i * means_k[j];
             }
-            gram[i * p + i] += regularizer(i);
             for j in 0..q {
                 let moment = if i < r {
                     u[i * q + j]
@@ -456,6 +461,15 @@ impl FitWork {
                 };
                 cross[i * q + j] = moment * scale - sum_i * out.mean[j];
             }
+        }
+        // Symmetrize centered_gram = 0.5 * (G + G^T) before adding ridge diagonal (matches shrf/stats.py).
+        for i in 0..p {
+            for j in (i + 1)..p {
+                let sym = 0.5 * (gram[i * p + j] + gram[j * p + i]);
+                gram[i * p + j] = sym;
+                gram[j * p + i] = sym;
+            }
+            gram[i * p + i] += regularizer(i);
         }
         coef.copy_from_slice(cross);
         if !solve_spd(gram, coef, p, q) {
@@ -534,6 +548,8 @@ fn extra_row(key: &[f64], phi: &[f64], value: &[f64], row: &mut Vec<f64>) {
 struct Scratch {
     raw: Vec<f64>,
     keys: Vec<f64>,
+    query_key: Vec<f64>,
+    write_key: Vec<f64>,
     value: Vec<f64>,
     avg: Vec<f64>,
     read: Vec<Visit>,
@@ -557,6 +573,8 @@ impl Scratch {
         Some(Self {
             raw: zeroed(layout.key_width, 0.)?,
             keys: zeroed(layout.key_width, 0.)?,
+            query_key: zeroed(c.r, 0.)?,
+            write_key: zeroed(c.r, 0.)?,
             value: zeroed(c.q, 0.)?,
             avg: zeroed(c.q, 0.)?,
             read: reserved(layout.path_width)?,
@@ -591,7 +609,10 @@ impl State {
             heap: zeroed(layout.heap_width, 0.0)?,
             sketch: zeroed(layout.sketch_len, 0.0)?,
             previous: zeroed(layout.key_width, 0.0)?,
+            key_origin: zeroed(layout.key_width, 0.0)?,
             value_origin: zeroed(c.q, 0.0)?,
+            feature_origin: zeroed(layout.beta_width, 0.0)?,
+            origin_set: false,
             key_history: zeroed(layout.key_history_width, 0.0)?,
             count: 0,
             times: zeroed(layout.times_width, 0)?,
@@ -643,27 +664,73 @@ impl State {
                 return false;
             }
         }
-        if self.count == 0 {
-            self.value_origin.copy_from_slice(&w.value);
-        }
-        for (value, origin) in w.value.iter_mut().zip(&self.value_origin) {
-            *value -= origin;
-        }
+        let raw_gate = sigmoid(logit).powf(c.gate_power) * write_weight;
         let gate = if c.lag == 1 && self.count == 0 {
             0.
         } else {
-            sigmoid(logit).powf(c.gate_power) * write_weight
+            raw_gate
         };
+        let empty_heap = self.heap[layout.stat_width] == 0.0;
+        let needs_origin = if !self.origin_set {
+            true
+        } else if c.lag == 1 {
+            let zero_origin = self.key_origin.iter().all(|&v| v == 0.0)
+                && self.value_origin.iter().all(|&v| v == 0.0);
+            self.count == 0 || (empty_heap && zero_origin)
+        } else {
+            self.count == 0 || empty_heap
+        };
+        if needs_origin && raw_gate > 0.0 {
+            self.key_origin.copy_from_slice(&w.keys);
+            self.value_origin.copy_from_slice(&w.value);
+            if c.m > 0 {
+                for e in 0..c.trees {
+                    let k = &w.keys[e * c.r..(e + 1) * c.r];
+                    let om = &omega[e * c.r * c.m..(e + 1) * c.r * c.m];
+                    let phase = &beta[e * c.m..(e + 1) * c.m];
+                    features(
+                        k,
+                        om,
+                        phase,
+                        &mut self.feature_origin[e * c.m..(e + 1) * c.m],
+                    );
+                }
+            }
+            self.origin_set = true;
+        }
+        if self.origin_set {
+            for (value, origin) in w.value.iter_mut().zip(&self.value_origin) {
+                *value -= origin;
+            }
+        }
         let write_keys = if c.lag == 1 { &self.previous } else { &w.keys };
         w.avg.fill(0.);
         for e in 0..c.trees {
             let k = &w.keys[e * c.r..(e + 1) * c.r];
             let kw = &write_keys[e * c.r..(e + 1) * c.r];
+            let ko = &self.key_origin[e * c.r..(e + 1) * c.r];
+            let fo = &self.feature_origin[e * c.m..(e + 1) * c.m];
+            if self.origin_set {
+                for ((dst, &val), &orig) in w.query_key.iter_mut().zip(k).zip(ko) {
+                    *dst = val - orig;
+                }
+                for ((dst, &val), &orig) in w.write_key.iter_mut().zip(kw).zip(ko) {
+                    *dst = val - orig;
+                }
+            } else {
+                w.query_key.copy_from_slice(k);
+                w.write_key.copy_from_slice(kw);
+            }
             let edges = &dirs[e * layout.leaves * c.r..(e + 1) * layout.leaves * c.r];
             let thresholds = &theta[e * layout.leaves..(e + 1) * layout.leaves];
             let om = &omega[e * c.r * c.m..(e + 1) * c.r * c.m];
             let phase = &beta[e * c.m..(e + 1) * c.m];
             features(k, om, phase, &mut w.read_phi);
+            if self.origin_set && c.m > 0 {
+                for (p, &orig) in w.read_phi.iter_mut().zip(fo) {
+                    *p -= orig;
+                }
+            }
             route(c, k, edges, thresholds, &mut w.read, &mut w.candidates);
             for (vi, visit) in w.read.iter().enumerate() {
                 let node = e * layout.nodes + visit.node;
@@ -676,19 +743,25 @@ impl State {
                 };
                 let (prior, current) = w.fits.split_at_mut(vi);
                 let fit = &mut current[0];
-                w.fit.predict(stats, factor, k, &[], &[], fit);
+                w.fit.predict(stats, factor, &w.query_key, &[], &[], fit);
                 if visit.node >= layout.leaves && c.m > 0 {
                     let i = (e * layout.leaves + visit.node - layout.leaves) * layout.sketch_width;
                     let extra = &self.sketch[i..i + layout.sketch_width];
-                    w.fit
-                        .predict(stats, factor, k, extra, &w.read_phi, &mut w.leaf_fit);
+                    w.fit.predict(
+                        stats,
+                        factor,
+                        &w.query_key,
+                        extra,
+                        &w.read_phi,
+                        &mut w.leaf_fit,
+                    );
                     fit.pred.copy_from_slice(&w.leaf_fit.pred);
                 }
                 if vi == 0 {
                     for (a, p) in w.avg.iter_mut().zip(&fit.pred) {
                         *a += *p;
                     }
-                    if fit.n > 1e-8 {
+                    if self.origin_set && fit.n > 1e-8 {
                         for (a, origin) in w.avg.iter_mut().zip(&self.value_origin) {
                             *a += origin;
                         }
@@ -704,14 +777,13 @@ impl State {
                         / c.q as f64
                         + 0.001 * parent.variance
                         + 1e-5;
-                    let lam = if c.shrinkage == 0 {
-                        if fit.n > 1e-8 {
-                            1.
-                        } else {
-                            0.
-                        }
+                    let lam = if fit.n <= 1e-8 {
+                        0.
+                    } else if c.shrinkage == 0 {
+                        1.
                     } else {
-                        let kappa = (fit.variance / between).clamp(c.kappa_min, c.kappa_max);
+                        let kappa =
+                            (fit.variance / between.max(1e-8)).clamp(c.kappa_min, c.kappa_max);
                         fit.n / (fit.n + kappa)
                     };
                     for ((a, p), prev) in w.avg.iter_mut().zip(&mut fit.pred).zip(&parent.pred) {
@@ -722,9 +794,14 @@ impl State {
                 }
             }
             if gate > 0. {
-                affine_row(kw, &w.value, &mut w.affine);
+                affine_row(&w.write_key, &w.value, &mut w.affine);
                 features(kw, om, phase, &mut w.write_phi);
-                extra_row(kw, &w.write_phi, &w.value, &mut w.nonlinear);
+                if self.origin_set && c.m > 0 {
+                    for (p, &orig) in w.write_phi.iter_mut().zip(fo) {
+                        *p -= orig;
+                    }
+                }
+                extra_row(&w.write_key, &w.write_phi, &w.value, &mut w.nonlinear);
                 if c.lag == 1 {
                     route(c, kw, edges, thresholds, &mut w.write, &mut w.candidates);
                 }
@@ -976,7 +1053,10 @@ pub unsafe extern "C" fn shrf_reset(state: *mut State) {
     s.heap.fill(0.0);
     s.sketch.fill(0.0);
     s.previous.fill(0.0);
+    s.key_origin.fill(0.0);
     s.value_origin.fill(0.0);
+    s.feature_origin.fill(0.0);
+    s.origin_set = false;
     s.key_history.fill(0.0);
     s.times.fill(0);
     s.count = 0;
@@ -988,7 +1068,7 @@ pub unsafe extern "C" fn shrf_reset(state: *mut State) {
 /// again after this call. No aliases into the State or its allocations may survive.
 #[no_mangle]
 pub unsafe extern "C" fn shrf_free(state: *mut State) {
-    if !state.is_null() {
+    if !state.is_null() && state.is_aligned() {
         state.drop_in_place();
         dealloc(state.cast::<u8>(), AllocationLayout::new::<State>());
     }
@@ -1278,5 +1358,69 @@ mod tests {
         assert_eq!(count, Some(0));
         assert!(out.iter().all(|x| x.is_finite()));
         unsafe { shrf_free(state) };
+    }
+
+    #[test]
+    fn centered_gram_is_symmetrized_before_cholesky() {
+        let c = Config {
+            r: 2,
+            q: 1,
+            rho: 0.5,
+            ..test_config()
+        };
+        let mut fit = Fit::new(c.q).unwrap();
+        let mut work = FitWork::new(c, c.layout().unwrap()).unwrap();
+        // stats = [n, a0, a1, b0, G00, G01, G10, G11, C00, C10, e]
+        // Asymmetric G01 = 1.0, G10 = 0.2 -> symmetrized off-diagonal = 0.6.
+        let stats = [2.0, 0.0, 0.0, 0.0, 2.0, 1.0, 0.2, 2.0, 1.0, 0.0, 1.0];
+        work.predict(&stats, 1.0, &[1.0, 0.0], &[], &[], &mut fit);
+        // Expected solve of [[2.5, 0.6], [0.6, 2.5]] * coef = [1.0, 0.0]:
+        // det = 6.25 - 0.36 = 5.89, coef[0] = 2.5 / 5.89.
+        let expected = 2.5 / (2.5 * 2.5 - 0.6 * 0.6);
+        assert!(
+            (fit.pred[0] - expected).abs() < 1e-12,
+            "pred={}, expected={expected}",
+            fit.pred[0]
+        );
+    }
+
+    #[test]
+    fn origin_centering_captures_on_first_positive_gate_and_resets() {
+        let c = Config {
+            d: 2,
+            trees: 1,
+            depth: 1,
+            r: 2,
+            q: 2,
+            m: 2,
+            beam: 2,
+            lag: 0,
+            shrinkage: 1,
+            ..test_config()
+        };
+        let ptr = shrf_new(c);
+        assert!(!ptr.is_null());
+        let st = unsafe { &mut *ptr };
+        for (i, w) in st.weights.iter_mut().enumerate() {
+            *w = ((i % 7) as f64 - 3.0) * 0.05;
+        }
+        let mut out = [0.0; 2];
+        // Token 0 with write_weight=0 must NOT lock origins yet.
+        assert!(st.step(&[100.0, -50.0], &mut out, 0.0));
+        assert!(!st.origin_set);
+        // Token 1 with write_weight=1 captures key_origin, value_origin, and feature_origin.
+        assert!(st.step(&[1.0, 2.0], &mut out, 1.0));
+        assert!(st.origin_set);
+        assert!(st.key_origin.iter().any(|&v| v != 0.0));
+        assert!(st.value_origin.iter().any(|&v| v != 0.0));
+        assert!(st.feature_origin.iter().any(|&v| v != 0.0));
+
+        // Reset clears all three origin buffers and origin_set flag.
+        unsafe { shrf_reset(ptr) };
+        assert!(!st.origin_set);
+        assert!(st.key_origin.iter().all(|&v| v == 0.0));
+        assert!(st.value_origin.iter().all(|&v| v == 0.0));
+        assert!(st.feature_origin.iter().all(|&v| v == 0.0));
+        unsafe { shrf_free(ptr) };
     }
 }

@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import json
+import math
+import os
 import struct
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import torch
 from torch import Tensor, nn
@@ -21,6 +24,7 @@ from .attention import (
     LocalConfig,
     LocalLayer,
     LocalState,
+    RotaryEmbedding,
 )
 from .cache import RecurrentCache
 from .config import SHRFConfig
@@ -386,6 +390,7 @@ class _CUDAGraphDecodeRunner:
         saved_params: list[tuple[nn.Module, str, Tensor]] = []
         saved_delta_caches: list[tuple[SHRFDeltaLayer, Any, Any, Any]] = []
         saved_attn_caches: list[tuple[AttentionLayer, Any]] = []
+        saved_moe_caches: list[tuple[SwiGLUMoE, Any]] = []
         saved_output_override = getattr(decoder, "_amp_output_weight_override", None)
 
         amp_ctx = (
@@ -424,17 +429,33 @@ class _CUDAGraphDecodeRunner:
                     elif isinstance(block.mem, AttentionLayer):
                         saved_attn_caches.append((block.mem, block.mem._qkv_cache))
                         block.mem._qkv_cache = None
+                    if isinstance(block.mlp, SwiGLUMoE):
+                        saved_moe_caches.append((block.mlp, block.mlp._expert_cache))
+                        block.mlp._expert_cache = None
 
-            # Prewarm fused weights and RoPE caches before stream capture.
+            # Prewarm fused weights and RoPE caches before stream capture and pin their GPU
+            # storage so subsequent longer eager calls cannot free/recycle captured pointers.
             for block in decoder.blocks:
+                if isinstance(block.mlp, SwiGLUMoE):
+                    block.mlp._get_stacked_experts()
+                    if block.mlp._expert_cache is not None:
+                        self._pinned_caches.append(block.mlp._expert_cache)
                 if isinstance(block.mem, SHRFDeltaLayer):
                     block.mem._prewarm_fused_projections()
                     self._pinned_caches.append(
                         (block.mem._w_cat_cache, block.mem._route_cache, block.mem._base_route_cache)
                     )
                     _prewarm_rope_module(block.mem.sem_rope, rope_cap, device)
+                    if block.mem.sem_rope is not None:
+                        self._pinned_caches.append(
+                            (block.mem.sem_rope._cos_cache, block.mem.sem_rope._sin_cache)
+                        )
                 elif isinstance(block.mem, AttentionLayer):
                     _prewarm_rope_module(block.mem.rope, rope_cap, device)
+                    if block.mem.rope is not None:
+                        self._pinned_caches.append(
+                            (block.mem.rope._cos_cache, block.mem.rope._sin_cache)
+                        )
 
             # Run 2 warmup steps on a reusable side stream to avoid leaking per-stream cuBLAS workspaces.
             self._reset_for_warmup()
@@ -471,6 +492,8 @@ class _CUDAGraphDecodeRunner:
                 mem._base_route_cache = bc
             for mem, qc in saved_attn_caches:
                 mem._qkv_cache = qc
+            for mlp, ec in saved_moe_caches:
+                mlp._expert_cache = ec
 
     def _reset_for_warmup(self) -> None:
         self.static_input.zero_()
@@ -764,7 +787,14 @@ class SHRFUniversalConfig:
     def save_pretrained(self, save_directory: str | Path) -> Path:
         out = Path(save_directory)
         out.mkdir(parents=True, exist_ok=True)
-        (out / "config.json").write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+        cfg_path = out / "config.json"
+        tmp_path = out / f".config.json.{os.getpid()}.{uuid4().hex}.tmp"
+        try:
+            tmp_path.write_text(json.dumps(self.to_dict(), indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp_path, cfg_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return out
 
     @classmethod
@@ -808,6 +838,7 @@ class SHRFForCausalLM(nn.Module):
         write_weight: Tensor | None = None,
         checkpoint_blocks: bool = False,
         reset_mask: Tensor | None = None,
+        shift_labels: bool = True,
     ) -> CausalLMOutput:
         valid_mask = None if attention_mask is None else attention_mask.bool()
         reset_kwargs = {"reset_mask": reset_mask} if reset_mask is not None else {}
@@ -822,19 +853,30 @@ class SHRFForCausalLM(nn.Module):
                 return_hidden=True,
                 **reset_kwargs,
             )
-            shift_h = hidden[:, :-1]
-            shift_labels = labels[:, 1:]
-            if valid_mask is not None:
-                shift_labels = shift_labels.masked_fill(~(valid_mask[:, :-1] & valid_mask[:, 1:]), -100)
-            if reset_mask is not None:
-                shift_labels = shift_labels.masked_fill(
-                    reset_mask.to(device=shift_labels.device, dtype=torch.bool)[:, 1:],
-                    -100,
-                )
+            if shift_labels:
+                target_h = hidden[:, :-1]
+                target_labels = labels[:, 1:]
+                if valid_mask is not None:
+                    target_labels = target_labels.masked_fill(~(valid_mask[:, :-1] & valid_mask[:, 1:]), -100)
+                if reset_mask is not None:
+                    target_labels = target_labels.masked_fill(
+                        reset_mask.to(device=target_labels.device, dtype=torch.bool)[:, 1:],
+                        -100,
+                    )
+            else:
+                if labels.shape != hidden.shape[:2]:
+                    raise ValueError(
+                        f"Expected labels with shape {tuple(hidden.shape[:2])} when shift_labels=False, "
+                        f"got {tuple(labels.shape)}"
+                    )
+                target_h = hidden
+                target_labels = labels
+                if valid_mask is not None:
+                    target_labels = target_labels.masked_fill(~valid_mask, -100)
             loss = chunked_cross_entropy(
-                self.model.final(shift_h),
+                self.model.final(target_h),
                 self.model._output_weight(),
-                shift_labels,
+                target_labels,
                 chunk_tokens=512 if chunk_loss_tokens is None else chunk_loss_tokens,
             )
             cache = past_key_values if isinstance(past_key_values, RecurrentCache) else (
@@ -853,18 +895,34 @@ class SHRFForCausalLM(nn.Module):
         )
         loss = None
         if labels is not None:
-            if logits.shape[1] < 2:
-                raise ValueError("Computing loss requires logits_to_keep >= 2 or logits_to_keep=None")
             if valid_mask is not None and not bool(valid_mask.all()):
                 raise ValueError("Use logits_to_keep=None when computing loss with padded attention_mask")
-            shift_logits = logits[:, :-1].reshape(-1, logits.shape[-1])
-            shift_labels = labels[:, -(logits.shape[1] - 1) :]
-            if reset_mask is not None:
-                shift_labels = shift_labels.masked_fill(
-                    reset_mask.to(device=shift_labels.device, dtype=torch.bool)[:, -(logits.shape[1] - 1) :],
-                    -100,
-                )
-            loss = nn.functional.cross_entropy(shift_logits.float(), shift_labels.reshape(-1))
+            if shift_labels:
+                if logits.shape[1] < 2:
+                    raise ValueError("Computing loss requires logits_to_keep >= 2 or logits_to_keep=None")
+                shift_logits = logits[:, :-1].reshape(-1, logits.shape[-1])
+                target_labels = labels[:, -(logits.shape[1] - 1) :]
+                if reset_mask is not None:
+                    target_labels = target_labels.masked_fill(
+                        reset_mask.to(device=target_labels.device, dtype=torch.bool)[:, -(logits.shape[1] - 1) :],
+                        -100,
+                    )
+            else:
+                if logits.shape[1] < 1:
+                    raise ValueError("Computing loss requires logits_to_keep >= 1 or logits_to_keep=None")
+                if labels.shape[0] != logits.shape[0] or labels.shape[1] < logits.shape[1]:
+                    raise ValueError(
+                        f"Expected labels matching kept logit positions ({logits.shape[0]}, >= {logits.shape[1]}) "
+                        f"when shift_labels=False, got {tuple(labels.shape)}"
+                    )
+                shift_logits = logits.reshape(-1, logits.shape[-1])
+                target_labels = labels[:, -logits.shape[1] :]
+            flat_l = shift_logits.float()
+            flat_t = target_labels.reshape(-1)
+            valid_t = flat_t != -100
+            safe_t = flat_t.masked_fill(~valid_t, 0)
+            per_tok = nn.functional.cross_entropy(flat_l, safe_t, reduction="none") * valid_t.float()
+            loss = per_tok.sum() / valid_t.float().sum().clamp_min(1.0)
         cache = past_key_values if isinstance(past_key_values, RecurrentCache) else (
             RecurrentCache(next_states) if (use_cache and next_states is not None) else None
         )
@@ -892,8 +950,6 @@ class SHRFForCausalLM(nn.Module):
         if self.model.episodic_bridge is not None:
             return False
         for block in self.model.blocks:
-            if isinstance(block.mlp, SwiGLUMoE):
-                return False
             mem = block.mem
             if isinstance(mem, SHRFDeltaLayer):
                 if mem.cfg.r_key > 64 or mem.cfg.d_value > 128:
@@ -960,12 +1016,32 @@ class SHRFForCausalLM(nn.Module):
         attention_mask: Tensor | None = None,
         temperature: float = 0.0,
         top_k: int | None = None,
+        top_p: float | None = None,
+        repetition_penalty: float = 1.0,
         eos_token_id: int | Sequence[int] | None = None,
         fast: bool = True,
         use_cuda_graph: bool | None = None,
     ) -> Tensor:
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
+        if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1):
+            raise ValueError("top_k must be a positive integer")
+        if top_p is not None and (
+            isinstance(top_p, bool)
+            or not isinstance(top_p, (int, float))
+            or not math.isfinite(float(top_p))
+            or not (0.0 < float(top_p) <= 1.0)
+        ):
+            raise ValueError("top_p must be a finite float in (0, 1]")
+        if (
+            isinstance(repetition_penalty, bool)
+            or not isinstance(repetition_penalty, (int, float))
+            or not math.isfinite(float(repetition_penalty))
+            or float(repetition_penalty) <= 0.0
+        ):
+            raise ValueError("repetition_penalty must be finite and positive")
+        rep_pen = float(repetition_penalty)
+        eff_top_p = None if top_p is None else float(top_p)
         if eos_token_id is None:
             eos_set = {self.config.eos_token_id} if self.config.eos_token_id is not None else set()
         elif isinstance(eos_token_id, int):
@@ -974,6 +1050,8 @@ class SHRFForCausalLM(nn.Module):
             eos_set = {int(t) for t in eos_token_id}
 
         valid_mask = None if attention_mask is None else attention_mask.bool()
+        if valid_mask is not None and bool(valid_mask.all()):
+            valid_mask = None
         self._last_generate_used_cuda_graph = False
         can_graph = self._cuda_graph_eligible(input_ids, max_new_tokens, valid_mask, fast, use_cuda_graph)
 
@@ -990,24 +1068,82 @@ class SHRFForCausalLM(nn.Module):
                 if (self.config.pad_token_id is None or int(self.config.pad_token_id) >= self.config.vocab_size)
                 else int(self.config.pad_token_id)
             )
+            eff_temp = max(float(temperature), 1e-5) if temperature > 0.0 else 0.0
+            # For greedy B==1 CUDA-Graph decode, check EOS once per 16 tokens over the written
+            # slice (zero extra per-step CUDA kernels, bit-exact slicing at the first EOS token).
+            batch_b1_eos = bool(batch == 1 and eos_set and can_graph and eff_temp == 0.0)
+            eos_t_b1 = (
+                torch.tensor(sorted(eos_set), dtype=input_ids.dtype, device=input_ids.device)
+                if batch_b1_eos
+                else None
+            )
+            b1_eos_interval = 16
+            b1_eos_checked = 0
 
             runner: _CUDAGraphDecodeRunner | None = None
             graph_active = False
 
             for step_idx in range(max_new_tokens):
                 step_logits = logits[:, -1]
-                if temperature <= 0.0:
+                if rep_pen != 1.0:
+                    seen = out[:, : prompt_len + step_idx]
+                    scores = step_logits.float().clone()
+                    if valid_mask is None:
+                        gathered = scores.gather(1, seen)
+                        penalized = torch.where(gathered < 0, gathered * rep_pen, gathered / rep_pen)
+                        scores.scatter_(1, seen, penalized)
+                    else:
+                        if step_idx > 0:
+                            gen_valid = torch.ones((batch, step_idx), dtype=torch.bool, device=seen.device)
+                            seen_valid = torch.cat((valid_mask, gen_valid), dim=1)
+                        else:
+                            seen_valid = valid_mask
+                        vocab_n = scores.shape[1]
+                        seen_mask = torch.zeros((batch, vocab_n + 1), dtype=torch.bool, device=seen.device)
+                        safe_seen = torch.where(seen_valid, seen, vocab_n)
+                        seen_mask.scatter_(1, safe_seen, True)
+                        seen_mask = seen_mask[:, :vocab_n]
+                        scores = torch.where(
+                            seen_mask,
+                            torch.where(scores < 0, scores * rep_pen, scores / rep_pen),
+                            scores,
+                        )
+                    step_logits = scores
+                if eff_temp <= 0.0:
                     next_tok = step_logits.argmax(dim=-1, keepdim=True)
                 else:
-                    scaled = step_logits.float() / temperature
-                    if top_k is not None and 0 < top_k < scaled.shape[-1]:
+                    scaled = step_logits.float() / eff_temp
+                    if top_k is not None and top_k < scaled.shape[-1]:
                         vals, _ = torch.topk(scaled, top_k, dim=-1)
                         scaled = scaled.masked_fill(scaled < vals[:, -1:], -torch.inf)
-                    next_tok = torch.multinomial(scaled.softmax(dim=-1), num_samples=1)
+                    if eff_top_p is not None and eff_top_p < 1.0:
+                        sorted_logits, sorted_indices = torch.sort(scaled, dim=-1, descending=True)
+                        sorted_probs = sorted_logits.softmax(dim=-1)
+                        cum_probs = sorted_probs.cumsum(dim=-1)
+                        sorted_remove = (cum_probs - sorted_probs) > eff_top_p
+                        sorted_remove[:, 0] = False
+                        sorted_logits = sorted_logits.masked_fill(sorted_remove, -torch.inf)
+                        sampled_sorted = torch.multinomial(sorted_logits.softmax(dim=-1), num_samples=1)
+                        next_tok = sorted_indices.gather(-1, sampled_sorted)
+                    else:
+                        next_tok = torch.multinomial(scaled.softmax(dim=-1), num_samples=1)
                 if batch == 1:
                     out[:, prompt_len + step_idx] = next_tok[:, 0]
                     written += 1
-                    if eos_set and int(next_tok.item()) in eos_set:
+                    if batch_b1_eos:
+                        if (written - b1_eos_checked) >= b1_eos_interval or step_idx + 1 == max_new_tokens:
+                            assert eos_t_b1 is not None
+                            seg = out[0, prompt_len + b1_eos_checked : prompt_len + written]
+                            hit = (seg.unsqueeze(-1) == eos_t_b1).any()
+                            if bool(hit.item()):
+                                gen_slice = seg.tolist()
+                                for pos_i, tid in enumerate(gen_slice):
+                                    if tid in eos_set:
+                                        written = b1_eos_checked + pos_i + 1
+                                        break
+                                break
+                            b1_eos_checked = written
+                    elif eos_set and int(next_tok.item()) in eos_set:
                         break
                     if step_idx + 1 < max_new_tokens:
                         if can_graph and runner is None:
@@ -1030,6 +1166,7 @@ class SHRFForCausalLM(nn.Module):
                         hit = torch.zeros_like(finished)
                         for eid in eos_set:
                             hit = hit | (next_tok[:, 0] == eid)
+                        hit = hit & (~finished)
                         if bool(hit.any()):
                             finished = finished | hit
                             any_finished = True
@@ -1058,14 +1195,18 @@ class SHRFForCausalLM(nn.Module):
 
     def save_pretrained(self, save_directory: str | Path, *, use_safetensors: bool = True) -> Path:
         out = self.config.save_pretrained(save_directory)
-        state = self.model.state_dict()
-        # Avoid shared-storage safetensors error when embeddings are tied cleanly.
-        if self.model.tie_word_embeddings:
-            state = {k: v.contiguous() for k, v in state.items()}
+        state = _detach_unaliased_cpu_state(self.model.state_dict())
         if use_safetensors:
             save_safetensors_file(state, out / "model.safetensors")
             return out
-        torch.save(state, out / "pytorch_model.bin")
+        bin_path = out / "pytorch_model.bin"
+        tmp_path = out / f".pytorch_model.bin.{os.getpid()}.{uuid4().hex}.tmp"
+        try:
+            torch.save(state, tmp_path)
+            os.replace(tmp_path, bin_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         return out
 
     def export_gguf(self, path: str | Path, *, quantize: str = "f32") -> Path:
@@ -1096,10 +1237,46 @@ class SHRFForCausalLM(nn.Module):
     ) -> SHRFForCausalLM:
         directory = Path(model_directory)
         config = SHRFUniversalConfig.from_pretrained(directory)
-        instance = cls(config, dtype=dtype)
         state = _load_state_dict(directory, map_location=map_location)
-        instance.model.load_state_dict(state, strict=True)
-        return instance.to(map_location)
+        embed_w = state.get("embed.weight")
+        inferred_dtype = dtype
+        if inferred_dtype is None and isinstance(embed_w, Tensor) and embed_w.is_floating_point():
+            inferred_dtype = embed_w.dtype
+        if isinstance(embed_w, Tensor):
+            target_device = embed_w.device
+        elif isinstance(map_location, (str, torch.device)):
+            target_device = torch.device(map_location)
+        else:
+            first_t = next((v for v in state.values() if isinstance(v, Tensor)), None)
+            target_device = first_t.device if first_t is not None else torch.device("cpu")
+        if dtype is not None:
+            for key in list(state.keys()):
+                val = state[key]
+                if isinstance(val, Tensor) and val.is_floating_point() and val.dtype != dtype:
+                    state[key] = val.to(dtype=dtype)
+        with torch.device("meta"):
+            instance = cls(config, dtype=inferred_dtype)
+        instance.model.load_state_dict(state, strict=True, assign=True)
+        for mod in instance.model.modules():
+            if isinstance(mod, RotaryEmbedding):
+                mod.reset_inv_freq(device=target_device)
+        return instance
+
+
+def _detach_unaliased_cpu_state(state: dict[str, Tensor]) -> dict[str, Tensor]:
+    """Detach and move state tensors to contiguous CPU storage, cloning any aliased storages."""
+    seen_storages: set[tuple[int, int]] = set()
+    clean: dict[str, Tensor] = {}
+    for k, v in state.items():
+        t = v.detach().cpu().contiguous()
+        if t.numel() > 0:
+            storage_key = (t.untyped_storage().data_ptr(), t.untyped_storage().nbytes())
+            if storage_key in seen_storages:
+                t = t.clone()
+            else:
+                seen_storages.add(storage_key)
+        clean[k] = t
+    return clean
 
 
 _SAFETENSORS_DTYPES = {
@@ -1120,47 +1297,53 @@ _TORCH_TO_SAFETENSORS = {v: k for k, v in _SAFETENSORS_DTYPES.items()}
 
 
 def save_safetensors_file(tensors: dict[str, Tensor], path: str | Path, metadata: dict[str, str] | None = None) -> Path:
-    """Write tensors to .safetensors using `safetensors` if available or pure-Python streaming."""
+    """Write tensors atomically to .safetensors using `safetensors` if available or pure-Python streaming."""
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    clean = _detach_unaliased_cpu_state(tensors)
+    tmp_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.{uuid4().hex}.tmp")
     try:
-        from safetensors.torch import save_file
+        try:
+            from safetensors.torch import save_file
 
-        clean = {k: v.detach().cpu().contiguous() for k, v in tensors.items()}
-        save_file(clean, str(out_path), metadata=metadata)
+            save_file(clean, str(tmp_path), metadata=metadata)
+            os.replace(tmp_path, out_path)
+            return out_path
+        except ImportError:
+            pass
+
+        header: dict[str, Any] = {}
+        if metadata:
+            header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
+        chunks: list[bytes] = []
+        offset = 0
+        for name, cpu_t in clean.items():
+            if cpu_t.dtype not in _TORCH_TO_SAFETENSORS:
+                raise ValueError(f"Unsupported safetensors dtype {cpu_t.dtype} for {name!r}")
+            raw_bytes = cpu_t.reshape(-1).view(torch.uint8).numpy().tobytes()
+            end = offset + len(raw_bytes)
+            header[name] = {
+                "dtype": _TORCH_TO_SAFETENSORS[cpu_t.dtype],
+                "shape": list(cpu_t.shape),
+                "data_offsets": [offset, end],
+            }
+            chunks.append(raw_bytes)
+            offset = end
+
+        hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        pad = (8 - (len(hdr_bytes) % 8)) % 8
+        if pad:
+            hdr_bytes += b" " * pad
+        with open(tmp_path, "wb") as handle:
+            handle.write(struct.pack("<Q", len(hdr_bytes)))
+            handle.write(hdr_bytes)
+            for chunk in chunks:
+                handle.write(chunk)
+        os.replace(tmp_path, out_path)
         return out_path
-    except ImportError:
-        pass
-
-    header: dict[str, Any] = {}
-    if metadata:
-        header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
-    chunks: list[bytes] = []
-    offset = 0
-    for name, tensor in tensors.items():
-        if tensor.dtype not in _TORCH_TO_SAFETENSORS:
-            raise ValueError(f"Unsupported safetensors dtype {tensor.dtype} for {name!r}")
-        cpu_t = tensor.detach().cpu().contiguous()
-        raw_bytes = cpu_t.reshape(-1).view(torch.uint8).numpy().tobytes()
-        end = offset + len(raw_bytes)
-        header[name] = {
-            "dtype": _TORCH_TO_SAFETENSORS[tensor.dtype],
-            "shape": list(cpu_t.shape),
-            "data_offsets": [offset, end],
-        }
-        chunks.append(raw_bytes)
-        offset = end
-
-    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    pad = (8 - (len(hdr_bytes) % 8)) % 8
-    if pad:
-        hdr_bytes += b" " * pad
-    with open(out_path, "wb") as handle:
-        handle.write(struct.pack("<Q", len(hdr_bytes)))
-        handle.write(hdr_bytes)
-        for chunk in chunks:
-            handle.write(chunk)
-    return out_path
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def load_safetensors_file(path: str | Path, *, device: str | torch.device = "cpu") -> dict[str, Tensor]:
@@ -1174,16 +1357,57 @@ def load_safetensors_file(path: str | Path, *, device: str | torch.device = "cpu
     target_device = torch.device(device)
     tensors: dict[str, Tensor] = {}
     with open(path, "rb") as handle:
+        file_size = os.fstat(handle.fileno()).st_size
+        if file_size < 8:
+            raise ValueError(f"Invalid safetensors file {path!r}: truncated header length")
         header_size = struct.unpack("<Q", handle.read(8))[0]
+        if header_size == 0 or 8 + header_size > file_size:
+            raise ValueError(
+                f"Invalid safetensors header size {header_size} for file of {file_size} bytes ({path!r})"
+            )
         header = json.loads(handle.read(header_size).decode("utf-8"))
+        if not isinstance(header, dict):
+            raise ValueError(f"Invalid safetensors header in {path!r}: expected JSON object")
         data_offset = 8 + header_size
         for name, meta in header.items():
             if name == "__metadata__":
                 continue
-            dtype = _SAFETENSORS_DTYPES[meta["dtype"]]
-            start, end = meta["data_offsets"]
-            shape = tuple(meta["shape"])
+            if not isinstance(meta, dict):
+                raise ValueError(f"Invalid safetensors entry for tensor {name!r} in {path!r}")
+            dtype_key = meta.get("dtype")
+            if dtype_key not in _SAFETENSORS_DTYPES:
+                raise ValueError(f"Unsupported safetensors dtype {dtype_key!r} for tensor {name!r}")
+            dtype = _SAFETENSORS_DTYPES[dtype_key]
+            offsets = meta.get("data_offsets")
+            if (
+                not isinstance(offsets, (list, tuple))
+                or len(offsets) != 2
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in offsets)
+            ):
+                raise ValueError(f"Invalid safetensors data_offsets {offsets!r} for tensor {name!r}")
+            start, end = offsets
+            raw_shape = meta.get("shape")
+            if (
+                not isinstance(raw_shape, (list, tuple))
+                or any(isinstance(d, bool) or not isinstance(d, int) or d < 0 for d in raw_shape)
+            ):
+                raise ValueError(f"Invalid safetensors shape {raw_shape!r} for tensor {name!r}")
+            shape = tuple(raw_shape)
+            if not (0 <= start <= end):
+                raise ValueError(
+                    f"Invalid safetensors data_offsets [{start}, {end}] for tensor {name!r} in {path!r}"
+                )
+            if data_offset + end > file_size:
+                raise ValueError(
+                    f"Safetensors data_offsets [{start}, {end}] exceed file size {file_size} for tensor {name!r}"
+                )
+            expected_nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
             nbytes = end - start
+            if nbytes != expected_nbytes:
+                raise ValueError(
+                    f"Safetensors byte length mismatch for tensor {name!r}: "
+                    f"offsets span {nbytes} bytes, expected {expected_nbytes} for shape {shape} and dtype {dtype}"
+                )
             if nbytes == 0:
                 t = torch.empty(shape, dtype=dtype)
             else:
@@ -1203,9 +1427,12 @@ def load_safetensors_file(path: str | Path, *, device: str | torch.device = "cpu
 
 
 def _load_torch_weights(path: Path, *, map_location="cpu") -> dict[str, Tensor]:
-    try:
-        loaded = torch.load(path, map_location=map_location, weights_only=True, mmap=True)
-    except (TypeError, RuntimeError):
+    if os.name != "nt":
+        try:
+            loaded = torch.load(path, map_location=map_location, weights_only=True, mmap=True)
+        except (TypeError, RuntimeError):
+            loaded = torch.load(path, map_location=map_location, weights_only=True)
+    else:
         loaded = torch.load(path, map_location=map_location, weights_only=True)
     if isinstance(loaded, dict) and "model" in loaded and isinstance(loaded["model"], dict):
         return loaded["model"]

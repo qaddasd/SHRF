@@ -40,7 +40,7 @@ def corpus_digest(path):
         for shard in sorted(p for p in path.rglob("*") if p.is_file()):
             rel = shard.relative_to(path).as_posix().encode("utf-8")
             stat = shard.stat()
-            digest.update(rel + f":{stat.st_size}:{stat.st_mtime_ns}\n".encode("utf-8"))
+            digest.update(rel + f":{stat.st_size}\n".encode("utf-8"))
         return digest.hexdigest()
     with path.open("rb") as stream:
         for block in iter(lambda: stream.read(1024 * 1024), b""):
@@ -248,19 +248,17 @@ def batch_loss(model, rows, device, amp, *, training, dtype=torch.float16):
                 pixels=pixels, return_hidden=True, **extra_kwargs,
             )
             normed = base_model.final(hidden)
-        else:
-            logits, _, aux = model(
-                ids, valid_mask=valid_arg, checkpoint_blocks=training, pixels=pixels, **extra_kwargs,
-            )
-    if use_chunked:
-        out_w = base_model._output_weight()
-        if training:
-            # Return the unnormalized weighted sum so accumulation can share one denominator.
-            return chunked_cross_entropy(
-                normed, out_w, labels, ignore_index=IGNORE, token_weights=weights, reduction="sum",
-            ), aux
-        total_nll = chunked_cross_entropy(normed, out_w, labels, ignore_index=IGNORE, reduction="sum")
-        return float(total_nll.item()), int(labels.ne(IGNORE).sum().item())
+            out_w = base_model._output_weight()
+            if training:
+                # Return the unnormalized weighted sum so accumulation can share one denominator.
+                return chunked_cross_entropy(
+                    normed, out_w, labels, ignore_index=IGNORE, token_weights=weights, reduction="sum",
+                ), aux
+            total_nll = chunked_cross_entropy(normed, out_w, labels, ignore_index=IGNORE, reduction="sum")
+            return float(total_nll.item()), int(labels.ne(IGNORE).sum().item())
+        logits, _, aux = model(
+            ids, valid_mask=valid_arg, checkpoint_blocks=training, pixels=pixels, **extra_kwargs,
+        )
     nll = F.cross_entropy(logits.float().flatten(0, 1), labels.flatten(),
                           ignore_index=IGNORE, reduction="none")
     if training:
@@ -291,7 +289,19 @@ def backward_microbatches(model, batches, device, amp, scaler, weight_sum, dtype
             scaler.scale(loss).backward()
         numerators.append(numerator.detach())
         auxiliary.append(aux.detach())
-    total_loss = torch.stack(numerators).sum().item() / max(denom, 1e-8) + torch.stack(auxiliary).mean().item()
+    local_num = torch.stack(numerators).sum().to(torch.float64)
+    local_aux = torch.stack(auxiliary).mean().to(torch.float64)
+    if distributed and torch.distributed.is_initialized():
+        stats_t = torch.stack((
+            local_num,
+            local_aux,
+            torch.tensor(float(weight_sum), device=device, dtype=torch.float64),
+        ))
+        torch.distributed.all_reduce(stats_t, op=torch.distributed.ReduceOp.SUM)
+        world = torch.distributed.get_world_size()
+        total_loss = float(stats_t[0].item()) / max(float(stats_t[2].item()), 1e-8) + float(stats_t[1].item()) / world
+    else:
+        total_loss = float(local_num.item()) / max(denom, 1e-8) + float(local_aux.item())
     if not scaler_enabled and not math.isfinite(total_loss):
         raise FloatingPointError("Training loss is non-finite")
     return total_loss
@@ -803,7 +813,7 @@ def _train_loaded(args, corpus, stream_ds, rank, local_rank, world_size, distrib
         )
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(
-        optimizer_param_groups(raw_model, 0.1), lr=args.lr, fused=device.type == "cuda",
+        optimizer_param_groups(raw_model, 0.1), lr=args.lr, betas=(0.9, 0.95), fused=device.type == "cuda",
     )
     scaler = torch.amp.GradScaler(device.type, enabled=amp and not args.bf16, init_scale=1024.)
     scheduler = make_scheduler(args, optimizer)
@@ -952,57 +962,80 @@ def _train_loaded(args, corpus, stream_ds, rank, local_rank, world_size, distrib
     with fast_mode(True):
         for step in range(first_step, args.steps+1):
             model.train()
-            while True:
+            optimizer.zero_grad(set_to_none=True)
+            batch_counts, batch_tokens, batch_unique = Counter(), Counter(), set()
+            batches, batch_weight = [], 0.
+            for accumulation in range(args.accumulate):
+                if isinstance(stream_ds, BinaryMmapCorpus):
+                    p_ids, p_labels, p_reset = stream_ds.next_batch(args.microbatch)
+                    batches.append(_PackedBatch(p_ids, p_labels, p_reset))
+                    n_sup = int((p_labels != IGNORE).sum().item())
+                    batch_weight += n_sup
+                    batch_tokens["input"] += int(p_ids.numel())
+                    batch_tokens["supervised"] += n_sup
+                    batch_counts["binary"] += int(p_ids.shape[0])
+                    continue
+                if stream_ds is not None:
+                    drawn, rows = stream_ds.next_rows(args.microbatch)
+                    indices = ()
+                else:
+                    # Keep a batch homogeneous so text examples have no dummy image prefix.
+                    vision_source = rng.choices(sources, weights, k=1)[0] if args.vision else None
+                    if args.smoke and args.vision:
+                        vision_source = "chartqa" if accumulation % 2 == 0 else smoke_text
+                    drawn = ([vision_source]*args.microbatch if vision_source
+                             else rng.choices(sources, weights, k=args.microbatch))
+                    indices = [rng.choice(smoke_charts) if source == "chartqa" and smoke_charts
+                               else rng.randrange(len(corpus["train"][source])) for source in drawn]
+                    rows = [corpus["train"][source][index] for source, index in zip(drawn, indices, strict=True)]
+                batches.append(rows)
+                batch_weight += sum(sum(row[2]) for row in rows)
+                if indices:
+                    batch_unique.update(zip(drawn, indices, strict=True))
+                batch_tokens["input"] += sum(len(row[0]) for row in rows)
+                batch_tokens["supervised"] += sum(sum(label != IGNORE for label in row[1]) for row in rows)
+                batch_tokens["image_prefix"] += 64 * sum(len(row) == 4 for row in rows)
+                batch_counts.update(drawn)
+            loss = backward_microbatches(model, batches, device, amp, scaler, batch_weight,
+                                         autocast_dtype, distributed=distributed)
+            scaler_enabled = scaler.is_enabled()
+            previous_scale = scaler.get_scale()
+            scaler.unscale_(optimizer)
+            grad_norm = torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=not scaler_enabled)
+            overflow = False
+            if scaler_enabled:
+                local_overflow = (not math.isfinite(loss)) or (not bool(torch.isfinite(grad_norm).item()))
+                if distributed and torch.distributed.is_initialized():
+                    ov_t = torch.tensor([1 if local_overflow else 0], device=device, dtype=torch.int32)
+                    torch.distributed.all_reduce(ov_t, op=torch.distributed.ReduceOp.MAX)
+                    overflow = bool(ov_t.item() > 0)
+                else:
+                    overflow = local_overflow
+            if overflow:
+                # Synchronized AMP overflow: cleanly skip optimizer & scheduler step without
+                # silently discarding data or desynchronizing DDP ranks.
+                scaler.update(float(previous_scale * scaler.get_backoff_factor()))
                 optimizer.zero_grad(set_to_none=True)
-                batch_counts, batch_tokens, batch_unique = Counter(), Counter(), set()
-                batches, batch_weight = [], 0.
-                for accumulation in range(args.accumulate):
-                    if isinstance(stream_ds, BinaryMmapCorpus):
-                        p_ids, p_labels, p_reset = stream_ds.next_batch(args.microbatch)
-                        batches.append(_PackedBatch(p_ids, p_labels, p_reset))
-                        n_sup = int((p_labels != IGNORE).sum().item())
-                        batch_weight += n_sup
-                        batch_tokens["input"] += int(p_ids.numel())
-                        batch_tokens["supervised"] += n_sup
-                        batch_counts["binary"] += int(p_ids.shape[0])
-                        continue
-                    if stream_ds is not None:
-                        drawn, rows = stream_ds.next_rows(args.microbatch)
-                        indices = ()
-                    else:
-                        # Keep a batch homogeneous so text examples have no dummy image prefix.
-                        vision_source = rng.choices(sources, weights, k=1)[0] if args.vision else None
-                        if args.smoke and args.vision:
-                            vision_source = "chartqa" if accumulation % 2 == 0 else smoke_text
-                        drawn = ([vision_source]*args.microbatch if vision_source
-                                 else rng.choices(sources, weights, k=args.microbatch))
-                        indices = [rng.choice(smoke_charts) if source == "chartqa" and smoke_charts
-                                   else rng.randrange(len(corpus["train"][source])) for source in drawn]
-                        rows = [corpus["train"][source][index] for source, index in zip(drawn, indices, strict=True)]
-                    batches.append(rows)
-                    batch_weight += sum(sum(row[2]) for row in rows)
-                    if indices:
-                        batch_unique.update(zip(drawn, indices, strict=True))
-                    batch_tokens["input"] += sum(len(row[0]) for row in rows)
-                    batch_tokens["supervised"] += sum(sum(label != IGNORE for label in row[1]) for row in rows)
-                    batch_tokens["image_prefix"] += 64 * sum(len(row) == 4 for row in rows)
-                    batch_counts.update(drawn)
-                loss = backward_microbatches(model, batches, device, amp, scaler, batch_weight,
-                                             autocast_dtype, distributed=distributed)
-                previous_scale = scaler.get_scale()
-                scaler.unscale_(optimizer)
-                torch.nn.utils.clip_grad_norm_(trainable, 1., error_if_nonfinite=not amp or args.bf16)
+                step_skipped = True
+            else:
                 scaler.step(optimizer)
                 scaler.update()
-                if scaler.get_scale() >= previous_scale:
-                    break
+                step_skipped = bool(scaler_enabled and scaler.get_scale() < previous_scale)
+            if step_skipped:
                 report["skipped_updates"] += 1
                 if is_main:
                     print(json.dumps({"event": "amp_overflow", "step": step, "scale": scaler.get_scale()}), flush=True)
                 if scaler.get_scale() < 1.:
                     raise FloatingPointError("AMP repeatedly overflowed. Retry with --fp32 or BF16")
-            if scheduler is not None:
+            elif scheduler is not None:
                 scheduler.step()
+            if distributed and torch.distributed.is_initialized():
+                tok_keys = ("input", "supervised", "image_prefix")
+                tok_vec = torch.tensor([batch_tokens[k] for k in tok_keys], device=device, dtype=torch.int64)
+                torch.distributed.all_reduce(tok_vec, op=torch.distributed.ReduceOp.SUM)
+                for k, val in zip(tok_keys, tok_vec.tolist(), strict=True):
+                    if val or k in batch_tokens:
+                        batch_tokens[k] = int(val)
             samples.update(batch_counts)
             tokens.update(batch_tokens)
             for source, index in batch_unique:
@@ -1104,7 +1137,8 @@ def main():
     training = commands.add_parser("train")
     training.add_argument("--corpus", type=Path, required=True)
     training.add_argument("--output", type=Path, required=True)
-    for name, default in (("steps", 120), ("microbatch", 1), ("accumulate", 2), ("seed", 42),
+    training.add_argument("--accumulate", "--grad-accum", dest="accumulate", type=int, default=2)
+    for name, default in (("steps", 120), ("microbatch", 1), ("seed", 42),
                           ("width", 1024), ("layers", 14), ("mlp-hidden", 2176), ("eval-examples", 4),
                           ("save-every", 40), ("log-every", 10), ("gsm-generation-examples", 0),
                           ("train-last-blocks", 0), ("threads", 2), ("parameter-budget", 500_000_000),

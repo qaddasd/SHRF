@@ -69,9 +69,12 @@ impl JsonVal {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 128;
+
 struct JsonParser<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -82,13 +85,26 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse(&mut self) -> Result<JsonVal, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth limit exceeded".into());
+        }
         self.skip_ws();
         if self.i >= self.b.len() {
             return Err("unexpected EOF".into());
         }
         match self.b[self.i] {
-            b'{' => self.parse_obj(),
-            b'[' => self.parse_arr(),
+            b'{' => {
+                self.depth += 1;
+                let res = self.parse_obj();
+                self.depth -= 1;
+                res
+            }
+            b'[' => {
+                self.depth += 1;
+                let res = self.parse_arr();
+                self.depth -= 1;
+                res
+            }
             b'"' => Ok(JsonVal::Str(self.parse_str()?)),
             b't' => {
                 self.expect_bytes(b"true")?;
@@ -257,7 +273,11 @@ impl<'a> JsonParser<'a> {
 }
 
 pub fn parse_json(text: &[u8]) -> Result<JsonVal, String> {
-    let mut p = JsonParser { b: text, i: 0 };
+    let mut p = JsonParser {
+        b: text,
+        i: 0,
+        depth: 0,
+    };
     p.parse()
 }
 
@@ -293,5 +313,13 @@ mod tests {
         assert_eq!(v.get("emoji").and_then(JsonVal::as_str), Some("😀"));
         assert_eq!(v.get("text").and_then(JsonVal::as_str), Some("a\nb\"c\\d"));
         assert_eq!(json_escape("hi\n\"x\""), "\"hi\\n\\\"x\\\"\"");
+    }
+
+    #[test]
+    fn json_rejects_excessive_nesting_without_stack_overflow() {
+        let mut deeply_nested = vec![b'['; 512];
+        deeply_nested.extend(vec![b']'; 512]);
+        let err = parse_json(&deeply_nested).unwrap_err();
+        assert!(err.contains("depth"));
     }
 }

@@ -20,6 +20,63 @@ from ._stream import (
     tensor_stamp,
 )
 
+try:
+    from torch.nn.attention.flex_attention import (
+        create_block_mask as _create_block_mask,
+        flex_attention as _flex_attention_eager,
+    )
+
+    _HAS_FLEX_ATTENTION = True
+except Exception:  # pragma: no cover - PyTorch < 2.5
+    _create_block_mask = None
+    _flex_attention_eager = None
+    _HAS_FLEX_ATTENTION = False
+
+try:
+    import triton as _triton  # noqa: F401
+
+    _HAS_TRITON = True
+except Exception:
+    _HAS_TRITON = False
+
+_FLEX_ATTN_COMPILED = None
+
+
+def _get_flex_attention():
+    global _FLEX_ATTN_COMPILED
+    if torch.compiler.is_compiling():
+        return _flex_attention_eager
+    if _FLEX_ATTN_COMPILED is None:
+        _FLEX_ATTN_COMPILED = torch.compile(_flex_attention_eager)
+    return _FLEX_ATTN_COMPILED
+
+
+def build_doc_block_mask(reset_mask: Tensor):
+    """Build a reusable FlexAttention BlockMask for packed causal documents on CUDA+Triton."""
+    if (
+        not _HAS_FLEX_ATTENTION
+        or not _HAS_TRITON
+        or not reset_mask.is_cuda
+        or reset_mask.ndim != 2
+        or reset_mask.shape[1] < 128
+    ):
+        return None
+    B, T = reset_mask.shape
+    doc_id = reset_mask.to(torch.long).cumsum(dim=1)
+
+    def _doc_causal(b, h, q_idx, kv_idx):
+        return (q_idx >= kv_idx) & (doc_id[b, q_idx] == doc_id[b, kv_idx])
+
+    return _create_block_mask(
+        _doc_causal,
+        B=B,
+        H=None,
+        Q_LEN=T,
+        KV_LEN=T,
+        device=reset_mask.device,
+        _compile=True,
+    )
+
 
 @dataclass
 class AttentionConfig:
@@ -120,25 +177,41 @@ class RotaryEmbedding(nn.Module):
         self.partial_factor = partial_factor
         if layout == "half_zerotail":
             rope_angles = int(partial_factor * head_dim) // 2
-            if rope_angles > 0:
-                freqs = 1.0 / (theta ** (torch.arange(0, 2 * rope_angles, 2, dtype=torch.float32) / head_dim))
-                inv_freq = torch.cat((freqs, torch.zeros(head_dim // 2 - rope_angles, dtype=torch.float32)))
-                self.rotary_dim = head_dim
-            else:
-                inv_freq = torch.empty(0, dtype=torch.float32)
-                self.rotary_dim = 0
+            self.rotary_dim = head_dim if rope_angles > 0 else 0
         else:
             raw_dim = int(head_dim * partial_factor)
             self.rotary_dim = raw_dim - (raw_dim % 2)
-            if self.rotary_dim > 0:
-                inv_freq = 1.0 / (theta ** (torch.arange(0, self.rotary_dim, 2, dtype=torch.float32) / self.rotary_dim))
-            else:
-                inv_freq = torch.empty(0, dtype=torch.float32)
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.register_buffer("inv_freq", self._build_inv_freq(), persistent=False)
         # Plain attributes (not registered buffers) so dynamic growth never invalidates decoder cache bindings.
         self._cos_cache: Tensor | None = None
         self._sin_cache: Tensor | None = None
         self._cache_len: int = 0
+
+    def _build_inv_freq(self, device: torch.device | str | None = None) -> Tensor:
+        if self.layout == "half_zerotail":
+            rope_angles = int(self.partial_factor * self.head_dim) // 2
+            if rope_angles > 0:
+                freqs = 1.0 / (
+                    self.theta
+                    ** (torch.arange(0, 2 * rope_angles, 2, device=device, dtype=torch.float32) / self.head_dim)
+                )
+                return torch.cat(
+                    (freqs, torch.zeros(self.head_dim // 2 - rope_angles, device=device, dtype=torch.float32))
+                )
+            return torch.empty(0, device=device, dtype=torch.float32)
+        if self.rotary_dim > 0:
+            return 1.0 / (
+                self.theta
+                ** (torch.arange(0, self.rotary_dim, 2, device=device, dtype=torch.float32) / self.rotary_dim)
+            )
+        return torch.empty(0, device=device, dtype=torch.float32)
+
+    def reset_inv_freq(self, device: torch.device | str | None = None) -> None:
+        """Materialize the non-persistent inv_freq buffer on `device` (e.g. after meta-device init)."""
+        self.inv_freq = self._build_inv_freq(device=device)
+        self._cos_cache = None
+        self._sin_cache = None
+        self._cache_len = 0
 
     def _ensure_cache(self, needed_len: int, device: torch.device) -> tuple[Tensor, Tensor]:
         if (
@@ -169,23 +242,49 @@ class RotaryEmbedding(nn.Module):
     def _cos_sin(self, positions: Tensor | None, q_len: int, device: torch.device,
                  offset: int | None) -> tuple[Tensor, Tensor]:
         tracing = torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
-        capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        compiling = torch.compiler.is_compiling()
+        capturing = (not compiling) and device.type == "cuda" and torch.cuda.is_current_stream_capturing()
         if capturing:
-            has_cache = (
-                self._cos_cache is not None
-                and self._sin_cache is not None
-                and self._cos_cache.device == device
-            )
+            if (
+                self._cos_cache is None
+                or self._sin_cache is None
+                or self._cache_len <= 0
+                or self._cos_cache.device != device
+            ):
+                raise RuntimeError(
+                    "RotaryEmbedding cache must be prewarmed on the target device via "
+                    "`prewarm_cache(max_len, device)` before CUDA Graph capture."
+                )
             if positions is not None:
-                if has_cache:
-                    pos_idx = positions if positions.dtype == torch.long else positions.to(dtype=torch.long)
-                    return self._cos_cache[pos_idx].unsqueeze(1), self._sin_cache[pos_idx].unsqueeze(1)
-            else:
-                if has_cache and offset is not None and offset >= 0 and offset + q_len <= self._cache_len:
-                    return (
-                        self._cos_cache[offset : offset + q_len].unsqueeze(0).unsqueeze(0),
-                        self._sin_cache[offset : offset + q_len].unsqueeze(0).unsqueeze(0),
-                    )
+                pos_idx = positions if positions.dtype == torch.long else positions.to(dtype=torch.long)
+                pos_idx = pos_idx.clamp(0, self._cache_len - 1)
+                return self._cos_cache[pos_idx].unsqueeze(1), self._sin_cache[pos_idx].unsqueeze(1)
+            start = 0 if offset is None else offset
+            if start < 0 or start + q_len > self._cache_len:
+                raise RuntimeError(
+                    f"RotaryEmbedding prewarmed cache length ({self._cache_len}) is smaller than "
+                    f"required span [{start}, {start + q_len}) during CUDA Graph capture; "
+                    f"call `prewarm_cache(max_len, device)` with a larger max_len."
+                )
+            return (
+                self._cos_cache[start : start + q_len].unsqueeze(0).unsqueeze(0),
+                self._sin_cache[start : start + q_len].unsqueeze(0).unsqueeze(0),
+            )
+        if compiling:
+            if (
+                positions is None
+                and offset is not None
+                and offset >= 0
+                and self._cos_cache is not None
+                and self._sin_cache is not None
+                and self._cache_len >= offset + q_len
+                and self._cos_cache.device == device
+            ):
+                return (
+                    self._cos_cache[offset : offset + q_len].unsqueeze(0).unsqueeze(0),
+                    self._sin_cache[offset : offset + q_len].unsqueeze(0).unsqueeze(0),
+                )
+            if positions is None:
                 start = 0 if offset is None else offset
                 positions = torch.arange(start, start + q_len, device=device, dtype=torch.long).unsqueeze(0)
             inv_freq = self.inv_freq if self.inv_freq.device == device else self.inv_freq.to(device)
@@ -279,7 +378,22 @@ class AttentionLayer(nn.Module):
             if self.gate_proj.bias is not None:
                 tensors.append(self.gate_proj.bias)
         versions = tuple(tensor_stamp(t) for t in tensors)
-        config = tuple(sorted(vars(self.cfg).items()))
+        c = self.cfg
+        config = (
+            c.d_model,
+            c.num_heads,
+            c.num_kv_heads,
+            c.head_dim,
+            c.window_size,
+            c.rope_theta,
+            c.partial_rotary_factor,
+            c.rope_layout,
+            c.qk_norm,
+            c.head_gate,
+            c.bias,
+            c.norm_eps,
+            c.strict_checks,
+        )
         return config, versions
 
     def _bind_state(self, state: AttentionState):
@@ -311,7 +425,8 @@ class AttentionLayer(nn.Module):
         state = AttentionState(k_cache=k_cache, v_cache=v_cache, count=count)
         state._has_left_pad = False
         state._uniform_pos = 0
-        self._bind_state(state)
+        if not torch.compiler.is_compiling():
+            self._bind_state(state)
         return state
 
     def _rms_head(self, x: Tensor, weight: Tensor | None) -> Tensor:
@@ -326,9 +441,26 @@ class AttentionLayer(nn.Module):
         q_dim = c.num_heads * c.head_dim
         kv_dim = c.num_kv_heads * c.head_dim
         if (
+            x.is_cuda
+            and x.shape[1] > 1
+            and self.q_proj.weight.dtype == torch.float32
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.float16
+        ):
+            from ._cuda_ops import cuda_fp16_gemm_faster
+
+            if not cuda_fp16_gemm_faster(x.device):
+                with torch.autocast(device_type="cuda", enabled=False):
+                    xf = x.float()
+                    q = self.q_proj(xf).unflatten(-1, (c.num_heads, c.head_dim)).transpose(1, 2)
+                    k = self.k_proj(xf).unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2)
+                    v = self.v_proj(xf).unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2)
+                    return q, k, v
+        if (
             not torch.is_grad_enabled()
             and not torch.jit.is_tracing()
             and not torch.onnx.is_in_onnx_export()
+            and not torch.compiler.is_compiling()
         ):
             weights = (self.q_proj.weight, self.k_proj.weight, self.v_proj.weight)
             biases = (self.q_proj.bias, self.k_proj.bias, self.v_proj.bias)
@@ -457,7 +589,7 @@ class AttentionLayer(nn.Module):
         past_len = state.k_cache.shape[2]
         left_padded = getattr(state, "_has_left_pad", True) and past_len > 0
         tracing = torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
-        capturing = x.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        capturing = (not torch.compiler.is_compiling()) and x.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
         u_pos = getattr(state, "_uniform_pos", None)
         if (
             not tracing
@@ -556,9 +688,10 @@ class AttentionLayer(nn.Module):
             attn = self._sdpa(q, k_all, v_all, groups, attn_mask=None, is_causal=True)
         elif (
             T == 1
+            and not tracing
             and valid_batch is None
             and not left_padded
-            and (c.window_size is None or (not tracing and total_len <= c.window_size))
+            and (c.window_size is None or total_len <= c.window_size)
         ):
             attn = self._sdpa(q, k_all, v_all, groups, attn_mask=None, is_causal=False)
         elif c.window_size == 1 and valid_batch is None:
@@ -603,9 +736,32 @@ class AttentionLayer(nn.Module):
                     diag = (k_pos == q_pos).view(1, T, total_len) & (~valid_batch.view(B, 1, 1))
                     allowed = allowed | diag
             attn = self._sdpa(q, k_all, v_all, groups, attn_mask=allowed.unsqueeze(1))
-        if self.gate_proj is not None:
-            attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
-        out = self.o_proj(attn.transpose(1, 2).flatten(-2))
+        attn_flat = attn.transpose(1, 2).flatten(-2)
+        if (
+            x.is_cuda
+            and x.shape[1] > 1
+            and self.o_proj.weight.dtype == torch.float32
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.float16
+        ):
+            from ._cuda_ops import cuda_fp16_gemm_faster
+
+            if not cuda_fp16_gemm_faster(x.device):
+                with torch.autocast(device_type="cuda", enabled=False):
+                    if self.gate_proj is not None:
+                        attn = attn * self.gate_proj(x.float()).sigmoid().transpose(1, 2).unsqueeze(-1)
+                        attn_flat = attn.transpose(1, 2).flatten(-2)
+                    out = self.o_proj(attn_flat.float())
+            else:
+                if self.gate_proj is not None:
+                    attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
+                    attn_flat = attn.transpose(1, 2).flatten(-2)
+                out = self.o_proj(attn_flat)
+        else:
+            if self.gate_proj is not None:
+                attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
+                attn_flat = attn.transpose(1, 2).flatten(-2)
+            out = self.o_proj(attn_flat)
 
         if used_static_buf:
             if c.window_size is not None:
@@ -670,7 +826,7 @@ class AttentionLayer(nn.Module):
 
     def forward(self, x: Tensor, state: AttentionState | None = None,
                 return_aux: bool = False, *, write_weight=None, valid_mask=None,
-                reset_mask: Tensor | None = None):
+                reset_mask: Tensor | None = None, flex_block_mask=None):
         del write_weight
         if x.ndim != 3 or x.shape[-1] != self.cfg.d_model:
             raise ValueError("Expected x with shape [batch, time, d_model]")
@@ -722,7 +878,11 @@ class AttentionLayer(nn.Module):
                 if getattr(state, "_owner", None) is None:
                     self._bind_state(state)
             if reset_mask is not None:
-                outputs.append(self._reset_forward(x, state, reset_mask, valid_mask))
+                outputs.append(
+                    self._reset_forward(
+                        x, state, reset_mask, valid_mask, flex_block_mask=flex_block_mask,
+                    )
+                )
             elif valid_mask is not None and c.window_size is None:
                 # For full GQA with heterogeneous row lengths, run row-masked causal attention so unused tail
                 # tokens never enter another row's attended positions, and advance count strictly per row.
@@ -752,6 +912,8 @@ class AttentionLayer(nn.Module):
         state: AttentionState,
         reset_mask: Tensor,
         valid_mask: Tensor | None,
+        *,
+        flex_block_mask=None,
     ) -> Tensor:
         """Document-isolated causal GQA/SWA with per-document RoPE positions and KV cache resets."""
         c = self.cfg
@@ -797,9 +959,23 @@ class AttentionLayer(nn.Module):
         total_len = k_all.shape[2]
         groups = c.num_heads // c.num_kv_heads
         tracing = torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
-        capturing = x.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        capturing = (not torch.compiler.is_compiling()) and x.device.type == "cuda" and torch.cuda.is_current_stream_capturing()
 
-        if T > 1 and not tracing and T * total_len > 2_000_000:
+        if (
+            flex_block_mask is not None
+            and _HAS_FLEX_ATTENTION
+            and past_len == 0
+            and valid_mask is None
+            and c.window_size is None
+            and q.is_cuda
+            and q.dtype in (torch.bfloat16, torch.float16)
+            and q.shape[-1] in (16, 32, 64, 128, 256)
+            and not tracing
+        ):
+            attn = _get_flex_attention()(
+                q, k_all, v_all, block_mask=flex_block_mask, enable_gqa=(groups > 1),
+            )
+        elif T > 1 and not tracing and T * total_len > 2_000_000:
             q_chunk = 1024
             attn_chunks: list[Tensor] = []
             for start in range(0, T, q_chunk):
@@ -839,15 +1015,43 @@ class AttentionLayer(nn.Module):
                 mask = mask | diag
             attn = self._sdpa(q, k_all, v_all, groups, attn_mask=mask.unsqueeze(1))
 
-        if self.gate_proj is not None:
-            attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
-        out = self.o_proj(attn.transpose(1, 2).flatten(-2))
+        attn_flat = attn.transpose(1, 2).flatten(-2)
+        if (
+            x.is_cuda
+            and x.shape[1] > 1
+            and self.o_proj.weight.dtype == torch.float32
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.float16
+        ):
+            from ._cuda_ops import cuda_fp16_gemm_faster
+
+            if not cuda_fp16_gemm_faster(x.device):
+                with torch.autocast(device_type="cuda", enabled=False):
+                    if self.gate_proj is not None:
+                        attn = attn * self.gate_proj(x.float()).sigmoid().transpose(1, 2).unsqueeze(-1)
+                        attn_flat = attn.transpose(1, 2).flatten(-2)
+                    out = self.o_proj(attn_flat.float())
+            else:
+                if self.gate_proj is not None:
+                    attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
+                    attn_flat = attn.transpose(1, 2).flatten(-2)
+                out = self.o_proj(attn_flat)
+        else:
+            if self.gate_proj is not None:
+                attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
+                attn_flat = attn.transpose(1, 2).flatten(-2)
+            out = self.o_proj(attn_flat)
         if valid_mask is not None:
             out = out.masked_fill(~valid_mask.unsqueeze(-1), 0.0)
 
         cap = max(0, c.window_size - 1) if c.window_size is not None else total_len
         if valid_mask is None:
-            if not tracing and not capturing and not (is_fast_mode() and torch.is_grad_enabled()):
+            if (
+                not tracing
+                and not capturing
+                and not torch.compiler.is_compiling()
+                and not (is_fast_mode() and torch.is_grad_enabled())
+            ):
                 min_cnt, max_cnt = (int(v) for v in torch.stack((new_count.min(), new_count.max())).tolist())
                 keep = min(cap, max_cnt)
                 next_k = k_all[:, :, -keep:] if keep > 0 else k_all[:, :, :0]
@@ -932,9 +1136,32 @@ class AttentionLayer(nn.Module):
         mask = ((causal & key_valid) | diag_fallback).unsqueeze(1)  # [B, 1, T, total_len]
 
         attn = self._sdpa(q, k_all, v_all, groups, attn_mask=mask)
-        if self.gate_proj is not None:
-            attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
-        out = self.o_proj(attn.transpose(1, 2).flatten(-2))
+        attn_flat = attn.transpose(1, 2).flatten(-2)
+        if (
+            x.is_cuda
+            and x.shape[1] > 1
+            and self.o_proj.weight.dtype == torch.float32
+            and torch.is_autocast_enabled("cuda")
+            and torch.get_autocast_dtype("cuda") == torch.float16
+        ):
+            from ._cuda_ops import cuda_fp16_gemm_faster
+
+            if not cuda_fp16_gemm_faster(x.device):
+                with torch.autocast(device_type="cuda", enabled=False):
+                    if self.gate_proj is not None:
+                        attn = attn * self.gate_proj(x.float()).sigmoid().transpose(1, 2).unsqueeze(-1)
+                        attn_flat = attn.transpose(1, 2).flatten(-2)
+                    out = self.o_proj(attn_flat.float())
+            else:
+                if self.gate_proj is not None:
+                    attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
+                    attn_flat = attn.transpose(1, 2).flatten(-2)
+                out = self.o_proj(attn_flat)
+        else:
+            if self.gate_proj is not None:
+                attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
+                attn_flat = attn.transpose(1, 2).flatten(-2)
+            out = self.o_proj(attn_flat)
         out = out.masked_fill(~valid_mask.unsqueeze(-1), 0.0)
 
         # Compact left-padded KV cache: keep valid tokens right-aligned in [max_len - new_count : max_len]
@@ -1014,7 +1241,17 @@ class LocalLayer(nn.Module):
         for m in mods:
             if m.bias is not None:
                 tensors.append(m.bias)
-        return tuple(sorted(vars(self.cfg).items())), tuple(tensor_stamp(t) for t in tensors)
+        c = self.cfg
+        config = (
+            c.d_model,
+            c.lags,
+            c.rank,
+            c.gated,
+            c.include_current,
+            c.bias,
+            c.strict_checks,
+        )
+        return config, tuple(tensor_stamp(t) for t in tensors)
 
     def _bind_state(self, state: LocalState):
         state._owner = self._stream_owner
@@ -1041,7 +1278,8 @@ class LocalLayer(nn.Module):
         history = torch.zeros((batch, self.history_len, self.width), device=device, dtype=dtype)
         count = torch.zeros(batch, device=device, dtype=torch.long)
         state = LocalState(history=history, count=count)
-        self._bind_state(state)
+        if not torch.compiler.is_compiling():
+            self._bind_state(state)
         return state
 
     def forward(self, x: Tensor, state: LocalState | None = None,

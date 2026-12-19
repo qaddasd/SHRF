@@ -442,8 +442,8 @@ def generate_multi_niah_batch(
     query_block_len = 9  # [QUERY, K0, K1, K2, SEP0, SEP1, V0, V1, V2]
     total_query_tokens = n_queries * query_block_len
     haystack_len = (ctx_len + 1) - total_query_tokens
-    n_blocks = haystack_len // needle_len
-    if n_blocks < n_needles:
+    slack = haystack_len - n_needles * needle_len
+    if slack < 0:
         raise ValueError(f"ctx_len={ctx_len} too short to embed {n_needles} needles with {n_queries} queries")
 
     pool = _get_niah_key_pool(split)
@@ -468,10 +468,13 @@ def generate_multi_niah_batch(
     sep = torch.tensor([NIAH_SEP0, NIAH_SEP1], dtype=torch.long).view(1, 1, 2).expand(batch_size, n_needles, 2)
     needles = torch.cat((keys, sep, vals), dim=-1)  # [B, 3, 8]
 
-    block_order = torch.rand(batch_size, n_blocks, generator=rng).argsort(dim=-1)[:, :n_needles]
-    max_jitter = max(0, haystack_len - n_blocks * needle_len)
-    jitter = torch.randint(0, max_jitter + 1, (batch_size, 1), generator=rng) if max_jitter > 0 else 0
-    starts = block_order * needle_len + jitter  # [B, 3]
+    # Uniform non-overlapping needle placement across all [0, haystack_len - needle_len]
+    # positions (stars-and-bars bijection) with no stride-8 grid alignment artifact.
+    gaps = torch.randint(0, slack + 1, (batch_size, n_needles), generator=rng, dtype=torch.long)
+    gaps_sorted = gaps.sort(dim=-1).values
+    ordered_starts = gaps_sorted + torch.arange(n_needles, dtype=torch.long).unsqueeze(0) * needle_len
+    slot_perm = torch.rand(batch_size, n_needles, generator=rng).argsort(dim=-1)
+    starts = ordered_starts.gather(1, slot_perm)  # [B, n_needles]
     offsets = torch.arange(needle_len, dtype=torch.long).view(1, 1, needle_len)
     scatter_pos = (starts.unsqueeze(-1) + offsets).reshape(batch_size, n_needles * needle_len)
     hay.scatter_(1, scatter_pos, needles.reshape(batch_size, n_needles * needle_len))
@@ -791,7 +794,7 @@ def measure_router_entropy(
     hooks = []
 
     def _make_hook(layer_name: str, layer: SHRFDeltaLayer):
-        def _pre_hook(_mod: nn.Module, args: tuple[Any, ...]) -> None:
+        def _fwd_hook(_mod: nn.Module, args: tuple[Any, ...], output: Any) -> None:
             x: Tensor = args[0]
             c = layer.cfg
             ah, r = c.assoc_heads, c.r_key
@@ -810,12 +813,11 @@ def measure_router_entropy(
                 ak_w = ak
                 write_valid = torch.ones((B, T), device=x.device, dtype=torch.float32)
 
+            out_state = output[1] if isinstance(output, tuple) and len(output) > 1 else None
             state_arg = args[1] if len(args) > 1 else None
-            route_salt = getattr(state_arg, "route_salt", None) if state_arg is not None else None
-            if route_salt is None and (
-                getattr(c, "randomized_routing", False) or getattr(c, "dual_hash_routing", False)
-            ):
-                route_salt = torch.randint(-(1 << 62), (1 << 62) - 1, (B,), device=x.device, dtype=torch.int64)
+            route_salt = getattr(out_state, "route_salt", None)
+            if route_salt is None and state_arg is not None:
+                route_salt = getattr(state_arg, "route_salt", None)
 
             _, r_read = _layer_route_probs(layer, aq, route_salt=route_salt)    # [B, T, ah, J]
             _, r_write = _layer_route_probs(layer, ak_w, route_salt=route_salt)  # [B, T, ah, J]
@@ -830,7 +832,7 @@ def measure_router_entropy(
             st["read_n"] += read_n
             st["write_n"] += write_n
 
-        return _pre_hook
+        return _fwd_hook
 
     was_training = model.training
     model.eval()
@@ -844,7 +846,7 @@ def measure_router_entropy(
                 "assoc_slots": layer.cfg.assoc_slots,
                 "assoc_heads": layer.cfg.assoc_heads,
             }
-            hooks.append(layer.register_forward_pre_hook(_make_hook(name, layer)))
+            hooks.append(layer.register_forward_hook(_make_hook(name, layer)))
 
         with fast_mode(True):
             for batch in input_batches:
@@ -953,27 +955,44 @@ def _train_step(
     scaler: torch.amp.GradScaler | None,
     use_amp: bool,
     vocab_size: int,
+    reset_mask: Tensor | None = None,
 ) -> float:
     opt.zero_grad(set_to_none=True)
     seq_len = input_ids.shape[1]
     amp_ctx = torch.amp.autocast("cuda", dtype=torch.float16) if use_amp else torch.amp.autocast("cpu", enabled=False)
+    fwd_kwargs: dict[str, Any] = {"logits_to_keep": seq_len}
+    if reset_mask is not None:
+        fwd_kwargs["reset_mask"] = reset_mask
     with amp_ctx:
-        out = model(input_ids, logits_to_keep=seq_len)
+        out = model(input_ids, **fwd_kwargs)
         logits = out.logits
         ce = F.cross_entropy(logits.reshape(-1, vocab_size).float(), targets.reshape(-1), ignore_index=-100)
         aux = out.aux_loss if out.aux_loss is not None else logits.new_zeros(())
         loss = ce + aux
-    if scaler is not None:
+    if not bool(torch.isfinite(loss).item()):
+        opt.zero_grad(set_to_none=True)
+        return float("nan")
+    if scaler is not None and scaler.is_enabled():
+        prev_scale = scaler.get_scale()
         scaler.scale(loss).backward()
         scaler.unscale_(opt)
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        if not bool(torch.isfinite(grad_norm).item()):
+            scaler.update(float(prev_scale * scaler.get_backoff_factor()))
+            opt.zero_grad(set_to_none=True)
+            return float(ce.detach().item())
         scaler.step(opt)
         scaler.update()
+        if scaler.get_scale() >= prev_scale:
+            sched.step()
     else:
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        opt.step()
-    sched.step()
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        if bool(torch.isfinite(grad_norm).item()):
+            opt.step()
+            sched.step()
+        else:
+            opt.zero_grad(set_to_none=True)
     return float(ce.detach().item())
 
 
@@ -1215,6 +1234,15 @@ def run_multi_niah(
     return results
 
 
+def _code_lm_reset_and_mask(inp: Tensor, tgt: Tensor) -> tuple[Tensor, Tensor]:
+    """Build packed-file ``reset_mask`` and mask cross-file post-EOS targets to ``-100``."""
+    reset_mask = torch.zeros_like(inp, dtype=torch.bool)
+    if inp.shape[1] > 1:
+        reset_mask[:, 1:] = inp[:, :-1] == CODE_EOS
+    masked_tgt = tgt.masked_fill(inp == CODE_EOS, -100)
+    return reset_mask, masked_tgt
+
+
 def run_code_lm(
     archs: Sequence[str],
     *,
@@ -1278,9 +1306,10 @@ def run_code_lm(
                     _sync(device)
                     t_steady = time.perf_counter()
                 inp, tgt = corpus.sample_train_batch(batch_size, seq_len, train_rng, device)
+                reset_mask, masked_tgt = _code_lm_reset_and_mask(inp, tgt)
                 last_loss = _train_step(
-                    model, inp, tgt, opt=opt, sched=sched, scaler=scaler,
-                    use_amp=use_amp, vocab_size=CODE_VOCAB_SIZE,
+                    model, inp, masked_tgt, opt=opt, sched=sched, scaler=scaler,
+                    use_amp=use_amp, vocab_size=CODE_VOCAB_SIZE, reset_mask=reset_mask,
                 )
                 if step_idx >= warmup_timed:
                     measured_tokens += int(inp.numel())
@@ -1304,15 +1333,19 @@ def run_code_lm(
             for inp_c, tgt_c in val_batches_cpu:
                 inp = inp_c.to(device)
                 tgt = tgt_c.to(device)
-                out = model(inp, logits_to_keep=inp.shape[1])
+                reset_mask, masked_tgt = _code_lm_reset_and_mask(inp, tgt)
+                out = model(inp, logits_to_keep=inp.shape[1], reset_mask=reset_mask)
+                flat_tgt = masked_tgt.reshape(-1)
                 per_tok = F.cross_entropy(
                     out.logits.reshape(-1, CODE_VOCAB_SIZE).float(),
-                    tgt.reshape(-1),
+                    flat_tgt,
+                    ignore_index=-100,
                     reduction="none",
                 )
-                total_nll += float(per_tok.sum().item())
-                total_tok += int(tgt.numel())
-                is_byte = tgt.reshape(-1) < 256
+                valid_tok = flat_tgt != -100
+                total_nll += float(per_tok[valid_tok].sum().item())
+                total_tok += int(valid_tok.sum().item())
+                is_byte = valid_tok & (flat_tgt < 256)
                 byte_nll += float(per_tok[is_byte].sum().item())
                 byte_tok += int(is_byte.sum().item())
 
@@ -2473,7 +2506,10 @@ def main(argv: Sequence[str] | None = None) -> dict[str, Any]:
     if args.adversarial_variants is not None:
         adv_variants = list(args.adversarial_variants)
     elif any(m in ("omega_v3_rand", "omega_v3_dual_rand") for m in args.models):
-        adv_variants = [m for m in args.models if m in ADVERSARIAL_VARIANTS] or list(ADVERSARIAL_VARIANTS)
+        selected = [m for m in args.models if m in ADVERSARIAL_VARIANTS]
+        if "omega_v3" not in selected:
+            selected.insert(0, "omega_v3")
+        adv_variants = selected
     else:
         adv_variants = list(ADVERSARIAL_VARIANTS)
 

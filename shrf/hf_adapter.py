@@ -67,6 +67,23 @@ def require_transformers() -> None:
         raise ImportError(_MISSING_TRANSFORMERS_MSG)
 
 
+def _normalize_past_key_values(past_key_values: Any) -> Any:
+    """Treat empty non-RecurrentCache objects (e.g. transformers >= 4.43 DynamicCache on step 0) as None."""
+    if past_key_values is None or isinstance(past_key_values, RecurrentCache):
+        return past_key_values
+    get_seq_length = getattr(past_key_values, "get_seq_length", None)
+    if callable(get_seq_length):
+        if get_seq_length() == 0:
+            return None
+        raise TypeError(
+            "SHRFHFForCausalLM expects a shrf.RecurrentCache or None for non-empty past_key_values, "
+            f"got {type(past_key_values).__name__}"
+        )
+    if isinstance(past_key_values, (tuple, list)) and len(past_key_values) == 0:
+        return None
+    return past_key_values
+
+
 if HAS_TRANSFORMERS:
 
     class SHRFHFConfig(PreTrainedConfig):
@@ -226,6 +243,7 @@ if HAS_TRANSFORMERS:
         ) -> None:
             del gradient_checkpointing_func
             self._gradient_checkpointing = bool(enable)
+            self.gradient_checkpointing = bool(enable)
 
         def get_input_embeddings(self) -> nn.Embedding:
             return self.model.embed
@@ -266,6 +284,7 @@ if HAS_TRANSFORMERS:
             **kwargs: Any,
         ) -> dict[str, Any]:
             del kwargs
+            past_key_values = _normalize_past_key_values(past_key_values)
             if past_key_values is not None:
                 input_ids = input_ids[:, -1:]
                 if attention_mask is not None:
@@ -312,51 +331,45 @@ if HAS_TRANSFORMERS:
                 if return_dict is None
                 else bool(return_dict)
             )
+            past_key_values = _normalize_past_key_values(past_key_values)
+            if not use_cache and isinstance(past_key_values, RecurrentCache):
+                model_past = past_key_values.clone()
+            else:
+                model_past = past_key_values
             valid_mask = None if attention_mask is None else attention_mask.bool()
             keep = int(logits_to_keep) if isinstance(logits_to_keep, int) and logits_to_keep > 0 else None
             use_ckpt = bool(
                 checkpoint_blocks
-                or (self._gradient_checkpointing and self.training and past_key_values is None)
+                or (self._gradient_checkpointing and self.training and model_past is None)
             )
 
-            hidden_states = None
-            if output_hidden_states:
-                hidden, next_states, aux = self.model(
-                    input_ids,
-                    past_key_values,
-                    write_weight=write_weight,
-                    valid_mask=valid_mask,
-                    reset_mask=reset_mask,
-                    checkpoint_blocks=use_ckpt,
-                    logits_to_keep=keep,
-                    return_hidden=True,
-                    inputs_embeds=inputs_embeds,
-                )
-                logits = F.linear(self.model.final(hidden), self.model._output_weight())
-                hidden_states = (hidden,)
-            else:
-                logits, next_states, aux = self.model(
-                    input_ids,
-                    past_key_values,
-                    write_weight=write_weight,
-                    valid_mask=valid_mask,
-                    reset_mask=reset_mask,
-                    checkpoint_blocks=use_ckpt,
-                    logits_to_keep=keep,
-                    inputs_embeds=inputs_embeds,
-                )
+            collected_hidden: list[Tensor] | None = [] if output_hidden_states else None
+            logits, next_states, aux = self.model(
+                input_ids,
+                model_past,
+                write_weight=write_weight,
+                valid_mask=valid_mask,
+                reset_mask=reset_mask,
+                checkpoint_blocks=use_ckpt,
+                logits_to_keep=keep,
+                inputs_embeds=inputs_embeds,
+                _hidden_states=collected_hidden,
+            )
+            hidden_states = tuple(collected_hidden) if collected_hidden is not None else None
 
-            self.last_aux = aux
+            self.last_aux = aux.detach()
             loss = None
             if labels is not None:
                 if logits.shape[1] < 2:
                     raise ValueError("Computing loss requires at least 2 logit positions")
                 shift_logits = logits[:, :-1]
-                shift_labels = labels[:, -(logits.shape[1] - 1) :]
-                if valid_mask is not None and valid_mask.shape[1] == logits.shape[1]:
-                    shift_labels = shift_labels.masked_fill(~(valid_mask[:, :-1] & valid_mask[:, 1:]), -100)
-                if reset_mask is not None and reset_mask.shape[1] == logits.shape[1]:
-                    rm = reset_mask.to(device=shift_labels.device, dtype=torch.bool)
+                k_shift = logits.shape[1] - 1
+                shift_labels = labels[:, -k_shift:]
+                if valid_mask is not None and valid_mask.shape[1] >= logits.shape[1]:
+                    vm = valid_mask[:, -logits.shape[1] :]
+                    shift_labels = shift_labels.masked_fill(~(vm[:, :-1] & vm[:, 1:]), -100)
+                if reset_mask is not None and reset_mask.shape[1] >= logits.shape[1]:
+                    rm = reset_mask.to(device=shift_labels.device, dtype=torch.bool)[:, -logits.shape[1] :]
                     shift_labels = shift_labels.masked_fill(rm[:, 1:], -100)
                 flat_l = shift_logits.reshape(-1, shift_logits.shape[-1]).float()
                 flat_t = shift_labels.reshape(-1)
@@ -364,12 +377,17 @@ if HAS_TRANSFORMERS:
                 safe_t = flat_t.masked_fill(~valid_t, 0)
                 per_tok = F.cross_entropy(flat_l, safe_t, reduction="none") * valid_t.float()
                 loss = per_tok.sum() / valid_t.float().sum().clamp_min(1.0)
+                if self.training:
+                    loss = loss + aux.float()
 
-            cache = (
-                past_key_values
-                if isinstance(past_key_values, RecurrentCache)
-                else (RecurrentCache(next_states) if (use_cache and next_states is not None) else None)
-            )
+            if not use_cache:
+                cache = None
+            elif isinstance(model_past, RecurrentCache):
+                cache = model_past
+            elif next_states is not None:
+                cache = RecurrentCache(next_states)
+            else:
+                cache = None
             if not return_dict:
                 outputs = (logits, cache) if hidden_states is None else (logits, cache, hidden_states)
                 return ((loss,) + outputs) if loss is not None else outputs
@@ -384,13 +402,17 @@ if HAS_TRANSFORMERS:
         def from_shrf(cls, model: SHRFForCausalLM) -> SHRFHFForCausalLM:
             """Wrap an existing zero-dependency :class:`shrf.SHRFForCausalLM` as a HF PreTrainedModel."""
             hf_cfg = SHRFHFConfig.from_universal_config(model.config)
-            wrapped = cls(hf_cfg)
+            ref_param = next(model.model.parameters())
+            wrapped = cls(hf_cfg).to(device=ref_param.device, dtype=ref_param.dtype)
             wrapped.model.load_state_dict(model.model.state_dict(), strict=True)
             return wrapped
 
         def to_shrf(self) -> SHRFForCausalLM:
             """Convert back into a zero-dependency :class:`shrf.SHRFForCausalLM`."""
-            native = SHRFForCausalLM(self.config.to_universal_config())
+            ref_param = next(self.model.parameters())
+            native = SHRFForCausalLM(self.config.to_universal_config()).to(
+                device=ref_param.device, dtype=ref_param.dtype
+            )
             native.model.load_state_dict(self.model.state_dict(), strict=True)
             return native
 

@@ -15,14 +15,14 @@ def _restore_sketch(layer, state, batch, tree, leaf, end):
     with closing(state.tape.iter_recover(tree, leaf, 0, end, batch=batch)) as pages:
         for rows in pages:
             found = True
-            key = rows.key.to(state.heap)
-            value = rows.value.to(state.heap)
-            weight = rows.weight.to(state.heap)
+            key = rows.key.to(device=state.heap.device, dtype=torch.float64)
+            value = rows.value.to(device=state.heap.device, dtype=torch.float64)
+            weight = rows.weight.to(device=state.heap.device, dtype=torch.float64)
             phi = sketch.tree_features(tree, key)
             if state.key_origin is not None:
-                key = key - state.key_origin[batch, tree]
-                value = value - state.value_origin[batch]
-                phi = phi - state.feature_origin[batch, tree]
+                key = key - state.key_origin[batch, tree].to(torch.float64)
+                value = value - state.value_origin[batch].to(torch.float64)
+                phi = phi - state.feature_origin[batch, tree].to(torch.float64)
             if state.extra_time is not None:
                 age = end - 1 - rows.time.to(state.count.device)
                 weight = weight * layer._discount(age, weight)
@@ -54,6 +54,8 @@ def _validate_state(layer, state):
         raise ValueError("State sketch storage and leaf slots are inconsistent")
     if extra.device != heap.device or extra.dtype != heap.dtype:
         raise ValueError("State heap and sketch storage must share device and dtype")
+    if not bool(torch.isfinite(heap).all()) or bool((heap[..., 0] < 0).any()):
+        raise ValueError("State heap must be finite with non-negative mass")
 
     decaying = cfg.decay < 1
     clocks = state.heap_time, state.extra_time
@@ -84,7 +86,7 @@ def consolidate(layer, state, budget):
     budget = cfg.sketch_budget if budget is None else budget
     if budget is None:
         raise ValueError("Provide a per-tree sketch slot budget")
-    if not isinstance(budget, int) or not 0 <= budget <= cfg.n_leaves:
+    if type(budget) is not int or not 0 <= budget <= cfg.n_leaves:
         raise ValueError("Invalid per-tree sketch slot budget")
     if layer.sketch is None or state.heap.shape[0] == 0:
         return state.leaf_slots

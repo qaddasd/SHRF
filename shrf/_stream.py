@@ -7,21 +7,49 @@ import torch
 
 _active = ContextVar("shrf_stream_transaction", default=None)
 _fast_mode = ContextVar("shrf_fast_mode", default=False)
+_fast_flag = False
+_is_compiling = (
+    torch.compiler.is_compiling
+    if hasattr(torch, "compiler") and hasattr(torch.compiler, "is_compiling")
+    else (lambda: False)
+)
 
 
 def is_fast_mode() -> bool:
     """Return True when per-layer host sync checks and transaction journaling are bypassed."""
+    if _is_compiling():
+        return _fast_flag
     return _fast_mode.get()
 
 
-@contextmanager
-def fast_mode(enabled: bool = True):
+class fast_mode:
     """Context manager to bypass per-layer CPU-GPU finite/stamp syncs in hot loops."""
-    token = _fast_mode.set(bool(enabled))
-    try:
-        yield
-    finally:
-        _fast_mode.reset(token)
+
+    __slots__ = ("_val", "_token", "_prev_flag", "_compiled")
+
+    def __init__(self, enabled: bool = True):
+        self._val = bool(enabled)
+        self._token = None
+        self._prev_flag = False
+        self._compiled = False
+
+    def __enter__(self):
+        global _fast_flag
+        self._compiled = _is_compiling()
+        self._prev_flag = _fast_flag
+        if not self._compiled:
+            self._token = _fast_mode.set(self._val)
+        _fast_flag = self._val
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        global _fast_flag
+        if not self._compiled and self._token is not None:
+            _fast_mode.reset(self._token)
+            _fast_flag = _fast_mode.get()
+        else:
+            _fast_flag = self._prev_flag
+        return False
 
 
 class StreamTransaction:
@@ -37,9 +65,9 @@ class StreamTransaction:
     def watch_cache(self, cache):
         if id(cache) in self.caches:
             return
-        ep_snap = None if cache.episodic is None else cache.episodic.snapshot()
+        ep_snap = None if cache.episodic is None else (cache.episodic.snapshot(), cache.episodic.backend)
         row_snaps = (None if getattr(cache, "row_episodic", None) is None
-                     else [t.snapshot() for t in cache.row_episodic])
+                     else [(t.snapshot(), t.backend) for t in cache.row_episodic])
         self.caches[id(cache)] = (cache, list(cache.states), ep_snap, row_snaps)
 
     def watch(self, state):
@@ -56,7 +84,9 @@ class StreamTransaction:
         if not torch.is_inference_mode_enabled():
             for name in (
                 "heap", "extra", "heap_time", "extra_time",
-                "memory", "previous_key", "k_cache", "v_cache", "history",
+                "memory", "previous_key", "conv_state", "route_salt", "count",
+                "leaf_slots", "key_history", "key_origin", "value_origin", "feature_origin",
+                "k_cache", "v_cache", "history",
             ):
                 tensor = getattr(state, name, None)
                 if tensor is not None and tensor.is_inference():
@@ -98,13 +128,14 @@ class StreamTransaction:
             if ep_snap is not None:
                 from .episodic import EpisodicTier
 
-                cache.episodic = EpisodicTier.restore(ep_snap)
+                snap, backend = ep_snap
+                cache.episodic = EpisodicTier.restore(snap, backend=backend)
             else:
                 cache.episodic = None
             if row_snaps is not None:
                 from .episodic import EpisodicTier
 
-                cache.row_episodic = [EpisodicTier.restore(s) for s in row_snaps]
+                cache.row_episodic = [EpisodicTier.restore(s, backend=b) for s, b in row_snaps]
             else:
                 cache.row_episodic = None
         for layer, aux in self.aux.items():
@@ -149,11 +180,25 @@ def tensor_stamp(tensor):
             if n == 0:
                 revision = ("cuda_inf", 0)
             else:
-                even_sum = raw[0::2].sum(dtype=torch.int64).item()
-                odd_sum = raw[1::2].sum(dtype=torch.int64).item()
-                head_u32 = raw[: (n // 4) * 4].view(torch.int32)
-                w_even = head_u32[0::2].sum(dtype=torch.int64).item() if head_u32.numel() > 0 else 0
-                revision = ("cuda_inf", n, even_sum, odd_sum, w_even)
+                m = (n // 4) * 4
+                if m > 0:
+                    words = raw[:m].view(torch.int32).to(torch.int64)
+                    pos = torch.arange(1, words.numel() + 1, device=raw.device, dtype=torch.int64)
+                    weights = pos * 2654435761 + 1
+                    w_weighted = (words * weights).sum(dtype=torch.int64)
+                    w_quad = (words * (pos * pos + 1)).sum(dtype=torch.int64)
+                    w_even = words[0::2].sum(dtype=torch.int64)
+                    w_odd = words[1::2].sum(dtype=torch.int64) if words.numel() > 1 else words.new_zeros(())
+                else:
+                    z = raw.new_zeros((), dtype=torch.int64)
+                    w_weighted = w_quad = w_even = w_odd = z
+                if n > m:
+                    tail = raw[m:].to(torch.int64)
+                    t_pos = torch.arange(1, tail.numel() + 1, device=raw.device, dtype=torch.int64)
+                    tail_hash = (tail * (t_pos * 257)).sum(dtype=torch.int64)
+                else:
+                    tail_hash = raw.new_zeros((), dtype=torch.int64)
+                revision = ("cuda_inf", n, *torch.stack((w_weighted, w_quad, w_even, w_odd, tail_hash)).tolist())
         else:
             revision = hashlib.sha256(memoryview(raw.numpy())).digest()
     else:

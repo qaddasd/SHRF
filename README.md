@@ -4,11 +4,11 @@
 [![PyTorch 2.6+](https://img.shields.io/badge/PyTorch-2.6%2B-ee4c2c.svg)](pyproject.toml)
 [![CUDA Custom Ops](https://img.shields.io/badge/CUDA-WY%20%26%20Graph%20Ops-76b900.svg)](shrf/_cuda_ops.py)
 [![Rust Zero-Dep](https://img.shields.io/badge/Rust-shrf--core%20(0%20deps)-dea584.svg)](rust/shrf-core/Cargo.toml)
-[![Technical Report](https://img.shields.io/badge/Paper-PDF%20(30%20pp.)-b31b1b.svg)](paper/SHRF_Technical_Report.pdf)
+[![Technical Report](https://img.shields.io/badge/Paper-PDF%20(32%20pp.)-b31b1b.svg)](paper/SHRF_Technical_Report.pdf)
 [![Manus Labs Telegram](https://img.shields.io/badge/Telegram-manus__labs-26A5E4.svg)](https://t.me/manus_labs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-> **Abstract.** **SHRF** (*Shrinkage Heap Regression Forest*) and **SHRF-Omega** (`SHRFDeltaLayer`, presets `omega_v2`, `omega_v3`, and `hybrid_v3`) implement a modular sequence-memory architecture for causal language models developed by **Manus Labs** ([Telegram](https://t.me/manus_labs)), combining strictly $`O(1)`$ recurrent state per token, exact zero-decay-safe chunkwise WY parallel training, Householder-generalized Delta-Rule updates ($`\beta_t \in (0, 2]`$) for cyclic state tracking, per-stream salted randomized associative routing motivated by dynamic dictionary lower bounds (Yingchareonthawornchai & Zuzic, 2026), end-to-end packed document isolation (`reset_mask`), static-cache CUDA Graph decoding, and a zero-external-dependency native Rust inference ecosystem (`shrf-core`: FP32/Q8_0/Q4_0 AVX2+FMA engine, keyed SipHash-1-3 `EpisodicStore`, native ByteLevel BPE tokenizer, `shrf-cli`, `shrf-serve`, and `shrf-bench`).
+> **Abstract.** **SHRF** (*Shrinkage Heap Regression Forest*) and **SHRF-Omega** (`SHRFDeltaLayer`, presets `omega_v2`, `omega_v3`, and `hybrid_v3`) implement a modular sequence-memory architecture for causal language models developed by **Manus Labs** ([Telegram](https://t.me/manus_labs)), combining strictly $`O(1)`$ recurrent state per token, exact zero-decay-safe chunkwise WY parallel training, Householder-generalized Delta-Rule updates ($`\beta_t \in (0, 2]`$) for cyclic state tracking, per-stream salted randomized associative routing motivated by dynamic dictionary lower bounds (Yingchareonthawornchai & Zuzic, 2026), end-to-end packed document isolation (`reset_mask`), zero-break full-block `torch.compile` + `FlexAttention` + Triton-compiled chunked cross-entropy training (scaling to **38,389 tok/s** on NVIDIA H100-80GB), static-cache CUDA Graph decoding, and a zero-external-dependency native Rust inference ecosystem (`shrf-core`: FP32/Q8_0/Q4_0 AVX2+FMA engine, keyed SipHash-1-3 `EpisodicStore`, native ByteLevel BPE tokenizer, `shrf-cli`, `shrf-serve`, and `shrf-bench`). End-to-end validation includes **SHRF-350M**, a randomly initialized `362.64M`-parameter bilingual (`RU + EN + Code + Math`) `hybrid_v3` foundation and chat model trained over `1.887B` unique pretraining tokens and `98.3M` assistant-only SFT tokens across NVIDIA L4, A100-40GB/80GB, and H100-80GB GPUs and exported as a `368 MiB` `Q8_0` GGUF v3 artifact.
 
 [Technical Report (PDF)](paper/SHRF_Technical_Report.pdf) · [LaTeX Source](paper/shrf_technical_report.tex) · [Mathematical Formalization](docs/FORMALIZATION.md) · [Rust Ecosystem Spec](docs/RUST_ECOSYSTEM.md) · [Complexity Model](docs/COMPLEXITY.md) · [Benchmark Ledger](RESULTS.md) · [Streaming & Snapshots](docs/STREAMING.md) · [Reproducing Experiments](docs/REPRODUCING.md) · [Critical Audit & Roadmap](SHRF_CRITICAL_AUDIT_AND_ROADMAP.md)
 
@@ -204,6 +204,41 @@ Measured with `shrf-bench --layers 8 --d-model 512 --vocab 4096 --steps 48 --pre
 - **Keyed `EpisodicStore` Adversarial Hash-Collision Stress (`N=1024`, 10,240 lookups):** Deterministic FNV-1a collapses to `1.56M ops/s` (`mean_probe = 512.50`, `max = 1024`), whereas OS-CSPRNG keyed **SipHash-1-3** sustains **`10.04M ops/s`** (`mean_probe = 1.50`, `max = 15` — **`6.44×` faster**, **`342×` shorter mean probe chain**).
 - **AVX2+FMA SIMD Approximate Recall (`dim=128`, `top_k=5`):** `N=256`: **`8.98 µs`** cosine / `9.56 µs` L2 · `N=1024`: **`38.12 µs`** cosine / `37.70 µs` L2 · `N=4096`: **`207.94 µs`** cosine / `183.72 µs` L2.
 
+### 4.6 End-to-End Bilingual Model: SHRF-350M (`hybrid_v3`, `362.64M` Parameters)
+
+To validate SHRF-Omega v3 beyond controlled ablations and single-layer microbenchmarks, we trained **SHRF-350M** from random initialization across four datacenter GPU tiers (NVIDIA L4, A100-40GB, A100-80GB, and H100-80GB HBM3) using a custom bilingual Byte-Level BPE tokenizer, six open streaming pretraining corpora, five assistant-only SFT corpora, and quantized `Q8_0` GGUF v3 export.
+
+#### Architecture, Parameter Accounting & State Compression
+| Component / Hyperparameter | Exact Value | Parameter / State Metric | Exact Size |
+|---|---|---|---:|
+| Layer schedule (`hybrid_v3`, 3:1) | `18 omega_v3 + 6 gqa` (GQA at `3, 7, 11, 15, 19, 23`) | Total parameters (tied embeddings) | **362,639,620** (`362.64M`) |
+| Width / FFN (`d / I`) | `1,024 / 3,072` (`3× SwiGLU`) | Non-embedding parameters | `312,307,972` (`312.31M`) |
+| GQA attention (`H_q / H_kv / d_h`) | `16 / 4 / 64` (`rope_theta=500,000`, QK-Norm, head gate) | Tied embeddings (`V = 49,152`) | `50,331,648` (`50.33M`) |
+| Omega-v3 (`H_s / H_a / J / top-k`) | `8 / 2 / 4 / 2` (`r = q = 64`, `beta_scale = 2.0`, `prior_surprise`, aux-loss-free) | `18 omega_v3` / `6 gqa` blocks | `239.84M` / `72.46M` |
+| Tokenizer (custom Byte-Level BPE) | `49,152` vocab, NFC, `Digits(individual_digits=True)`, 10 chat/think tags | Constant recurrent state (`B=1`, FP32) | **4.73 MiB** (`4,956,096 B`) |
+| Fertility (matched RU vs. EN probe) | `22` tokens RU vs. `21` tokens EN | GQA KV slope (`B=1`, FP16, `6L` vs. `24L`) | **6,144 B/tok** (vs. `24,576 B/tok`) |
+| Quantized deployment artifact | `shrf_350m_q8_0.gguf` (GGUF v3 `Q8_0`) | Resident state @ `T=32,768` (`B=1`) | **196.72 MiB** (vs. `768.00 MiB`, **3.90×**) |
+
+#### Multi-GPU Training Throughput & Full-Stack Optimizations (`T=2,048`, BF16 AMP, FP32 Master Weights)
+Profiling packed multi-document training exposed four systems bottlenecks: (i) Dynamo graph breaks from `is_current_stream_capturing()` guards and non-contiguous CUDA WY backward `.register_fake` metadata; (ii) dense boolean `reset_mask` disabling FlashAttention-2 in GQA layers; (iii) a fixed `8M`-element buffer cap fragmenting `chunked_cross_entropy` into `170`-token micro-GEMMs at `V=49,152`; and (iv) PyArrow arena inflation (`82.1–84.2 GiB` host RAM) across six concurrent streaming Parquet datasets. Fixing all four yields zero-break full-block `torch.compile(fullgraph=True)` (FP32 parity: `loss diff = 0.0`, `max grad diff = 1.34e-7`), shared `FlexAttention` document-isolated `BlockMask` dispatch (`9.77e-4` max FP16 diff vs. SDPA), VRAM-adaptive `128M`-element Triton-compiled softmax CE chunks, and a **`3.7×` host-RAM reduction** (`82.1 → 21.7–22.2 GiB` via `system_memory_pool`, Parquet column projection, `MALLOC_ARENA_MAX=2`, and `malloc_trim(0)`):
+
+| GPU / Stage | Optimization Stack | Batch (`micro × accum`) | Steady Throughput | Speedup vs. L4 | Peak VRAM | Host RAM |
+|---|---|---:|---:|---:|---:|---:|
+| NVIDIA L4 (22 GiB) — Pretrain | Full (`blocks` + Flex + Triton CE) | `4 × 16` (`131K` tok) | `7,053–7,092 tok/s` | `1.00×` | `16.24 GiB` | `25.6 GiB` |
+| A100-SXM4-40GB — Pretrain | Baseline (`mlp` compile) | `8 × 8` (`131K` tok) | `12,921–12,948 tok/s` | `1.83×` | `34.98 GiB` | `80.2 GiB` |
+| A100-SXM4-80GB — Pretrain | Baseline (`mlp` compile + low-RAM) | `8 × 8` (`131K` tok) | `13,023–13,048 tok/s` | `1.84×` | `34.71 GiB` | `21.9 GiB` |
+| **A100-SXM4-80GB — Pretrain** | **Full (`blocks` + Flex + 128M Triton CE)** | **`16 × 4`** (`131K` tok) | **`22,450–22,820 tok/s`** | **`3.21×`** (**`1.75×` A100**) | `45.43 GiB` | **`21.7 GiB`** |
+| **H100-80GB HBM3 — Cooldown** | **Full (`blocks` + Flex + 128M Triton CE)** | **`16 × 4`** (`131K` tok) | **`38,209–38,389 tok/s`** | **`5.42×`** (**`2.94×` base A100**) | `47.07 GiB` | — |
+| H100-80GB HBM3 — Stage 2 SFT | Full (`blocks` + Flex + 128M Triton CE) | `8 × 4` (`65.5K` tok) | **`28,032 tok/s`** (mean) | — | — | — |
+
+#### Training Trajectory, Corpora & Exported Artifact
+- **Pretraining (`1.887B` unique tokens, WSD schedule `lr = 6e-4`, `aux_loss_free_balance=True`):** Six open streaming sources (`FineWeb-Edu sample-10BT` 30%, `Cosmopedia-v2` 20%, `FineWeb-2 rus_Cyrl` 20%, Russian `Wikipedia` 10%, `FineMath-4+` 10%, `Vezora/Tested-143k-Python-Alpaca` 10%). Cross-entropy dropped from `~9.99` (`PPL ~21,846`) → `3.22` (`PPL 25.1`, `229.4M tok`) → `2.97` (`PPL 19.4`, `491.5M tok`) → `2.75` (`PPL 15.7`, `819.2M tok`) → **`2.53` (`PPL 12.6`, `1,835.0M tok`; best batches `CE 2.15 / PPL 8.6`)**. Auxiliary router $z$-loss remained negligible (`4e-5 → 5.2e-4`). A final `400`-step H100 cosine cooldown (`52.4M tok`, `lr: 2e-4 → 2e-5`) completed at **`1,887.4M` total unique tokens** (`CE 2.6327 / PPL 13.9`, min `2.4758 / PPL 11.9`).
+- **Stage 2 Chat & Reasoning SFT (`98.3M` packed dialogue tokens on H100):** Five open streaming corpora (`IlyaGusev/saiga_scored` 30%, `Vikhrmodels/GrandMaster-PRO-MAX` 25%, `HuggingFaceH4/ultrachat_200k` 20%, `m-a-p/CodeFeedback-Filtered-Instruction` 15%, `open-r1/OpenR1-Math-220k` 10%) with strict assistant-only loss masking (`-100` on system/user turns), `1,500` steps (`lr: 5e-5 → 2.5e-6`). Loss decreased from `1.9841` (step 20) to **`1.4764` min** (step 1,160; final 10-interval mean **`1.6615`**).
+- **Quantized Artifact:** `shrf_350m_q8_0.gguf` — **`385,828,192` bytes (`367.95 MiB`, `1.064 B/param`)**, `3.76×` smaller than FP32 master weights. *(Weights remain private and are not published to GitHub/Hugging Face Hub.)*
+
+#### Honest Zero-Shot Qualitative Assessment & Token-Budget Analysis
+Probed unedited immediately after SFT (`temp=0.6, top_p=0.9, rep_penalty=1.12, max_new=160`), **SHRF-350M-Chat** cleanly handles fluent bilingual (`RU`/`EN`) assistant turn-taking, markdown sections/lists, fenced Python blocks, and `<|end|>` termination. However, factual recall (e.g., Earth–Sun distance), algorithmic synthesis (`binary_search`), data-structure distinctions (`stack` vs. `queue`), and multi-digit arithmetic (`17 × 24`) exhibit hallucinations. This matches scaling-law expectations: **`1.887B` tokens across `362.64M` parameters equals only `5.2` tokens/parameter** — roughly **`3.8×` below the Chinchilla-optimal ratio** (`20` tok/param ≈ `7.25B` tokens) and far below modern overtrained compact LLMs (`1,000–3,000+` tok/param).
+
 Historical benchmarks, classic SHRF synthetic recall suites, and full Wave 1–3 provenance logs are archived in [RESULTS.md](RESULTS.md).
 
 ---
@@ -352,10 +387,10 @@ Additional legacy and diagnostic scripts are documented in [docs/REPRODUCING.md]
 
 To maintain strict scientific transparency (see also [SHRF_CRITICAL_AUDIT_AND_ROADMAP.md](SHRF_CRITICAL_AUDIT_AND_ROADMAP.md)):
 
-1. **Single-GPU Verification Scope:** All GPU training, ablation, and CUDA Graph benchmarks in this repository were measured on a single consumer NVIDIA GeForce GTX 1650 (4 GiB, Turing SM 7.5). While the codebase contains DDP training scripts (`experiments/train_100m.py`), multi-node FSDP2, tensor parallelism (TP), and 1B–7B+ token-scale language modeling pretraining have not yet been empirically validated.
+1. **Compute & Token-Budget Scope:** Core synthetic ablations and CUDA Graph measurements ran on a single consumer NVIDIA GeForce GTX 1650 (4 GiB, Turing SM 7.5). End-to-end **SHRF-350M** (`362.64M` params, Section 4.6) scaled across single-GPU NVIDIA L4, A100-40GB/80GB, and H100-80GB HBM3 runs over `1.887B` pretraining tokens (`5.2` tokens/param) plus `98.3M` SFT tokens. Because this token budget is `~3.8×` below Chinchilla-optimal (`20` tok/param), factual recall, algorithmic code synthesis, and multi-digit arithmetic remain under-trained; multi-node FSDP2/TP pretraining at `1B–7B+` scale (`100B–1T` tokens) and formal downstream suites (`lm-eval-harness`, MMLU-Pro, GSM8K, LiveCodeBench, RULER-128K) remain future work.
 2. **Short-Context GQA Prefill & Peak VRAM Advantage:** At short sequence lengths ($`T \le 512`$), optimized Memory-Efficient SDPA GQA layers remain faster in raw forward/backward tokens per second and use less activation memory than dual-branch Delta-Forest layers; SHRF-Omega's wall-clock and memory crossover advantages materialize at longer contexts ($`T \ge 4096`$) and constant-memory streaming decode.
 3. **Finite-Capacity Recurrent State Tradeoffs:** Fixed-dimension matrix states ($`r \times q`$ per head/slot) cannot store an unbounded number of arbitrary independent facts without interference; higher-order cyclic state tracking (e.g., Mod-4) and multi-needle recall depend directly on head capacity $`(r, q)`$ and training budget, which is why `hybrid_v3` (periodic GQA) and exact `EpisodicStore` tiers are provided as complementary mechanisms.
-4. **Future Engineering Roadmap:** Multi-GPU FSDP2 / Tensor Parallelism integration, FP8/BF16 Tensor-Core WY kernels on Hopper/Blackwell GPUs, PagedAttention integration for hybrid GQA layers under high-concurrency batched serving, and large-scale (1B+ parameter, 100B+ token) downstream benchmark evaluation (`lm-eval-harness`).
+4. **Future Engineering Roadmap:** Multi-GPU FSDP2 / Tensor Parallelism integration, FP8/BF16 Tensor-Core `wy_stage2` kernels (replacing scalar FP32 FMA inner loops) on Hopper/Blackwell GPUs, PagedAttention integration for hybrid GQA layers under high-concurrency batched serving, and Chinchilla-to-overtrained (`10B–100B+` token) checkpoints evaluated on standard downstream benchmarks (`lm-eval-harness`).
 
 ---
 

@@ -48,12 +48,36 @@ def transition_examples():
     return torch.tensor(rows), torch.tensor(answers)
 
 
+_MAX_DIGITS = 64
+
+
+def _check_digit_cap(value: int, limit: int = _MAX_DIGITS) -> int:
+    if len(str(abs(value))) > limit:
+        raise ValueError(f"Arithmetic exceeds the {limit}-digit limit")
+    return value
+
+
+def _bounded_multiply(engine, a: int, b: int, limit: int = _MAX_DIGITS) -> int:
+    if a != 0 and b != 0:
+        if len(str(abs(a))) + len(str(abs(b))) - 1 > limit:
+            raise ValueError(f"Arithmetic exceeds the {limit}-digit limit")
+    return _check_digit_cap(engine.multiply(a, b), limit)
+
+
 def digits(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"digits expects a non-negative integer, got {value!r}")
     return tuple(map(int, reversed(str(value))))
 
 
 def number(columns):
-    return int("".join(str(digit) for digit in reversed(columns)))
+    cols = tuple(columns)
+    if not cols:
+        raise ValueError("number expects a non-empty sequence of decimal digits")
+    for digit in cols:
+        if isinstance(digit, bool) or not isinstance(digit, int) or digit < 0 or digit > 9:
+            raise ValueError(f"Invalid decimal digit {digit!r}")
+    return int("".join(str(digit) for digit in reversed(cols)))
 
 
 class DecimalArithmetic:
@@ -61,8 +85,12 @@ class DecimalArithmetic:
 
     @torch.inference_mode()
     def __init__(self, cell):
+        if hasattr(cell, "eval") and callable(cell.eval):
+            cell.eval()
+        first_param = next(cell.parameters(), None) if hasattr(cell, "parameters") else None
+        device = first_param.device if first_param is not None else torch.device("cpu")
         rows, answers = transition_examples()
-        predictions = cell(rows.to(next(cell.parameters()).device)).argmax(-1).cpu()
+        predictions = cell(rows.to(device)).argmax(-1).cpu()
         if not torch.equal(predictions, answers):
             errors = (~(predictions == answers).all(-1)).sum().item()
             raise ValueError(f"Learned digit cell failed certification on {errors} transitions")
@@ -149,18 +177,21 @@ class DecimalArithmetic:
         def walk(node):
             match node:
                 case ast.Constant(value=value) if type(value) is int:
-                    result = value
+                    result = _check_digit_cap(value)
                 case ast.UnaryOp(op=ast.USub(), operand=operand):
                     result = -walk(operand)
                 case ast.UnaryOp(op=ast.UAdd(), operand=operand):
                     result = walk(operand)
                 case ast.BinOp(left=a, op=operator, right=b) if type(operator) in operators:
-                    result = operators[type(operator)](walk(a), walk(b))
+                    left_val = walk(a)
+                    right_val = walk(b)
+                    if isinstance(operator, ast.Mult):
+                        result = _bounded_multiply(self, left_val, right_val)
+                    else:
+                        result = operators[type(operator)](left_val, right_val)
                 case _:
                     raise ValueError("Unsupported arithmetic operation")
-            if len(str(abs(result))) > 64:
-                raise ValueError("Arithmetic exceeds the 64-digit limit")
-            return result
+            return _check_digit_cap(result)
 
         return walk(root.body)
 
@@ -220,31 +251,40 @@ def structured_answer(engine, prompt):
             if requested is not None and requested.casefold() != match["variable"].casefold():
                 return None
             coefficient = match["a"].rstrip("*").strip()
-            a = int(coefficient+"1") if coefficient in ("", "+", "-") else int(coefficient)
-            b = int(match["sign"]+match["b"]) if match["b"] else 0
-            numerator = engine.subtract(int(match["c"]), b)
+            a = _check_digit_cap(int(coefficient+"1") if coefficient in ("", "+", "-") else int(coefficient))
+            b = _check_digit_cap(int(match["sign"]+match["b"]) if match["b"] else 0)
+            c_val = _check_digit_cap(int(match["c"]))
+            numerator = _check_digit_cap(engine.subtract(c_val, b))
             quotient, remainder = engine.divmod(numerator, a)
-            return str(Fraction(numerator, a)) if remainder else str(quotient)
+            if remainder:
+                frac = Fraction(numerator, a)
+                _check_digit_cap(frac.numerator)
+                _check_digit_cap(frac.denominator)
+                return str(frac)
+            return str(_check_digit_cap(quotient))
         for pattern in BOXES:
             if match := pattern.fullmatch(prompt):
                 a, b, taken = map(int, match.groups())
-                remaining = engine.subtract(engine.multiply(a, b), taken)
+                prod = _bounded_multiply(engine, a, b)
+                remaining = _check_digit_cap(engine.subtract(prod, taken))
                 return str(remaining) if remaining >= 0 else None
         for pattern in CARD_GROUPS:
             if match := pattern.fullmatch(prompt):
                 people, each, extra = map(int, match.groups())
-                return str(engine.add(engine.multiply(people, each), extra))
+                prod = _bounded_multiply(engine, people, each)
+                return str(_check_digit_cap(engine.add(prod, extra)))
         for pattern, formula in PHYSICS:
             if match := pattern.fullmatch(prompt):
                 a, b = map(int, match.groups())
                 if formula == "force":
-                    return str(engine.multiply(a, b))
+                    return str(_bounded_multiply(engine, a, b))
                 if formula == "current":
-                    return str(engine.exact_divide(b, a))
+                    return str(_check_digit_cap(engine.exact_divide(b, a)))
                 if formula == "divide":
-                    return str(engine.exact_divide(a, b))
-                energy = engine.multiply(a, engine.multiply(b, b))
-                return str(engine.exact_divide(energy, 2))
+                    return str(_check_digit_cap(engine.exact_divide(a, b)))
+                v_sq = _bounded_multiply(engine, b, b)
+                energy = _bounded_multiply(engine, a, v_sq, limit=_MAX_DIGITS + 1)
+                return str(_check_digit_cap(engine.exact_divide(energy, 2)))
         if match := re.fullmatch(r"what does python print\?\s*print\((.*)\)", prompt, flags=re.I):
             expression = match[1]
             if re.search(r"(?<!/)/(?!/)", expression):

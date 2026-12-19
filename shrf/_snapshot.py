@@ -44,6 +44,7 @@ def _fingerprint(decoder):
             "top_k": eb.top_k,
             "tau": eb.tau,
             "write_threshold": eb.write_threshold,
+            "block_size": eb.block_size,
         }
     if getattr(decoder, "ponder_steps", 1) > 1:
         config["ponder_steps"] = decoder.ponder_steps
@@ -51,12 +52,26 @@ def _fingerprint(decoder):
         config["ponder_aux_weight"] = decoder.ponder_aux_weight
     if getattr(decoder, "modality", None) is not None:
         config["modality_cfg"] = asdict(decoder.modality.cfg)
-    if getattr(decoder.blocks[0], "post_ln1", None) is not None:
-        config["sandwich_norm"] = True
-    if getattr(decoder.blocks[0].mlp, "num_experts", 1) > 1:
-        config["num_experts"] = decoder.blocks[0].mlp.num_experts
-        config["num_experts_per_tok"] = decoder.blocks[0].mlp.top_k
-    eps = [decoder.final.eps, *(epsilon for block in decoder.blocks for epsilon in (block.ln1.eps, block.ln2.eps))]
+    if any(getattr(block, "post_ln1", None) is not None for block in decoder.blocks):
+        config["sandwich_norm"] = [getattr(block, "post_ln1", None) is not None for block in decoder.blocks]
+    if any(getattr(block.mlp, "num_experts", 1) > 1 for block in decoder.blocks):
+        config["moe_blocks"] = [
+            (getattr(block.mlp, "num_experts", 1), getattr(block.mlp, "top_k", 1), getattr(block.mlp, "aux_weight", 0.0))
+            for block in decoder.blocks
+        ]
+    eps = [
+        decoder.final.eps,
+        *(
+            epsilon
+            for block in decoder.blocks
+            for epsilon in (
+                block.ln1.eps,
+                block.ln2.eps,
+                block.post_ln1.eps if getattr(block, "post_ln1", None) is not None else 1e-6,
+                block.post_ln2.eps if getattr(block, "post_ln2", None) is not None else 1e-6,
+            )
+        ),
+    ]
     if any(epsilon != 1e-6 for epsilon in eps):
         config["norm_eps"] = eps
     routing = [(block.mem.routing.E, block.mem.routing.D, block.mem.routing.B, block.mem.routing.tau)
@@ -102,6 +117,15 @@ def _check_block(block, mem, history):
               (torch.float32, torch.float64), "memory", device)
         check(mem.previous_key, (batch, cfg.assoc_heads, cfg.r_key), (dtype,), "previous_key", device)
         check(mem.count, (batch,), (torch.long,), "count", device)
+        if cfg.use_short_conv and cfg.short_conv_size > 1:
+            check(mem.conv_state, (batch, 2 * cfg.sem_heads * cfg.r_key, cfg.short_conv_size - 1),
+                  (torch.float16, torch.bfloat16, torch.float32, torch.float64), "conv_state", device)
+        elif mem.conv_state is not None:
+            raise ValueError("Unexpected conv_state for delta layer without short_conv")
+        if cfg.randomized_routing or cfg.dual_hash_routing:
+            check(mem.route_salt, (batch,), (torch.long,), "route_salt", device)
+        elif mem.route_salt is not None:
+            raise ValueError("Unexpected route_salt for delta layer without salted routing")
         check_common(mem, history, device, batch, _DELTA_TENSORS)
         return
 
@@ -115,6 +139,15 @@ def _check_block(block, mem, history):
             raise ValueError("Invalid stream tensor: k_cache")
         check(mem.v_cache, mem.k_cache.shape, (dtype,), "v_cache", device)
         check(mem.count, (batch,), (torch.long,), "count", device)
+        past_len = mem.k_cache.shape[2]
+        if cfg.window_size is not None:
+            max_keep = max(0, cfg.window_size - 1)
+            if past_len > max_keep:
+                raise ValueError("Attention SWA k_cache length exceeds window_size - 1")
+            if batch > 0 and int(mem.count.max().item()) > 0 and past_len == 0 and max_keep > 0:
+                raise ValueError("Attention SWA k_cache is empty despite positive count")
+        elif batch > 0 and int(mem.count.max().item()) > 0 and past_len == 0:
+            raise ValueError("Attention k_cache is empty despite positive count")
         check_common(mem, history, device, batch, _ATTENTION_TENSORS)
         return
 
@@ -344,6 +377,9 @@ def restore(decoder, checkpoint):
         episodic = EpisodicTier.restore(checkpoint["episodic"])
     row_episodic = None
     if "row_episodic" in checkpoint and checkpoint["row_episodic"] is not None:
-        row_episodic = [EpisodicTier.restore(row_ep) for row_ep in checkpoint["row_episodic"]]
+        raw_rows = checkpoint["row_episodic"]
+        if not isinstance(raw_rows, list) or (count is not None and len(raw_rows) != count.shape[0]):
+            raise ValueError("Snapshot row_episodic length does not match batch size")
+        row_episodic = [EpisodicTier.restore(row_ep) for row_ep in raw_rows]
     decoder._bind_cache(states)
     return RecurrentCache(states, episodic=episodic, row_episodic=row_episodic)

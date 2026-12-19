@@ -161,10 +161,11 @@ class SHRFLayer(nn.Module):
             return prefix
         if root:
             delta = torch.cat((torch.zeros_like(rows[:, :1]), rows[:, :-1]), 1)
-            delta = delta.cumsum(1, dtype=torch.float64).to(rows.dtype)
-        else:
-            delta = causal_prefix(read_group, write_group, rows)
-        return prefix + (delta if scale is None else delta * scale)
+            delta64 = delta.cumsum(1, dtype=torch.float64)
+            delta = (delta64 if scale is None else delta64 * scale.to(torch.float64)).to(rows.dtype)
+            return prefix + delta
+        delta = causal_prefix(read_group, write_group, rows)
+        return prefix + (delta if scale is None else (delta.to(torch.float64) * scale.to(torch.float64)).to(rows.dtype))
 
     @staticmethod
     def _commit(heap, groups, rows, backpropagate, coalesce=False, *, tx=None):
@@ -239,6 +240,7 @@ class SHRFLayer(nn.Module):
 
     def _chunk(self, k, v, gate, state, balance, balance_weight, valid_batch=None, tx=None):
         c = self.cfg
+        raw_gate = gate
         kw = k
         trajectory = k
         if c.write_lag:
@@ -258,27 +260,55 @@ class SHRFLayer(nn.Module):
         else:
             read = write = route
         key_origin, value_origin, feature_origin = state.key_origin, state.value_origin, state.feature_origin
-        if key_origin is None or valid_batch is not None or bool((state.count == 0).any()):
-            fresh = state.count == 0
-            if valid_batch is not None:
-                fresh = fresh & valid_batch
-            if key_origin is None:
-                key_origin = torch.zeros_like(k[:, 0])
-                value_origin = torch.zeros_like(v[:, 0])
+        origin_unset = key_origin is None
+        if origin_unset:
+            needs_origin = torch.ones(k.shape[0], device=k.device, dtype=torch.bool)
+        else:
+            empty_heap = state.heap[:, 0, 1, 0] == 0
+            if c.write_lag:
+                zero_origin = (
+                    (key_origin.abs().amax(dim=(-2, -1)) == 0)
+                    & (value_origin.abs().amax(dim=-1) == 0)
+                )
+                needs_origin = (state.count == 0) | (empty_heap & zero_origin)
+            else:
+                needs_origin = (state.count == 0) | empty_heap
+        pos_mask = raw_gate > 0
+        has_pos = pos_mask.any(dim=1)
+        fresh = needs_origin & has_pos
+        if valid_batch is not None:
+            fresh = fresh & valid_batch
+        first_idx = pos_mask.to(torch.long).argmax(dim=1)
+        batch_idx = torch.arange(k.shape[0], device=k.device)
+        k_first = k[batch_idx, first_idx].detach()
+        v_first = v[batch_idx, first_idx].detach()
+        if origin_unset:
+            if bool(fresh.any()):
+                key_origin = torch.where(fresh[:, None, None], k_first, torch.zeros_like(k_first))
+                value_origin = torch.where(fresh[:, None], v_first, torch.zeros_like(v_first))
                 if self.sketch is not None:
-                    feature_origin = k.new_zeros((*k[:, 0].shape[:-1], self.sketch.m))
-            key_origin = torch.where(fresh[:, None, None], k[:, 0].detach(), key_origin)
-            value_origin = torch.where(fresh[:, None], v[:, 0].detach(), value_origin)
+                    f_first = self.sketch.features(k_first)
+                    feature_origin = torch.where(fresh[:, None, None], f_first, torch.zeros_like(f_first))
+        else:
+            key_origin = torch.where(fresh[:, None, None], k_first, key_origin)
+            value_origin = torch.where(fresh[:, None], v_first, value_origin)
             if self.sketch is not None:
                 feature_origin = torch.where(fresh[:, None, None],
-                                             self.sketch.features(k[:, 0].detach()), feature_origin)
-        query = k - key_origin[:, None]
-        write_key = kw - key_origin[:, None]
-        values = (v - value_origin[:, None]).unsqueeze(-2).expand(-1, -1, c.n_trees, -1)
+                                             self.sketch.features(k_first), feature_origin)
+        if key_origin is not None:
+            query = k - key_origin[:, None]
+            write_key = kw - key_origin[:, None]
+            values = (v - value_origin[:, None]).unsqueeze(-2).expand(-1, -1, c.n_trees, -1)
+        else:
+            query = k
+            write_key = kw
+            values = v.unsqueeze(-2).expand(-1, -1, c.n_trees, -1)
         raw = contribution(write_key, values, self.lay)
         use_sketch = self.sketch is not None and state.extra.shape[2] > 1
         if use_sketch:
-            phi = self.sketch.features(trajectory) - feature_origin[:, None]
+            phi = self.sketch.features(trajectory)
+            if feature_origin is not None:
+                phi = phi - feature_origin[:, None]
             phi_r, phi_w = (phi[:, 1:], phi[:, :-1]) if c.write_lag else (phi, phi)
             raw_extra = self.sketch.contribution(write_key, phi_w, values)
         elapsed = k.shape[1]
@@ -341,7 +371,7 @@ class SHRFLayer(nn.Module):
             parent_var = variances[depth-1].gather(-1, rd.parent)
             between = (means[depth] - parent_mean).square().mean(-1) + 0.001*parent_var + 1e-5
             n, sigma2 = counts[depth], variances[depth]
-            lam = (shrinkage_lambda(n, sigma2, between, c.kappa_min, c.kappa_max)
+            lam = (shrinkage_lambda(n, sigma2, between, c.kappa_min, c.kappa_max).masked_fill(n <= 1e-8, 0)
                    if c.use_shrinkage else (n > 1e-8).to(k.dtype))
             correction = lam.unsqueeze(-1) * (pred - parent_pred)
             previous_pred = parent_pred + correction
@@ -375,7 +405,8 @@ class SHRFLayer(nn.Module):
                               torch.where(valid_batch[:, None, None], last_key, state.previous_key))
         state.count = end
         state.key_origin, state.value_origin, state.feature_origin = key_origin, value_origin, feature_origin
-        result = result + (counts[0] > 1e-8) * value_origin[:, None, None]
+        if value_origin is not None:
+            result = result + (counts[0] > 1e-8) * value_origin[:, None, None]
         if valid_batch is not None:
             result = result.masked_fill(~valid_batch[:, None, None, None], 0)
         return result.mean(-2), aux
@@ -391,7 +422,10 @@ class SHRFLayer(nn.Module):
         else:
             if strict:
                 self._check_owner(state)
-            if getattr(state, "_cow_shared", False):
+            need_clone = getattr(state, "_cow_shared", False) or (
+                not torch.is_inference_mode_enabled() and state.heap.is_inference()
+            )
+            if need_clone:
                 state.heap = state.heap.clone()
                 if state.extra.numel():
                     state.extra = state.extra.clone()
@@ -409,11 +443,12 @@ class SHRFLayer(nn.Module):
             raise ValueError("Expected write_weight with shape [batch, time]")
         valid_mask = normalize_mask(valid_mask, (B, T), x.device)
         if not T or not B:
-            with (stream_transaction() if strict else nullcontext()) as transaction:
+            with (stream_transaction() if (strict or state.tape is not None) else nullcontext()) as transaction:
                 if transaction is not None:
                     transaction.watch_aux(self)
-                aux = self.last_aux = x.new_zeros(())
-            return (x, state, aux) if return_aux else (x, state)
+                out = x.to(self.W_o.weight.dtype)
+                aux = self.last_aux = out.new_zeros(())
+            return (out, state, aux) if return_aux else (out, state)
 
         c = self.cfg
         if strict and supplied:
@@ -462,7 +497,7 @@ class SHRFLayer(nn.Module):
         if c.decay < 1 and chunk > 1:
             # Keep chunk-local inverse powers bounded even for very short half-lives.
             chunk = min(chunk, max(1, int(16 / -math.log(c.decay))))
-        with (stream_transaction() if strict else nullcontext()) as transaction:
+        with (stream_transaction() if (strict or state.tape is not None) else nullcontext()) as transaction:
             tx = transaction if (supplied and transaction is not None) else None
             if tx is not None:
                 tx.watch(state)
@@ -541,8 +576,9 @@ class SHRFLayer(nn.Module):
         base = extra = None
         used = 0
         truncated = False
+        peek_limit = None if (limit is None or limit >= (1 << 63) - 1) else limit + 1
         with closing(tape.iter_recover(tree, leaf, t_start, t_end, batch=batch,
-                                       limit=None if limit is None else limit + 1)) as pages:
+                                       limit=peek_limit)) as pages:
             for rows in pages:
                 stop = rows.found if limit is None else min(rows.found, limit - used)
                 truncated = stop < rows.found

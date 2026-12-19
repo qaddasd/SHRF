@@ -77,8 +77,14 @@ struct JoinGuard<'a> {
 impl Drop for JoinGuard<'_> {
     fn drop(&mut self) {
         for slot in self.slots {
+            let mut spins = 0u32;
             while slot.state.load(Ordering::Acquire) == STATE_READY {
-                std::hint::spin_loop();
+                if spins < 2048 {
+                    std::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
             }
         }
     }
@@ -162,12 +168,20 @@ impl MatvecPool {
         }
     }
 
+    fn resolve_threads(env_override: Option<&str>, available: usize) -> usize {
+        let requested = env_override
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(available);
+        requested.clamp(1, 64)
+    }
+
     pub(crate) fn global() -> &'static Self {
         static POOL: OnceLock<MatvecPool> = OnceLock::new();
         POOL.get_or_init(|| {
-            let max_threads = std::thread::available_parallelism()
-                .map_or(2, |p| p.get())
-                .clamp(1, 8);
+            let env_val = std::env::var("SHRF_NUM_THREADS").ok();
+            let available = std::thread::available_parallelism().map_or(2, |p| p.get());
+            let max_threads = Self::resolve_threads(env_val.as_deref(), available);
             Self::new(max_threads)
         })
     }
@@ -331,5 +345,27 @@ mod tests {
             sum.fetch_add((tid + 1) as u64, Ordering::Relaxed);
         });
         assert_eq!(sum.load(Ordering::Relaxed), 10);
+    }
+
+    #[test]
+    fn resolve_threads_scales_above_8_and_respects_env_override() {
+        assert_eq!(MatvecPool::resolve_threads(None, 12), 12);
+        assert_eq!(MatvecPool::resolve_threads(None, 32), 32);
+        assert_eq!(MatvecPool::resolve_threads(None, 128), 64);
+        assert_eq!(MatvecPool::resolve_threads(None, 0), 1);
+        assert_eq!(MatvecPool::resolve_threads(Some("16"), 12), 16);
+        assert_eq!(MatvecPool::resolve_threads(Some(" 4 "), 12), 4);
+        assert_eq!(MatvecPool::resolve_threads(Some("0"), 12), 12);
+        assert_eq!(MatvecPool::resolve_threads(Some("invalid"), 12), 12);
+        assert_eq!(MatvecPool::resolve_threads(Some("999"), 12), 64);
+
+        let pool = MatvecPool::new(12);
+        assert_eq!(pool.max_threads, 12);
+        let sum = AtomicU64::new(0);
+        pool.parallel_for(12, |tid, total| {
+            assert_eq!(total, 12);
+            sum.fetch_add((tid + 1) as u64, Ordering::Relaxed);
+        });
+        assert_eq!(sum.load(Ordering::Relaxed), 78);
     }
 }

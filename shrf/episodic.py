@@ -21,6 +21,7 @@ import torch
 
 # dtype and complete bytes are part of identity; Python hash collisions are not.
 KeyId: TypeAlias = tuple[str, tuple[int, ...], bytes]
+_CACHE_UNSET = object()
 
 
 def _key_hash(key_id: KeyId) -> int:
@@ -153,24 +154,38 @@ class EpisodicTier:
                 if backend == "rust":
                     raise
         self.backend = "rust" if self._rust is not None else "python"
+        self._closed = False
         self._facts: dict[KeyId, _Fact] = {}
         self._buckets: dict[int, list[KeyId]] = {}
         self._order: OrderedDict[KeyId, None] = OrderedDict()
         self._next_sequence = 0
+        self._nearest_f32_cache: object = _CACHE_UNSET
+        self._bank_cache: dict[tuple[int, int, torch.dtype], tuple[torch.Tensor, torch.Tensor]] = {}
+
+    def _invalidate_cache(self) -> None:
+        self._nearest_f32_cache = _CACHE_UNSET
+        self._bank_cache.clear()
+
+    def _ensure_open(self) -> None:
+        if getattr(self, "_closed", False):
+            raise RuntimeError("EpisodicTier is closed")
 
     def __len__(self) -> int:
+        self._ensure_open()
         if self._rust is not None:
             return len(self._rust)
         return len(self._facts)
 
     @property
     def revision_count(self) -> int:
+        self._ensure_open()
         if self._rust is not None:
             return self._rust.revision_count
         return sum(len(fact.revisions) for fact in self._facts.values())
 
     def probe_stats(self) -> dict[str, int | float] | None:
         """Return Robin-Hood SipHash probe telemetry when backed by Rust, else None."""
+        self._ensure_open()
         if self._rust is not None:
             return self._rust.probe_stats()
         return None
@@ -179,6 +194,8 @@ class EpisodicTier:
         if self._rust is not None:
             self._rust.close()
             self._rust = None
+        self._invalidate_cache()
+        self._closed = True
 
     def __enter__(self):
         return self
@@ -200,6 +217,7 @@ class EpisodicTier:
         self._bucket(key_id).append(key_id)
         self._facts[key_id] = fact
         self._order[key_id] = None
+        self._invalidate_cache()
 
     def _drop(self, key_id: KeyId) -> _Fact:
         fact = self._facts.pop(key_id)
@@ -208,6 +226,7 @@ class EpisodicTier:
         bucket.remove(key_id)
         if not bucket:
             del self._buckets[_key_hash(key_id)]
+        self._invalidate_cache()
         return fact
 
     @staticmethod
@@ -245,6 +264,7 @@ class EpisodicTier:
         are processed in order, so the last one is latest.  Input validation is
         completed before the tier is mutated; all input tensors are cloned.
         """
+        self._ensure_open()
         if self._rust is not None:
             return self._rust.write(keys, values, timestamps=timestamps, versions=versions)
         if not isinstance(keys, torch.Tensor) or not isinstance(values, torch.Tensor):
@@ -286,6 +306,8 @@ class EpisodicTier:
             if self.revisions_per_key is not None and len(fact.revisions) > self.revisions_per_key:
                 pruned.append(fact.revisions.pop(0)._clone())
             written.append(episode._clone())
+        if written:
+            self._invalidate_cache()
         return WriteResult(tuple(written), tuple(evicted), tuple(pruned))
 
     @staticmethod
@@ -297,6 +319,7 @@ class EpisodicTier:
 
     def query(self, key: torch.Tensor, *, occurrence: int = -1) -> Episode | None:
         """Return an exact key's latest or one-based nth retained revision."""
+        self._ensure_open()
         if self._rust is not None:
             return self._rust.query(key, occurrence=occurrence)
         occurrence = self._occurrence(occurrence)
@@ -320,11 +343,12 @@ class EpisodicTier:
         1. Approximate matching uses finite real vectors. This helper never creates or
         approximates a value: every result is a retained exact Episode.
         """
+        self._ensure_open()
         if self._rust is not None:
             return self._rust.nearest(key, top_k=top_k, tolerance=tolerance, cosine=cosine)
         if isinstance(top_k, bool) or not isinstance(top_k, Integral) or top_k < 1:
             raise ValueError("top_k must be a positive integer")
-        if tolerance is not None and (tolerance < 0 or not math.isfinite(tolerance)):
+        if tolerance is not None and (isinstance(tolerance, bool) or tolerance < 0 or not math.isfinite(tolerance)):
             raise ValueError("tolerance must be finite and non-negative")
         query = _cpu_vector(key, "key")
         if query.is_complex() or not torch.isfinite(query).all():
@@ -363,6 +387,43 @@ class EpisodicTier:
         ranked.sort(key=lambda row: (row[0], row[1]))
         return tuple(Match(episode._clone(), distance) for distance, _, episode in ranked[:top_k])
 
+    def _get_nearest_f32_cache(self) -> tuple[int, tuple[_Fact, ...], torch.Tensor] | None:
+        cached = self._nearest_f32_cache
+        if cached is not _CACHE_UNSET:
+            return cached  # type: ignore[return-value]
+        if not self._order:
+            empty = (0, (), torch.empty((0, 0), dtype=torch.float32))
+            self._nearest_f32_cache = empty
+            return empty
+        facts: list[_Fact] = []
+        vecs: list[torch.Tensor] = []
+        dim0: int | None = None
+        for key_id in self._order:
+            fact = self._facts[key_id]
+            k = fact.key
+            if k.dtype != torch.float32 or k.ndim != 1 or k.shape[0] == 0:
+                self._nearest_f32_cache = None
+                return None
+            if dim0 is None:
+                dim0 = k.shape[0]
+            elif k.shape[0] != dim0:
+                self._nearest_f32_cache = None
+                return None
+            facts.append(fact)
+            vecs.append(k)
+        bank = torch.stack(vecs, dim=0).contiguous()  # [N, D]
+        if not bool(torch.isfinite(bank).all()):
+            self._nearest_f32_cache = None
+            return None
+        row_amax = bank.abs().amax(dim=-1)
+        if bool(((row_amax >= 1e12) | ((row_amax > 0.0) & (row_amax < 1e-12))).any()):
+            self._nearest_f32_cache = None
+            return None
+        assert dim0 is not None
+        built = (dim0, tuple(facts), bank)
+        self._nearest_f32_cache = built
+        return built
+
     def _nearest_fast_f32(
         self,
         query: torch.Tensor,
@@ -371,24 +432,14 @@ class EpisodicTier:
         tolerance: float | None,
         cosine: bool,
     ) -> tuple[Match, ...] | None:
-        facts: list[_Fact] = []
-        vecs: list[torch.Tensor] = []
-        for key_id in self._order:
-            fact = self._facts[key_id]
-            if (
-                fact.key.shape != query.shape
-                or fact.key.dtype != torch.float32
-                or not torch.isfinite(fact.key).all()
-            ):
-                return None
-            amax = float(fact.key.abs().amax()) if fact.key.numel() else 0.0
-            if amax >= 1e12 or (0.0 < amax < 1e-12):
-                return None
-            facts.append(fact)
-            vecs.append(fact.key)
+        cached = self._get_nearest_f32_cache()
+        if cached is None:
+            return None
+        cached_dim, facts, bank = cached
         if not facts:
             return ()
-        bank = torch.stack(vecs, dim=0)  # [N, D]
+        if cached_dim != query.shape[0]:
+            return None
         from .rust_backend import native_episodic_distances
 
         native_dists = native_episodic_distances(bank, query, cosine=cosine)
@@ -398,8 +449,9 @@ class EpisodicTier:
             if cosine:
                 qn = torch.linalg.vector_norm(query)
                 bn = torch.linalg.vector_norm(bank, dim=-1)
-                denom = (bn * qn).clamp_min(1e-12)
-                sim = (bank @ query) / denom
+                q_u = query / qn.clamp_min(1e-30)
+                b_u = bank / bn.clamp_min(1e-30).unsqueeze(-1)
+                sim = b_u @ q_u
                 zero_mask = (qn == 0) | (bn == 0)
                 d_tensor = torch.where(zero_mask, torch.ones_like(sim), (1.0 - sim).clamp(0.0, 2.0))
             else:
@@ -415,21 +467,42 @@ class EpisodicTier:
 
     def export_bank(self, dim: int, val_dim: int, device=None, dtype=torch.float32) -> tuple[torch.Tensor, torch.Tensor]:
         """Return matching-shape [N, dim] keys and [N, val_dim] latest values for neural retrieval."""
+        self._ensure_open()
         if self._rust is not None:
             return self._rust.export_bank(dim, val_dim, device=device, dtype=dtype)
-        ks, vs = [], []
-        for key_id in self._order:
-            fact = self._facts[key_id]
-            ep = fact.revisions[-1]
-            if fact.key.shape == (dim,) and ep.value.shape == (val_dim,):
-                ks.append(fact.key)
-                vs.append(ep.value)
-        if not ks:
-            return torch.empty((0, dim), device=device, dtype=dtype), torch.empty((0, val_dim), device=device, dtype=dtype)
-        return (
-            torch.stack(ks, dim=0).to(device=device, dtype=dtype),
-            torch.stack(vs, dim=0).to(device=device, dtype=dtype),
-        )
+        cache_key = (dim, val_dim, dtype)
+        cached = self._bank_cache.get(cache_key)
+        if cached is None:
+            ks, vs = [], []
+            for key_id in self._order:
+                fact = self._facts[key_id]
+                ep = fact.revisions[-1]
+                if fact.key.shape == (dim,) and ep.value.shape == (val_dim,):
+                    ks.append(fact.key)
+                    vs.append(ep.value)
+            if not ks:
+                cached = (
+                    torch.empty((0, dim), dtype=dtype),
+                    torch.empty((0, val_dim), dtype=dtype),
+                )
+            else:
+                cached = (
+                    torch.stack(ks, dim=0).to(dtype=dtype).contiguous(),
+                    torch.stack(vs, dim=0).to(dtype=dtype).contiguous(),
+                )
+            if len(self._bank_cache) >= 4:
+                self._bank_cache.clear()
+            self._bank_cache[cache_key] = cached
+        k_cpu, v_cpu = cached
+        target_device = torch.device("cpu") if device is None else torch.device(device)
+        if k_cpu.shape[0] == 0:
+            return (
+                torch.empty((0, dim), device=target_device, dtype=dtype),
+                torch.empty((0, val_dim), device=target_device, dtype=dtype),
+            )
+        if target_device.type == "cpu":
+            return k_cpu.clone(), v_cpu.clone()
+        return k_cpu.to(device=target_device), v_cpu.to(device=target_device)
 
     def time_range(self, start: int | None = None, end: int | None = None, *,
                    key: torch.Tensor | None = None) -> tuple[Episode, ...]:
@@ -438,6 +511,7 @@ class EpisodicTier:
         Ordering is ``(timestamp, global write sequence)``.  An optional exact
         key restricts the result to that fact; unrelated facts are unaffected.
         """
+        self._ensure_open()
         if self._rust is not None:
             return self._rust.time_range(start, end, key=key)
         if start is not None:
@@ -446,12 +520,16 @@ class EpisodicTier:
             end = _integer(end, "end")
         if start is not None and end is not None and end < start:
             raise ValueError("end must not precede start")
-        key_id = None if key is None else _key_id(_cpu_vector(key, "key"))
         episodes = []
-        for candidate_id in self._order:
-            if key_id is not None and candidate_id != key_id:
-                continue
-            for episode in self._facts[candidate_id].revisions:
+        if key is not None:
+            fact = self._find(_key_id(_cpu_vector(key, "key")))
+            if fact is None:
+                return ()
+            facts_iter = (fact,)
+        else:
+            facts_iter = (self._facts[candidate_id] for candidate_id in self._order)
+        for fact in facts_iter:
+            for episode in fact.revisions:
                 if ((start is None or episode.timestamp >= start)
                         and (end is None or episode.timestamp < end)):
                     episodes.append(episode._clone())
@@ -460,6 +538,7 @@ class EpisodicTier:
 
     def erase(self, key: torch.Tensor, *, occurrence: int | None = None) -> tuple[Episode, ...]:
         """Erase one exact fact, or only its nth revision, returning what was removed."""
+        self._ensure_open()
         if self._rust is not None:
             return self._rust.erase(key, occurrence=occurrence)
         vector = _cpu_vector(key, "key")
@@ -481,10 +560,13 @@ class EpisodicTier:
         # Occurrences denote original write order and are not renumbered.
         if not fact.revisions:
             self._drop(key_id)
+        else:
+            self._invalidate_cache()
         return (removed._clone(),)
 
     def clear(self) -> int:
         """Erase every fact and revision; return the number of distinct keys removed."""
+        self._ensure_open()
         if self._rust is not None:
             return self._rust.clear()
         count = len(self)
@@ -492,10 +574,12 @@ class EpisodicTier:
         self._buckets.clear()
         self._order.clear()
         self._next_sequence = 0
+        self._invalidate_cache()
         return count
 
     def snapshot(self) -> dict:
         """Return an independent weights-only-safe snapshot (no tier objects)."""
+        self._ensure_open()
         if self._rust is not None:
             return self._rust.snapshot()
         facts = []
@@ -531,41 +615,63 @@ class EpisodicTier:
                 tier.revisions_per_key = rust_tier.revisions_per_key
                 tier._rust = rust_tier
                 tier.backend = "rust"
+                tier._closed = False
                 tier._facts = {}
                 tier._buckets = {}
                 tier._order = OrderedDict()
                 tier._next_sequence = 0
+                tier._nearest_f32_cache = _CACHE_UNSET
+                tier._bank_cache = {}
                 return tier
-        tier = cls(snapshot["capacity"], revisions_per_key=snapshot.get("revisions_per_key"), backend="python")
-        next_sequence = _integer(snapshot["next_sequence"], "next_sequence")
-        if next_sequence < 0 or not isinstance(snapshot["facts"], list):
+        try:
+            tier = cls(snapshot["capacity"], revisions_per_key=snapshot.get("revisions_per_key"), backend="python")
+            next_sequence = _integer(snapshot["next_sequence"], "next_sequence")
+            raw_facts = snapshot["facts"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError("malformed episodic snapshot") from exc
+        if next_sequence < 0 or not isinstance(raw_facts, list):
             raise ValueError("invalid episodic snapshot")
-        if len(snapshot["facts"]) > tier.capacity:
+        if len(raw_facts) > tier.capacity:
             raise ValueError("snapshot exceeds capacity")
         sequences = set()
-        for raw_fact in snapshot["facts"]:
-            key = _cpu_vector(raw_fact["key"], "snapshot key")
+        prev_insertion = -1
+        for raw_fact in raw_facts:
+            if not isinstance(raw_fact, Mapping):
+                raise ValueError("malformed fact in snapshot")
+            try:
+                key = _cpu_vector(raw_fact["key"], "snapshot key")
+                raw_revs = raw_fact["revisions"]
+                insertion = _integer(raw_fact["insertion"], "insertion")
+                occurrence_count = _integer(raw_fact["occurrence_count"], "occurrence_count")
+            except (KeyError, TypeError) as exc:
+                raise ValueError("malformed fact in snapshot") from exc
             key_id = _key_id(key)
-            if tier._find(key_id) is not None or not isinstance(raw_fact["revisions"], list):
+            if tier._find(key_id) is not None or not isinstance(raw_revs, list):
                 raise ValueError("duplicate or malformed fact in snapshot")
-            insertion = _integer(raw_fact["insertion"], "insertion")
-            occurrence_count = _integer(raw_fact["occurrence_count"], "occurrence_count")
+            if insertion <= prev_insertion or insertion >= next_sequence:
+                raise ValueError("non-monotonic or invalid fact insertion order in snapshot")
+            prev_insertion = insertion
             fact = _Fact(key, insertion, [], occurrence_count)
-            if not raw_fact["revisions"]:
+            if not raw_revs:
                 raise ValueError("snapshot facts must have revisions")
-            if tier.revisions_per_key is not None and len(raw_fact["revisions"]) > tier.revisions_per_key:
+            if tier.revisions_per_key is not None and len(raw_revs) > tier.revisions_per_key:
                 raise ValueError("snapshot exceeds revisions_per_key")
             previous_occurrence = 0
-            for raw in raw_fact["revisions"]:
-                value = _cpu_vector(raw["value"], "snapshot value")
-                timestamp = _integer(raw["timestamp"], "timestamp")
-                version = _integer(raw["version"], "version")
-                occurrence = _integer(raw["occurrence"], "occurrence")
-                sequence = _integer(raw["sequence"], "sequence")
+            for raw in raw_revs:
+                if not isinstance(raw, Mapping):
+                    raise ValueError("malformed revision in snapshot")
+                try:
+                    value = _cpu_vector(raw["value"], "snapshot value")
+                    timestamp = _integer(raw["timestamp"], "timestamp")
+                    version = _integer(raw["version"], "version")
+                    occurrence = _integer(raw["occurrence"], "occurrence")
+                    sequence = _integer(raw["sequence"], "sequence")
+                except (KeyError, TypeError) as exc:
+                    raise ValueError("malformed revision in snapshot") from exc
                 if (occurrence <= previous_occurrence or occurrence > occurrence_count
                         or version < 0 or sequence < 0
-                        or sequence >= next_sequence or sequence in sequences
-                        or insertion < 0 or insertion >= next_sequence):
+                        or sequence < insertion
+                        or sequence >= next_sequence or sequence in sequences):
                     raise ValueError("invalid revision metadata in snapshot")
                 if fact.revisions and sequence <= fact.revisions[-1].sequence:
                     raise ValueError("non-monotonic revision order in snapshot")

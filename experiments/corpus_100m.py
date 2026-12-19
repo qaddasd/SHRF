@@ -79,7 +79,7 @@ def morethought_text(path):
             continue
         prompt, answer = user.get("content"), assistant.get("content")
         if isinstance(prompt, str) and isinstance(answer, str):
-            if not any(tag in answer.casefold() for tag in ("<think", "</think", "<tool", "<|")):
+            if not SERVICE_MARKUP.search(prompt) and not SERVICE_MARKUP.search(answer):
                 yield ReasoningCase("en", prompt.strip(), answer.strip(), source="MoreThought")
 
 
@@ -201,6 +201,7 @@ def prepare(args):
             source_counts[source] += 1
             if (not case.prompt or not case.answer or len(case.prompt) > 850
                     or len(case.work)+len(case.answer) > 4000
+                    or SERVICE_MARKUP.search(case.prompt)
                     or SERVICE_MARKUP.search(case.work+case.answer)):
                 continue
             key = reserved_prompt_key(case.prompt)
@@ -229,11 +230,21 @@ def prepare(args):
              for text in (case.prompt, case.work, case.answer)), args.vocab_size,
         )
 
+    max_val_examples = getattr(args, "max_val_examples", None)
+    if max_val_examples is not None and max_val_examples < 0:
+        raise ValueError("max_val_examples must be nonnegative (0 = uncapped)")
+
     def tokenize(groups, *, evaluation):
         result = {}
         for source, cases in groups.items():
             rng.shuffle(cases)
             encoded = []
+            cap = None
+            if evaluation:
+                if max_val_examples is not None:
+                    cap = None if max_val_examples == 0 else max_val_examples
+                elif not source.endswith("-test"):
+                    cap = 32
             for case in cases:
                 row = encode(case, tokenizer, args.context, allow_prefix=False)
                 if row is not None:
@@ -242,7 +253,7 @@ def prepare(args):
                         for index in range(labels.index(FINAL)+1, labels.index(END)):
                             weights[index] = args.gsm_answer_weight
                     encoded.append(row)
-                if evaluation and len(encoded) == 32:
+                if cap is not None and len(encoded) >= cap:
                     break
             if encoded:
                 result[source] = encoded
@@ -348,11 +359,15 @@ def main():
     parser.add_argument("--vocab-size", type=int, default=4096)
     parser.add_argument("--vocabulary-from", type=Path, help="Reuse the vocabulary of a previous corpus")
     parser.add_argument("--gsm-answer-weight", type=float, default=1.)
+    parser.add_argument("--max-val-examples", type=int, default=None,
+                        help="Optional cap on validation examples per split (0 = uncapped; default keeps official *-test splits uncapped and caps internal splits at 32)")
     parser.add_argument("--direct-math", action="store_true",
                         help="Add a separately prompted GSM8K answer-only training pool and test subset")
     args = parser.parse_args()
     if min(args.context, args.openmath_limit) < 1 or not 0 < args.gsm_answer_weight <= 20:
         parser.error("Context must be positive and GSM answer weight must be in (0, 20]")
+    if args.max_val_examples is not None and args.max_val_examples < 0:
+        parser.error("--max-val-examples must be nonnegative")
     if (args.chart_train is None) != (args.chart_test is None):
         parser.error("Pass both --chart-train and --chart-test")
     if args.chart_validation and not args.chart_train:

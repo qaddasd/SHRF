@@ -10,9 +10,9 @@
 //!   shrf-serve --self-test
 //!   shrf-serve --model <dir> [--tokenizer <path>] [--quant f32|q8|q4] [--host 127.0.0.1] [--port 8080]
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -22,13 +22,89 @@ use shrf_core::loader::{build_synthetic_model, load_model_dir};
 use shrf_core::quant::QuantMode;
 use shrf_core::tokenizer::BpeTokenizer;
 
+const MAX_CONCURRENT_CONNS: usize = 64;
+const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const OVERLOAD_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+
 struct ServerState {
     engine: Mutex<Box<DecoderEngine>>,
     tokenizer: BpeTokenizer,
     model_name: String,
     quant: QuantMode,
+    vocab_size: usize,
+    weight_bytes: usize,
     eos_token_id: Option<u32>,
     req_counter: AtomicU64,
+    active_conns: AtomicUsize,
+    max_conns: usize,
+}
+
+struct ConnGuard {
+    state: Arc<ServerState>,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.state.active_conns.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn(state: &Arc<ServerState>) -> Option<ConnGuard> {
+    let mut cur = state.active_conns.load(Ordering::Acquire);
+    loop {
+        if cur >= state.max_conns {
+            return None;
+        }
+        match state.active_conns.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return Some(ConnGuard {
+                    state: Arc::clone(state),
+                });
+            }
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn reject_overloaded(mut stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(OVERLOAD_WRITE_TIMEOUT));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let _ = stream.set_nodelay(true);
+    write_json_response(
+        &mut stream,
+        503,
+        "Service Unavailable",
+        r#"{"error":{"message":"server busy: maximum concurrent connections exceeded"}}"#,
+    );
+    // Half-close write side and drain any unread request bytes so the OS sends FIN (not RST).
+    let _ = stream.shutdown(Shutdown::Write);
+    let mut drain = [0u8; 512];
+    let _ = stream.read(&mut drain);
+}
+
+fn dispatch_connection(stream: TcpStream, state: &Arc<ServerState>) {
+    let Some(guard) = try_acquire_conn(state) else {
+        reject_overloaded(stream);
+        return;
+    };
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+    let st = Arc::clone(state);
+    if let Err(e) = std::thread::Builder::new()
+        .name("shrf-http".into())
+        .spawn(move || {
+            let _guard = guard;
+            handle_client(stream, st);
+        })
+    {
+        eprintln!("connection worker spawn failed: {e}");
+    }
 }
 
 fn unix_timestamp() -> u64 {
@@ -43,12 +119,25 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
+const MAX_HTTP_HEADER_LINE: u64 = 8192;
+const MAX_HTTP_HEADERS: usize = 64;
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, buf: &mut String) -> Result<usize, String> {
+    buf.clear();
+    let n = reader
+        .take(MAX_HTTP_HEADER_LINE + 1)
+        .read_line(buf)
+        .map_err(|e| format!("read header: {e}"))?;
+    if n as u64 > MAX_HTTP_HEADER_LINE && !buf.ends_with('\n') {
+        return Err("HTTP header line exceeds 8 KiB limit".into());
+    }
+    Ok(n)
+}
+
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     let mut reader = BufReader::new(stream.try_clone().map_err(|e| format!("clone: {e}"))?);
     let mut req_line = String::new();
-    let n = reader
-        .read_line(&mut req_line)
-        .map_err(|e| format!("read line: {e}"))?;
+    let n = read_bounded_line(&mut reader, &mut req_line)?;
     if n == 0 {
         return Err("empty request".into());
     }
@@ -60,17 +149,23 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     let path = parts[1].split('?').next().unwrap_or(parts[1]).to_string();
 
     let mut content_length = 0usize;
+    let mut header_count = 0usize;
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
-        let bytes = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("read header: {e}"))?;
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return Err("too many HTTP headers".into());
+        }
+        let bytes = read_bounded_line(&mut reader, &mut line)?;
         if bytes == 0 || line == "\r\n" || line == "\n" {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                content_length = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| "invalid Content-Length header".to_string())?;
             }
         }
     }
@@ -187,7 +282,7 @@ fn handle_completion(stream: &mut TcpStream, state: &ServerState, body: &[u8], i
             prompt_ids.push(0);
         }
     }
-    let vocab_sz = state.engine.lock().unwrap().vocab_size() as u32;
+    let vocab_sz = state.vocab_size as u32;
     for id in &mut prompt_ids {
         if *id >= vocab_sz {
             *id %= vocab_sz;
@@ -319,42 +414,46 @@ fn handle_completion(stream: &mut TcpStream, state: &ServerState, body: &[u8], i
 }
 
 fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-    let Ok(req) = read_http_request(&mut stream) else {
-        return;
-    };
-    match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/health") => {
-            let vocab = state.engine.lock().unwrap().vocab_size();
-            let mb = (state.engine.lock().unwrap().weight_bytes() as f64) / (1024.0 * 1024.0);
-            let body = format!(
-                "{{\"status\":\"ok\",\"model\":{},\"quant\":\"{}\",\"vocab_size\":{vocab},\"weight_mib\":{mb:.2}}}",
-                json_escape(&state.model_name),
-                state.quant.as_str()
-            );
-            write_json_response(&mut stream, 200, "OK", &body);
+    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+    if let Ok(req) = read_http_request(&mut stream) {
+        match (req.method.as_str(), req.path.as_str()) {
+            ("GET", "/health") => {
+                let vocab = state.vocab_size;
+                let mb = (state.weight_bytes as f64) / (1024.0 * 1024.0);
+                let body = format!(
+                    "{{\"status\":\"ok\",\"model\":{},\"quant\":\"{}\",\"vocab_size\":{vocab},\"weight_mib\":{mb:.2}}}",
+                    json_escape(&state.model_name),
+                    state.quant.as_str()
+                );
+                write_json_response(&mut stream, 200, "OK", &body);
+            }
+            ("GET", "/v1/models") => {
+                let body = format!(
+                    "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"owned_by\":\"shrf\"}}]}}",
+                    json_escape(&state.model_name)
+                );
+                write_json_response(&mut stream, 200, "OK", &body);
+            }
+            ("POST", "/v1/completions") => handle_completion(&mut stream, &state, &req.body, false),
+            ("POST", "/v1/chat/completions") => {
+                handle_completion(&mut stream, &state, &req.body, true)
+            }
+            ("OPTIONS", _) => {
+                let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+            _ => write_json_response(
+                &mut stream,
+                404,
+                "Not Found",
+                r#"{"error":{"message":"endpoint not found"}}"#,
+            ),
         }
-        ("GET", "/v1/models") => {
-            let body = format!(
-                "{{\"object\":\"list\",\"data\":[{{\"id\":{},\"object\":\"model\",\"owned_by\":\"shrf\"}}]}}",
-                json_escape(&state.model_name)
-            );
-            write_json_response(&mut stream, 200, "OK", &body);
-        }
-        ("POST", "/v1/completions") => handle_completion(&mut stream, &state, &req.body, false),
-        ("POST", "/v1/chat/completions") => handle_completion(&mut stream, &state, &req.body, true),
-        ("OPTIONS", _) => {
-            let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n";
-            let _ = stream.write_all(resp.as_bytes());
-        }
-        _ => write_json_response(
-            &mut stream,
-            404,
-            "Not Found",
-            r#"{"error":{"message":"endpoint not found"}}"#,
-        ),
     }
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
 fn send_http(addr: &str, raw_req: &str) -> Result<String, String> {
@@ -372,13 +471,19 @@ fn send_http(addr: &str, raw_req: &str) -> Result<String, String> {
 
 fn run_self_test() -> Result<(), String> {
     let eng = build_synthetic_model("hybrid_v3", 4, 64, 259, QuantMode::Q4_0)?;
+    let vocab_size = eng.vocab_size();
+    let weight_bytes = eng.weight_bytes();
     let state = Arc::new(ServerState {
         engine: Mutex::new(eng),
         tokenizer: BpeTokenizer::byte_fallback(),
         model_name: "shrf-hybrid-v3-selftest".into(),
         quant: QuantMode::Q4_0,
+        vocab_size,
+        weight_bytes,
         eos_token_id: Some(257),
         req_counter: AtomicU64::new(0),
+        active_conns: AtomicUsize::new(0),
+        max_conns: MAX_CONCURRENT_CONNS,
     });
 
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind: {e}"))?;
@@ -395,8 +500,7 @@ fn run_self_test() -> Result<(), String> {
             match listener.accept() {
                 Ok((stream, _)) => {
                     let _ = stream.set_nonblocking(false);
-                    let st = Arc::clone(&srv_state);
-                    std::thread::spawn(move || handle_client(stream, st));
+                    dispatch_connection(stream, &srv_state);
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                     std::thread::sleep(Duration::from_millis(2));
@@ -459,10 +563,25 @@ fn run_self_test() -> Result<(), String> {
         return Err(format!("POST /v1/chat/completions SSE failed: {r_chat}"));
     }
 
+    // 5. Bounded concurrency overload -> immediate 503 Service Unavailable
+    state
+        .active_conns
+        .store(MAX_CONCURRENT_CONNS, Ordering::Release);
+    let r_busy = send_http(
+        &addr_str,
+        "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )?;
+    state.active_conns.store(0, Ordering::Release);
+    if !r_busy.contains("503 Service Unavailable") {
+        stop.store(true, Ordering::Relaxed);
+        let _ = srv_thread.join();
+        return Err(format!("503 overload check failed: {r_busy}"));
+    }
+
     stop.store(true, Ordering::Relaxed);
     let _ = srv_thread.join();
     println!(
-        "SHRF-SERVE SELF-TEST PASSED (health=ok, models=ok, completions=ok, chat_sse=ok, quant=q4_0)"
+        "SHRF-SERVE SELF-TEST PASSED (health=ok, models=ok, completions=ok, chat_sse=ok, overload_503=ok, quant=q4_0)"
     );
     Ok(())
 }
@@ -574,22 +693,63 @@ fn main() {
         loaded.engine.vocab_size()
     );
 
+    let vocab_size = loaded.engine.vocab_size();
+    let weight_bytes = loaded.engine.weight_bytes();
     let state = Arc::new(ServerState {
         engine: Mutex::new(loaded.engine),
         tokenizer,
         model_name: loaded.model_name,
         quant,
+        vocab_size,
+        weight_bytes,
         eos_token_id: loaded.eos_token_id,
         req_counter: AtomicU64::new(0),
+        active_conns: AtomicUsize::new(0),
+        max_conns: MAX_CONCURRENT_CONNS,
     });
 
     for incoming in listener.incoming() {
         match incoming {
-            Ok(stream) => {
-                let st = Arc::clone(&state);
-                std::thread::spawn(move || handle_client(stream, st));
-            }
+            Ok(stream) => dispatch_connection(stream, &state),
             Err(e) => eprintln!("accept error: {e}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_concurrency_enforces_limit_and_releases_on_drop() {
+        let eng = build_synthetic_model("hybrid_v3", 1, 32, 64, QuantMode::Q8_0).unwrap();
+        let state = Arc::new(ServerState {
+            vocab_size: eng.vocab_size(),
+            weight_bytes: eng.weight_bytes(),
+            engine: Mutex::new(eng),
+            tokenizer: BpeTokenizer::byte_fallback(),
+            model_name: "test".into(),
+            quant: QuantMode::Q8_0,
+            eos_token_id: None,
+            req_counter: AtomicU64::new(0),
+            active_conns: AtomicUsize::new(0),
+            max_conns: 2,
+        });
+        let g1 = try_acquire_conn(&state).expect("slot 1");
+        let g2 = try_acquire_conn(&state).expect("slot 2");
+        assert!(try_acquire_conn(&state).is_none());
+        assert_eq!(state.active_conns.load(Ordering::Acquire), 2);
+        drop(g1);
+        assert_eq!(state.active_conns.load(Ordering::Acquire), 1);
+        let g3 = try_acquire_conn(&state).expect("slot 3 after release");
+        assert!(try_acquire_conn(&state).is_none());
+        drop(g2);
+        drop(g3);
+        assert_eq!(state.active_conns.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn self_test_end_to_end() {
+        run_self_test().expect("shrf-serve self-test must pass");
     }
 }

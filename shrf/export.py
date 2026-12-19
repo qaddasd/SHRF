@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import numpy as np
 import torch
@@ -25,6 +27,9 @@ _GGUF_TYPE_FLOAT32 = 6
 _GGUF_TYPE_BOOL = 7
 _GGUF_TYPE_STRING = 8
 _GGUF_TYPE_ARRAY = 9
+_GGUF_TYPE_UINT64 = 10
+_GGUF_TYPE_INT64 = 11
+_GGUF_TYPE_FLOAT64 = 12
 
 # GGML tensor quantization / storage types
 GGML_TYPE_F32 = 0
@@ -46,16 +51,46 @@ def _pack_gguf_kv(key: str, value: Any) -> bytes:
     elif isinstance(value, int):
         if 0 <= value <= 0xFFFFFFFF:
             out += struct.pack("<II", _GGUF_TYPE_UINT32, value)
-        else:
+        elif -0x80000000 <= value <= 0x7FFFFFFF:
             out += struct.pack("<Ii", _GGUF_TYPE_INT32, value)
+        elif 0 <= value <= 0xFFFFFFFFFFFFFFFF:
+            out += struct.pack("<IQ", _GGUF_TYPE_UINT64, value)
+        elif -0x8000000000000000 <= value <= 0x7FFFFFFFFFFFFFFF:
+            out += struct.pack("<Iq", _GGUF_TYPE_INT64, value)
+        else:
+            raise ValueError(f"GGUF integer out of 64-bit range for {key!r}: {value}")
     elif isinstance(value, float):
         out += struct.pack("<If", _GGUF_TYPE_FLOAT32, float(value))
     elif isinstance(value, str):
         out += struct.pack("<I", _GGUF_TYPE_STRING) + _pack_gguf_str(value)
     elif isinstance(value, (list, tuple)):
-        out += struct.pack("<IIQ", _GGUF_TYPE_ARRAY, _GGUF_TYPE_STRING, len(value))
-        for item in value:
-            out += _pack_gguf_str(str(item))
+        n = len(value)
+        if n == 0:
+            out += struct.pack("<IIQ", _GGUF_TYPE_ARRAY, _GGUF_TYPE_STRING, 0)
+        elif all(isinstance(item, bool) for item in value):
+            out += struct.pack("<IIQ", _GGUF_TYPE_ARRAY, _GGUF_TYPE_BOOL, n)
+            out += struct.pack(f"<{n}?", *value)
+        elif all(isinstance(item, int) and not isinstance(item, bool) for item in value):
+            min_v = min(value)
+            max_v = max(value)
+            if -0x80000000 <= min_v and max_v <= 0x7FFFFFFF:
+                out += struct.pack("<IIQ", _GGUF_TYPE_ARRAY, _GGUF_TYPE_INT32, n)
+                out += struct.pack(f"<{n}i", *value)
+            elif -0x8000000000000000 <= min_v and max_v <= 0x7FFFFFFFFFFFFFFF:
+                out += struct.pack("<IIQ", _GGUF_TYPE_ARRAY, _GGUF_TYPE_INT64, n)
+                out += struct.pack(f"<{n}q", *value)
+            elif 0 <= min_v and max_v <= 0xFFFFFFFFFFFFFFFF:
+                out += struct.pack("<IIQ", _GGUF_TYPE_ARRAY, _GGUF_TYPE_UINT64, n)
+                out += struct.pack(f"<{n}Q", *value)
+            else:
+                raise ValueError(f"GGUF integer array out of 64-bit range for {key!r}")
+        elif all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in value):
+            out += struct.pack("<IIQ", _GGUF_TYPE_ARRAY, _GGUF_TYPE_FLOAT32, n)
+            out += struct.pack(f"<{n}f", *(float(item) for item in value))
+        else:
+            out += struct.pack("<IIQ", _GGUF_TYPE_ARRAY, _GGUF_TYPE_STRING, n)
+            for item in value:
+                out += _pack_gguf_str(str(item))
     else:
         raise TypeError(f"Unsupported GGUF metadata value type for {key!r}: {type(value).__name__}")
     return bytes(out)
@@ -95,6 +130,120 @@ def dequantize_q8_0_gguf(raw: bytes, shape: tuple[int, ...]) -> np.ndarray:
     return (quants * scales).reshape(shape)
 
 
+_STREAM_CHUNK_ELEMS = 4 * 1024 * 1024  # ~16 MB working buffer per streaming chunk
+
+
+def _choose_ggml_type_and_nbytes(tensor: Tensor, quantize: str) -> tuple[int, int]:
+    """Determine GGML storage type and exact byte size without buffering payload bytes."""
+    numel = int(tensor.numel())
+    if tensor.is_floating_point():
+        if quantize == "q8_0" and tensor.ndim >= 2 and tensor.shape[-1] % _Q8_BLOCK_SIZE == 0:
+            # Check in bounded chunks whether any Q8_0 block's fp16 scale underflows to zero.
+            flat = tensor.detach().reshape(-1)
+            blocks_per_chunk = max(1, _STREAM_CHUNK_ELEMS // _Q8_BLOCK_SIZE)
+            elems_per_chunk = blocks_per_chunk * _Q8_BLOCK_SIZE
+            underflow = False
+            for start in range(0, numel, elems_per_chunk):
+                chunk = flat[start : start + elems_per_chunk].cpu().to(torch.float32).contiguous()
+                arr = chunk.numpy().reshape(-1, _Q8_BLOCK_SIZE)
+                max_abs = np.max(np.abs(arr), axis=1)
+                scales_f16 = (max_abs / 127.0).astype(np.float16).astype(np.float32)
+                if np.any((max_abs > 0.0) & (scales_f16 == 0.0)):
+                    underflow = True
+                    break
+            if not underflow:
+                return GGML_TYPE_Q8_0, (numel // _Q8_BLOCK_SIZE) * _Q8_BLOCK_BYTES
+        if quantize == "f16" and tensor.ndim >= 2:
+            return GGML_TYPE_F16, numel * 2
+    return GGML_TYPE_F32, numel * 4
+
+
+def _write_tensor_payload_gguf(fh, tensor: Tensor, ggml_type: int) -> int:
+    """Stream a single tensor's serialized GGML payload directly to ``fh`` in bounded chunks."""
+    flat = tensor.detach().reshape(-1)
+    numel = int(flat.numel())
+    written = 0
+    if ggml_type == GGML_TYPE_Q8_0:
+        blocks_per_chunk = max(1, _STREAM_CHUNK_ELEMS // _Q8_BLOCK_SIZE)
+        elems_per_chunk = blocks_per_chunk * _Q8_BLOCK_SIZE
+        for start in range(0, numel, elems_per_chunk):
+            chunk = flat[start : start + elems_per_chunk].cpu().to(torch.float32).contiguous()
+            raw = quantize_q8_0_gguf(chunk.view(-1, _Q8_BLOCK_SIZE))
+            fh.write(raw)
+            written += len(raw)
+        return written
+    if ggml_type == GGML_TYPE_F16:
+        for start in range(0, numel, _STREAM_CHUNK_ELEMS):
+            chunk = flat[start : start + _STREAM_CHUNK_ELEMS].cpu().to(torch.float16).contiguous()
+            raw = chunk.numpy().astype("<f2", copy=False).tobytes()
+            fh.write(raw)
+            written += len(raw)
+        return written
+    if ggml_type == GGML_TYPE_F32:
+        for start in range(0, numel, _STREAM_CHUNK_ELEMS):
+            chunk = flat[start : start + _STREAM_CHUNK_ELEMS].cpu().to(torch.float32).contiguous()
+            raw = chunk.numpy().astype("<f4", copy=False).tobytes()
+            fh.write(raw)
+            written += len(raw)
+        return written
+    raise ValueError(f"Unsupported GGML tensor type {ggml_type}")
+
+
+def _extract_gguf_tokenizer_kvs(tokenizer: Any) -> list[tuple[str, Any]]:
+    """Extract standard llama.cpp ``tokenizer.ggml.*`` metadata entries from a tokenizer."""
+    backend = getattr(tokenizer, "_hf", None)
+    tokens: list[str]
+    model_name: str
+
+    if backend is None and hasattr(tokenizer, "_tokens"):
+        tokens = []
+        for raw in tokenizer._tokens:
+            if isinstance(raw, bytes):
+                try:
+                    tokens.append(raw.decode("utf-8"))
+                except UnicodeDecodeError:
+                    tokens.append("".join(f"<0x{b:02X}>" for b in raw))
+            else:
+                tokens.append(str(raw))
+        model_name = "llama"
+    else:
+        src = backend if backend is not None else tokenizer
+        id_to_tok = getattr(src, "id_to_token", None)
+        if isinstance(id_to_tok, dict):
+            vocab_len = max((int(k) for k in id_to_tok.keys()), default=-1) + 1
+            tokens = [str(id_to_tok.get(i, "")) for i in range(vocab_len)]
+            model_name = "gpt2" if bool(getattr(src, "_use_byte_level", False)) else "llama"
+        elif hasattr(src, "get_vocab"):
+            vocab = src.get_vocab()
+            vocab_len = max((int(v) for v in vocab.values()), default=-1) + 1
+            tokens = [""] * vocab_len
+            for tok, idx in vocab.items():
+                tokens[int(idx)] = str(tok)
+            cls_name = type(src).__name__.lower()
+            model_name = "llama" if ("llama" in cls_name or "sentencepiece" in cls_name or "spm" in cls_name) else "gpt2"
+        else:
+            raise TypeError(
+                f"Cannot extract GGUF vocabulary from tokenizer of type {type(tokenizer).__name__}"
+            )
+
+    kvs: list[tuple[str, Any]] = [
+        ("tokenizer.ggml.model", model_name),
+        ("tokenizer.ggml.tokens", tokens),
+    ]
+    for attr, gguf_key in (
+        ("bos_token_id", "tokenizer.ggml.bos_token_id"),
+        ("eos_token_id", "tokenizer.ggml.eos_token_id"),
+        ("pad_token_id", "tokenizer.ggml.padding_token_id"),
+        ("unk_token_id", "tokenizer.ggml.unknown_token_id"),
+    ):
+        val = getattr(tokenizer, attr, None)
+        if val is None and backend is not None:
+            val = getattr(backend, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            kvs.append((gguf_key, int(val)))
+    return kvs
+
+
 def _tensor_payload_gguf(tensor: Tensor, quantize: str) -> tuple[int, bytes]:
     cpu_t = tensor.detach().cpu().contiguous()
     if quantize == "q8_0" and cpu_t.ndim >= 2 and cpu_t.shape[-1] % _Q8_BLOCK_SIZE == 0:
@@ -114,6 +263,7 @@ def export_gguf(
     *,
     quantize: str = "f32",
     alignment: int = GGUF_DEFAULT_ALIGNMENT,
+    tokenizer: Any | None = None,
 ) -> Path:
     """Export a SHRFForCausalLM (or SHRFDecoder) model to a GGUF v3 binary file."""
     if quantize not in ("f32", "f16", "q8_0"):
@@ -151,27 +301,27 @@ def export_gguf(
         ])
     else:
         kv_entries.append(("shrf.block_count", int(len(getattr(decoder, "blocks", ())))))
+    if tokenizer is not None:
+        kv_entries.extend(_extract_gguf_tokenizer_kvs(tokenizer))
 
     state = decoder.state_dict()
-    tensors_meta: list[tuple[str, tuple[int, ...], int, int, bytes]] = []
+    # Pass 1: compute tensor descriptors & offsets without holding serialized bytes in RAM.
+    tensors_meta: list[tuple[str, tuple[int, ...], int, int, int]] = []
     cur_off = 0
     for name, tensor in state.items():
-        if tensor.is_floating_point():
-            ggml_type, raw = _tensor_payload_gguf(tensor, quantize)
-        else:
-            ggml_type = GGML_TYPE_F32
-            raw = tensor.detach().cpu().to(torch.float32).contiguous().numpy().tobytes()
+        shape = tuple(int(d) for d in tensor.shape) if tensor.ndim > 0 else (1,)
+        ggml_type, nbytes = _choose_ggml_type_and_nbytes(tensor, quantize)
         pad = (alignment - (cur_off % alignment)) % alignment
         cur_off += pad
-        tensors_meta.append((name, tuple(tensor.shape), ggml_type, cur_off, raw))
-        cur_off += len(raw)
+        tensors_meta.append((name, shape, ggml_type, cur_off, nbytes))
+        cur_off += nbytes
 
     header = bytearray()
     header += GGUF_MAGIC
     header += struct.pack("<IQQ", GGUF_VERSION, len(tensors_meta), len(kv_entries))
     for key, value in kv_entries:
         header += _pack_gguf_kv(key, value)
-    for name, shape, ggml_type, offset, _raw in tensors_meta:
+    for name, shape, ggml_type, offset, _nbytes in tensors_meta:
         header += _pack_gguf_str(name)
         header += struct.pack("<I", len(shape))
         # GGML stores dimensions fastest-varying first (reversed from PyTorch row-major).
@@ -180,17 +330,29 @@ def export_gguf(
         header += struct.pack("<IQ", ggml_type, offset)
 
     header_pad = (alignment - (len(header) % alignment)) % alignment
-    with out_path.open("wb") as fh:
-        fh.write(header)
-        if header_pad:
-            fh.write(b"\x00" * header_pad)
-        written = 0
-        for _name, _shape, _gtype, offset, raw in tensors_meta:
-            if offset > written:
-                fh.write(b"\x00" * (offset - written))
-                written = offset
-            fh.write(raw)
-            written += len(raw)
+    tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{uuid4().hex}.tmp"
+    try:
+        # Pass 2: stream tensor payloads directly to a temporary file and rename atomically.
+        with tmp_path.open("wb") as fh:
+            fh.write(header)
+            if header_pad:
+                fh.write(b"\x00" * header_pad)
+            written = 0
+            for name, _shape, ggml_type, offset, expected_nbytes in tensors_meta:
+                if offset > written:
+                    fh.write(b"\x00" * (offset - written))
+                    written = offset
+                n_written = _write_tensor_payload_gguf(fh, state[name], ggml_type)
+                if n_written != expected_nbytes:
+                    raise RuntimeError(
+                        f"GGUF streaming size mismatch for {name!r}: wrote {n_written} != expected {expected_nbytes}"
+                    )
+                written += n_written
+            fh.flush()
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
     return out_path
 
 
@@ -210,6 +372,12 @@ def _read_gguf_val(fh, vtype: int) -> Any:
         return struct.unpack("<?", fh.read(1))[0]
     if vtype == _GGUF_TYPE_STRING:
         return _read_gguf_str(fh)
+    if vtype == _GGUF_TYPE_UINT64:
+        return struct.unpack("<Q", fh.read(8))[0]
+    if vtype == _GGUF_TYPE_INT64:
+        return struct.unpack("<q", fh.read(8))[0]
+    if vtype == _GGUF_TYPE_FLOAT64:
+        return struct.unpack("<d", fh.read(8))[0]
     if vtype == _GGUF_TYPE_ARRAY:
         elem_type, count = struct.unpack("<IQ", fh.read(12))
         return [_read_gguf_val(fh, elem_type) for _ in range(count)]
@@ -352,10 +520,12 @@ def _describe_state_layout(decoder: nn.Module) -> list[dict[str, Any]]:
         mem = block.mem
         if isinstance(mem, SHRFDeltaLayer):
             has_conv = bool(mem.cfg.use_short_conv and mem.cfg.short_conv_size > 1)
+            has_salt = bool(mem.cfg.randomized_routing or mem.cfg.dual_hash_routing)
             entry: dict[str, Any] = {
                 "index": idx,
                 "kind": "omega",
                 "has_conv": has_conv,
+                "has_salt": has_salt,
                 "has_local": block.local is not None,
             }
         elif isinstance(mem, AttentionLayer):
@@ -390,6 +560,8 @@ def _state_tensor_names(layout: list[dict[str, Any]]) -> tuple[list[str], set[st
             names.extend((f"layer_{i}_memory", f"layer_{i}_previous_key", f"layer_{i}_count"))
             if entry["has_conv"]:
                 names.append(f"layer_{i}_conv_state")
+            if entry.get("has_salt"):
+                names.append(f"layer_{i}_route_salt")
         elif kind == "attention":
             k_name, v_name = f"layer_{i}_k_cache", f"layer_{i}_v_cache"
             names.extend((k_name, v_name, f"layer_{i}_count"))
@@ -414,6 +586,8 @@ def _flatten_states(layout: list[dict[str, Any]], states: list[Any]) -> list[Ten
             flat.extend((mem_state.memory, mem_state.previous_key, mem_state.count))
             if entry["has_conv"]:
                 flat.append(mem_state.conv_state)
+            if entry.get("has_salt"):
+                flat.append(mem_state.route_salt)
         elif kind == "attention":
             flat.extend((mem_state.k_cache, mem_state.v_cache, mem_state.count))
         elif kind == "local":
@@ -437,11 +611,16 @@ def _unflatten_states(layout: list[dict[str, Any]], flat: tuple[Tensor, ...]) ->
             if entry["has_conv"]:
                 conv_state = flat[pos]
                 pos += 1
+            route_salt = None
+            if entry.get("has_salt"):
+                route_salt = flat[pos]
+                pos += 1
             mem_state: Any = SHRFDeltaState(
                 memory=memory,
                 previous_key=previous_key,
                 count=count,
                 conv_state=conv_state,
+                route_salt=route_salt,
             )
         elif kind == "attention":
             k_cache = flat[pos]

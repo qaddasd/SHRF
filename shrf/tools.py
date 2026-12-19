@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import math
 import operator
 import re
 from collections.abc import Callable
@@ -31,19 +32,45 @@ def safe_eval_math(expression: str) -> str:
     if len(expression) > 256:
         raise ValueError("Expression exceeds 256 characters")
     node = ast.parse(expression.strip(), mode="eval").body
+    max_nodes = 64
+    max_int_bits = 256
+    max_float_mag = 1e100
+    visited = 0
+
+    def _check_num(val):
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ValueError("Only real int/float values are allowed")
+        if isinstance(val, int):
+            if val.bit_length() > max_int_bits:
+                raise ValueError("Intermediate integer exceeds safe magnitude")
+        else:
+            if not math.isfinite(val) or abs(val) > max_float_mag:
+                raise ValueError("Intermediate float exceeds safe magnitude")
+        return val
 
     def _walk(cur):
-        if isinstance(cur, ast.Constant) and isinstance(cur.value, (int, float)):
-            return cur.value
+        nonlocal visited
+        visited += 1
+        if visited > max_nodes:
+            raise ValueError("Expression exceeds safe AST node limit")
+        if isinstance(cur, ast.Constant) and isinstance(cur.value, (int, float)) and not isinstance(cur.value, bool):
+            return _check_num(cur.value)
         if isinstance(cur, ast.UnaryOp) and isinstance(cur.op, (ast.USub, ast.UAdd)):
             val = _walk(cur.operand)
-            return -val if isinstance(cur.op, ast.USub) else val
+            return _check_num(-val if isinstance(cur.op, ast.USub) else val)
         if isinstance(cur, ast.BinOp) and type(cur.op) in _SAFE_OPS:
             left = _walk(cur.left)
             right = _walk(cur.right)
-            if isinstance(cur.op, ast.Pow) and isinstance(right, (int, float)) and abs(right) > 128:
-                raise ValueError("Exponent out of safe range")
-            return _SAFE_OPS[type(cur.op)](left, right)
+            if isinstance(cur.op, ast.Pow):
+                if abs(right) > 128:
+                    raise ValueError("Exponent out of safe range")
+                if isinstance(left, int) and isinstance(right, int) and right > 0:
+                    if left != 0 and left.bit_length() * right > max_int_bits:
+                        raise ValueError("Power result exceeds safe integer magnitude")
+                if left < 0 and isinstance(right, float) and not right.is_integer():
+                    raise ValueError("Complex roots are not supported")
+            out = _SAFE_OPS[type(cur.op)](left, right)
+            return _check_num(out)
         raise ValueError("Unsupported operation in arithmetic tool")
 
     res = _walk(node)
@@ -85,7 +112,7 @@ class ToolRegistry:
 
     def _run_memory_write(self, args: dict, cache: RecurrentCache | None) -> str:
         if cache is None or cache.episodic is None:
-            return "error: episodic memory is not attached to cache"
+            raise RuntimeError("episodic memory is not attached to cache")
         key_text = str(args.get("key", ""))
         val_text = str(args.get("value", ""))
         key_vec = _text_to_vec(key_text)
@@ -95,12 +122,12 @@ class ToolRegistry:
 
     def _run_memory_read(self, args: dict, cache: RecurrentCache | None) -> str:
         if cache is None or cache.episodic is None:
-            return "error: episodic memory is not attached to cache"
+            raise RuntimeError("episodic memory is not attached to cache")
         key_text = str(args.get("key", ""))
         key_vec = _text_to_vec(key_text)
         ep = cache.episodic.query(key_vec)
         if ep is None:
-            matches = cache.episodic.nearest(key_vec, top_k=1, cosine=True)
+            matches = cache.episodic.nearest(key_vec, top_k=1, tolerance=0.15, cosine=True)
             if not matches:
                 return "not_found"
             ep = matches[0].episode
@@ -119,6 +146,8 @@ class ToolRegistry:
 
 def _text_to_vec(text: str, width: int = 128) -> torch.Tensor:
     """Encode an arbitrary-length UTF-8 key into a fixed-width collision-resistant vector."""
+    if type(width) is not int or width < 64:
+        raise ValueError(f"width must be an integer >= 64 (got {width!r})")
     raw = text.encode("utf-8")
     prefix_len = max(0, width - 64)
     prefix = [float(b) for b in raw[:prefix_len]] + [0.0] * max(0, prefix_len - len(raw))
@@ -158,14 +187,24 @@ def generate_with_tools(
     max_new_tokens: int = 128,
     max_tool_rounds: int = 4,
     temperature: float = 0.0,
-    device: str | torch.device = "cpu",
+    device: str | torch.device | None = None,
 ) -> tuple[str, list[ToolCallRecord], RecurrentCache]:
     """Stream generation inside a single RecurrentCache with inline verified tool execution.
 
     Unlike naive prompt-rebuilding loops, tool results are streamed directly into the
     existing recurrent state without re-prefilling prior context.
     """
+    if not prompt_ids:
+        raise ValueError("prompt_ids must be non-empty")
     decoder = getattr(model, "model", model)
+    if device is None:
+        embed = getattr(decoder, "embed", None)
+        embed_w = getattr(embed, "weight", None)
+        if isinstance(embed_w, torch.Tensor):
+            device = embed_w.device
+        else:
+            first_param = next(decoder.parameters(), None) if hasattr(decoder, "parameters") else None
+            device = first_param.device if first_param is not None else torch.device("cpu")
     reg = ToolRegistry() if registry is None else registry
     ids = torch.tensor([prompt_ids], dtype=torch.long, device=device)
     logits, cache = decoder.prefill(ids, cache)
@@ -182,9 +221,21 @@ def generate_with_tools(
         while remaining > 0:
             step_logits = logits[0, -1]
             if temperature <= 0.0:
+                if torch.isnan(step_logits).any():
+                    raise ValueError("Non-finite (NaN) logits encountered during generation")
                 next_id = int(step_logits.argmax(dim=-1).item())
             else:
-                probs = (step_logits.float() / temperature).softmax(dim=-1)
+                eff_temp = max(float(temperature), 1e-5)
+                scaled = step_logits.float() / eff_temp
+                if torch.isnan(scaled).any() or torch.isposinf(scaled).any():
+                    raise ValueError("Non-finite logits encountered before sampling")
+                finite_mask = torch.isfinite(scaled)
+                if not finite_mask.any():
+                    raise ValueError("All logits are non-finite before sampling")
+                scaled = scaled - scaled[finite_mask].max()
+                probs = scaled.softmax(dim=-1)
+                if not torch.isfinite(probs).all() or float(probs.sum().item()) <= 0.0:
+                    raise ValueError("Invalid probability distribution before sampling")
                 next_id = int(torch.multinomial(probs, num_samples=1).item())
             remaining -= 1
             if eos_id is not None and next_id == eos_id:

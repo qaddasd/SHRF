@@ -43,8 +43,28 @@ class RMSNorm(nn.Module):
         return w * (scaled * inverse_rms).to(x.dtype)
 
 
-_NO_DECAY_EXACT = frozenset(("bias", "a_route", "short_conv.weight", "taps"))
-_NO_DECAY_SUFFIXES = (".bias", ".a_route", ".short_conv.weight", ".taps")
+_NO_DECAY_EXACT = frozenset((
+    "bias",
+    "a_route",
+    "a_rbias",
+    "o_norm",
+    "q_norm",
+    "k_norm",
+    "short_conv.weight",
+    "taps",
+    "image_positions",
+))
+_NO_DECAY_SUFFIXES = (
+    ".bias",
+    ".a_route",
+    ".a_rbias",
+    ".o_norm",
+    ".q_norm",
+    ".k_norm",
+    ".short_conv.weight",
+    ".taps",
+    ".image_positions",
+)
 
 
 def optimizer_param_groups(
@@ -85,6 +105,21 @@ def optimizer_param_groups(
     return groups
 
 
+def _use_fp32_amp_gemm_tensor(x: torch.Tensor, weight: torch.Tensor) -> bool:
+    if (
+        not x.is_cuda
+        or x.ndim < 3
+        or x.shape[1] <= 1
+        or weight.dtype != torch.float32
+        or not torch.is_autocast_enabled("cuda")
+        or torch.get_autocast_dtype("cuda") != torch.float16
+    ):
+        return False
+    from ._cuda_ops import cuda_fp16_gemm_faster
+
+    return not cuda_fp16_gemm_faster(x.device)
+
+
 class SwiGLU(nn.Module):
     def __init__(self, d: int, hidden: int):
         super().__init__()
@@ -93,29 +128,74 @@ class SwiGLU(nn.Module):
         self.w2 = nn.Linear(hidden, d, bias=False)
 
     def forward(self, x):
+        if _use_fp32_amp_gemm_tensor(x, self.w1.weight):
+            with torch.autocast(device_type="cuda", enabled=False):
+                xf = x.float()
+                return self.w2(nn.functional.silu(self.w1(xf)) * self.w3(xf))
         return self.w2(nn.functional.silu(self.w1(x)) * self.w3(x))
 
 
 class SwiGLUMoE(nn.Module):
-    """Sparse Mixture-of-Experts SwiGLU FFN with Switch-style load-balancing aux loss."""
+    """Sparse Mixture-of-Experts SwiGLU FFN with Switch-style or aux-loss-free routing."""
 
-    def __init__(self, d: int, hidden: int, num_experts: int = 4, top_k: int = 2,
-                 aux_weight: float = 0.01):
+    def __init__(
+        self,
+        d: int,
+        hidden: int,
+        num_experts: int = 4,
+        top_k: int = 2,
+        aux_weight: float = 0.01,
+        aux_loss_free: bool = False,
+        aux_free_bias_lr: float = 0.001,
+        shared_expert: bool = False,
+    ):
         super().__init__()
         if num_experts < 2 or not 1 <= top_k <= num_experts:
             raise ValueError("MoE requires num_experts >= 2 and 1 <= top_k <= num_experts")
+        if not math.isfinite(aux_free_bias_lr) or aux_free_bias_lr < 0.0:
+            raise ValueError("aux_free_bias_lr must be finite and non-negative")
         self.num_experts = num_experts
         self.top_k = top_k
         self.aux_weight = aux_weight
+        self.aux_loss_free = bool(aux_loss_free)
+        self.aux_free_bias_lr = float(aux_free_bias_lr)
         self.router = nn.Linear(d, num_experts, bias=False)
         self.experts = nn.ModuleList(SwiGLU(d, hidden) for _ in range(num_experts))
+        if self.aux_loss_free:
+            self.register_buffer("router_bias", torch.zeros(num_experts, dtype=torch.float32))
+        else:
+            self.register_buffer("router_bias", None)
+        self.shared_expert = SwiGLU(d, hidden) if shared_expert else None
         self.last_aux = 0.0
+        self._expert_cache: tuple[tuple, torch.Tensor, torch.Tensor] | None = None
+
+    def _get_stacked_experts(self) -> tuple[torch.Tensor, torch.Tensor] | None:
+        weights = [p for e in self.experts for p in (e.w1.weight, e.w3.weight, e.w2.weight)]
+        if any(w.is_inference() for w in weights):
+            return None
+        key = tuple((w.data_ptr(), w._version, w.dtype, w.device) for w in weights)
+        cached = self._expert_cache
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2]
+        with torch.inference_mode(False), torch.no_grad():
+            w13 = torch.stack(
+                [torch.cat((e.w1.weight, e.w3.weight), dim=0) for e in self.experts], dim=0
+            )
+            w2 = torch.stack([e.w2.weight for e in self.experts], dim=0)
+        self._expert_cache = (key, w13, w2)
+        return w13, w2
 
     def forward(self, x: torch.Tensor, *, valid_mask: torch.Tensor | None = None) -> torch.Tensor:
         flat = x.reshape(-1, x.shape[-1])
         logits = self.router(flat).float()
         probs = logits.softmax(dim=-1)
-        top_w, top_idx = probs.topk(self.top_k, dim=-1)
+        if self.aux_loss_free and self.router_bias is not None:
+            # DeepSeek-V3 aux-loss-free routing: bias adjusts top-k selection only, not gating weights top_w.
+            sel_scores = probs + self.router_bias.to(dtype=probs.dtype)
+            _, top_idx = sel_scores.topk(self.top_k, dim=-1)
+            top_w = probs.gather(-1, top_idx)
+        else:
+            top_w, top_idx = probs.topk(self.top_k, dim=-1)
         top_w = (top_w / top_w.sum(dim=-1, keepdim=True).clamp_min(1e-8)).to(x.dtype)
 
         flat_valid = None if valid_mask is None else valid_mask.reshape(-1)
@@ -124,8 +204,31 @@ class SwiGLUMoE(nn.Module):
             top_w = top_w * w_tok.to(top_w.dtype)
 
         tracing = torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
-        # Load-balancing loss: N * sum_e(f_e * P_e), excluding padding tokens when valid_mask is given.
-        if self.aux_weight != 0.0 and not tracing and flat.shape[0] > 0:
+        compiling = torch.compiler.is_compiling()
+        if self.aux_loss_free:
+            self.last_aux = x.new_zeros(())
+            if (
+                self.training
+                and self.router_bias is not None
+                and self.aux_free_bias_lr > 0.0
+                and not tracing
+                and flat.shape[0] > 0
+            ):
+                with torch.no_grad():
+                    one_hot = F.one_hot(top_idx, self.num_experts).to(torch.float32).mean(dim=1)
+                    if flat_valid is not None:
+                        w_tok_f = flat_valid.to(torch.float32).unsqueeze(-1)
+                        valid_sum = w_tok_f.sum()
+                        has_valid = (valid_sum > 0).to(torch.float32)
+                        load_e = (one_hot * w_tok_f).sum(dim=0) / valid_sum.clamp_min(1.0)
+                    else:
+                        has_valid = 1.0
+                        load_e = one_hot.mean(dim=0)
+                    target_load = 1.0 / self.num_experts
+                    delta = torch.sign(target_load - load_e) * (self.aux_free_bias_lr * has_valid)
+                    self.router_bias.add_(delta.to(self.router_bias.dtype))
+        elif self.aux_weight != 0.0 and not tracing and flat.shape[0] > 0:
+            # Load-balancing loss: N * sum_e(f_e * P_e), excluding padding tokens when valid_mask is given.
             one_hot = F.one_hot(top_idx, self.num_experts).to(probs.dtype).mean(dim=1)
             if flat_valid is not None:
                 w_tok = flat_valid.to(probs.dtype).unsqueeze(-1)
@@ -141,48 +244,96 @@ class SwiGLUMoE(nn.Module):
         else:
             self.last_aux = x.new_zeros(())
 
-        if tracing:
-            # Static trace/ONNX-safe dispatch: no bincount/tolist, works for any dynamic (B, T) and routing.
+        routed: torch.Tensor | None = None
+        if tracing or compiling:
+            # Static trace/ONNX/compile-safe dispatch: no bincount/tolist, works for any dynamic (B, T) and routing.
             expert_w = (
                 F.one_hot(top_idx, self.num_experts).to(top_w.dtype) * top_w.unsqueeze(-1)
             ).sum(dim=1)
-            out = self.experts[0](flat) * expert_w[:, 0:1]
+            out_flat = self.experts[0](flat) * expert_w[:, 0:1]
             for e_id in range(1, self.num_experts):
-                out = out + self.experts[e_id](flat) * expert_w[:, e_id : e_id + 1]
-            return out.reshape_as(x)
+                out_flat = out_flat + self.experts[e_id](flat) * expert_w[:, e_id : e_id + 1]
+            routed = out_flat.reshape_as(x)
+        else:
+            capturing = (not compiling) and x.is_cuda and torch.cuda.is_current_stream_capturing()
+            if (
+                not torch.is_grad_enabled()
+                and x.is_cuda
+                and flat.shape[0] > 0
+                and (capturing or flat.shape[0] * self.top_k <= 16)
+            ):
+                stacked = self._get_stacked_experts()
+                if stacked is not None:
+                    w13, w2 = stacked
+                    n_tok, d_in = flat.shape
+                    if self.num_experts <= 3 * n_tok * self.top_k:
+                        # Roofline-optimal zero-copy dense batched dispatch: reads each expert weight once
+                        # (avoids 3x index_select memcpy traffic) and stays 100% CUDA-Graph compatible.
+                        e_cnt = self.num_experts
+                        h_dim = w2.shape[2]
+                        h13 = F.linear(flat.to(w13.dtype), w13.reshape(e_cnt * 2 * h_dim, d_in)).view(
+                            n_tok, e_cnt, 2, h_dim
+                        )
+                        mid = F.silu(h13[:, :, 0, :]) * h13[:, :, 1, :]  # [N, E, H]
+                        y_all = torch.bmm(mid.transpose(0, 1), w2.transpose(1, 2)).transpose(0, 1)  # [N, E, D]
+                        y_sel = y_all.gather(1, top_idx.unsqueeze(-1).expand(-1, -1, d_in))
+                        out_acc = (y_sel * top_w.to(y_sel.dtype).unsqueeze(-1)).sum(dim=1)
+                        routed = out_acc.to(x.dtype).reshape_as(x)
+                    else:
+                        idx_flat = top_idx.reshape(-1)
+                        w13_sel = w13.index_select(0, idx_flat)
+                        w2_sel = w2.index_select(0, idx_flat)
+                        x_rep = flat.to(w13_sel.dtype).repeat_interleave(self.top_k, dim=0).unsqueeze(1)
+                        h13 = torch.bmm(x_rep, w13_sel.transpose(1, 2)).squeeze(1)
+                        h1, h3 = h13.chunk(2, dim=-1)
+                        mid = (F.silu(h1) * h3).unsqueeze(1)
+                        y_sel = torch.bmm(mid, w2_sel.transpose(1, 2)).squeeze(1)
+                        out_acc = (y_sel.view(n_tok, self.top_k, d_in) * top_w.to(y_sel.dtype).unsqueeze(-1)).sum(dim=1)
+                        routed = out_acc.to(x.dtype).reshape_as(x)
 
-        if flat.shape[0] == 1 and not torch.is_grad_enabled():
-            chosen = top_idx[0].tolist()
-            out_acc = self.experts[chosen[0]](flat) * top_w[0, 0]
-            for k_slot in range(1, self.top_k):
-                out_acc = out_acc + self.experts[chosen[k_slot]](flat) * top_w[0, k_slot]
-            return out_acc.reshape_as(x)
+            if routed is None and flat.shape[0] == 1 and not torch.is_grad_enabled():
+                chosen = top_idx[0].tolist()
+                out_acc = self.experts[chosen[0]](flat) * top_w[0, 0]
+                for k_slot in range(1, self.top_k):
+                    out_acc = out_acc + self.experts[chosen[k_slot]](flat) * top_w[0, k_slot]
+                routed = out_acc.reshape_as(x)
 
-        out = torch.zeros_like(flat)
-        flat_idx = top_idx.reshape(-1)
-        flat_w = top_w.reshape(-1, 1)
-        tok_idx = torch.arange(flat.shape[0], device=flat.device).repeat_interleave(self.top_k)
-        if flat_valid is not None:
-            keep = flat_valid.repeat_interleave(self.top_k)
-            flat_idx = flat_idx[keep]
-            flat_w = flat_w[keep]
-            tok_idx = tok_idx[keep]
-        if flat_idx.numel() > 0:
-            order = flat_idx.argsort(stable=False)
-            sorted_exp = flat_idx[order]
-            sorted_tok = tok_idx[order]
-            sorted_w = flat_w[order]
-            counts = torch.bincount(sorted_exp, minlength=self.num_experts).tolist()
-            sorted_in = flat.index_select(0, sorted_tok)
-            expert_outs = []
-            offset = 0
-            for e_id, count in enumerate(counts):
-                if count > 0:
-                    expert_outs.append(self.experts[e_id](sorted_in[offset : offset + count]) * sorted_w[offset : offset + count])
-                    offset += count
-            if expert_outs:
-                out.index_add_(0, sorted_tok, torch.cat(expert_outs, dim=0))
-        return out.reshape_as(x)
+            if routed is None:
+                out = torch.zeros_like(flat)
+                flat_idx = top_idx.reshape(-1)
+                flat_w = top_w.reshape(-1, 1)
+                tok_idx = torch.arange(flat.shape[0], device=flat.device).repeat_interleave(self.top_k)
+                if flat_valid is not None:
+                    keep = flat_valid.repeat_interleave(self.top_k)
+                    flat_idx = flat_idx[keep]
+                    flat_w = flat_w[keep]
+                    tok_idx = tok_idx[keep]
+                if flat_idx.numel() > 0:
+                    order = flat_idx.argsort(stable=False)
+                    sorted_exp = flat_idx[order]
+                    sorted_tok = tok_idx[order]
+                    sorted_w = flat_w[order]
+                    counts = torch.bincount(sorted_exp, minlength=self.num_experts).tolist()
+                    sorted_in = flat.index_select(0, sorted_tok)
+                    expert_outs = []
+                    offset = 0
+                    for e_id, count in enumerate(counts):
+                        if count > 0:
+                            expert_outs.append(
+                                self.experts[e_id](sorted_in[offset : offset + count])
+                                * sorted_w[offset : offset + count]
+                            )
+                            offset += count
+                    if expert_outs:
+                        out.index_add_(0, sorted_tok, torch.cat(expert_outs, dim=0))
+                routed = out.reshape_as(x)
+
+        if self.shared_expert is not None:
+            shared_out = self.shared_expert(x)
+            if valid_mask is not None:
+                shared_out = shared_out.masked_fill(~valid_mask.reshape(x.shape[:-1]).unsqueeze(-1), 0)
+            routed = routed + shared_out
+        return routed
 
 
 class CausalLocalMixer(nn.Module):
@@ -326,7 +477,7 @@ class LlamaSHRFBlock(nn.Module):
         self.post_ln2 = RMSNorm(d, eps=norm_eps) if sandwich_norm else None
         self.last_aux = 0.0
 
-    def forward(self, x, state=None, *, write_weight=None, valid_mask=None, reset_mask=None):
+    def forward(self, x, state=None, *, write_weight=None, valid_mask=None, reset_mask=None, flex_block_mask=None):
         fast = is_fast_mode()
         valid_mask = normalize_mask(valid_mask, x.shape[:2], x.device)
         if reset_mask is not None:
@@ -343,6 +494,12 @@ class LlamaSHRFBlock(nn.Module):
                 if reset_mask is not None:
                     raise ValueError("reset_mask is not supported for classic SHRFLayer blocks")
                 h, state = self.mem(normalized, mem_state, write_weight=write_weight, valid_mask=valid_mask)
+            elif isinstance(self.mem, AttentionLayer):
+                h, state = self.mem(
+                    normalized, mem_state, write_weight=write_weight,
+                    valid_mask=valid_mask, reset_mask=reset_mask,
+                    flex_block_mask=flex_block_mask,
+                )
             else:
                 h, state = self.mem(
                     normalized, mem_state, write_weight=write_weight,

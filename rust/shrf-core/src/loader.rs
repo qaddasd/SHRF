@@ -108,12 +108,29 @@ impl SafetensorsReader {
             .get(name)
             .ok_or_else(|| format!("missing tensor {name}"))?
             .clone();
+        if end < start {
+            return Err(format!("invalid tensor bounds [{start}, {end}) for {name}"));
+        }
         let nbytes = usize::try_from(end - start)
             .map_err(|_| format!("tensor {name} size overflows usize"))?;
+        let file_len = self
+            .file
+            .metadata()
+            .map_err(|e| format!("metadata {name}: {e}"))?
+            .len();
         let seek_pos = self
             .data_offset
             .checked_add(start)
             .ok_or_else(|| format!("offset overflow for {name}"))?;
+        let end_pos = self
+            .data_offset
+            .checked_add(end)
+            .ok_or_else(|| format!("end offset overflow for {name}"))?;
+        if end_pos > file_len {
+            return Err(format!(
+                "tensor {name} end {end_pos} exceeds safetensors file length {file_len}"
+            ));
+        }
         self.file
             .seek(SeekFrom::Start(seek_pos))
             .map_err(|e| format!("seek {name}: {e}"))?;
@@ -290,6 +307,26 @@ pub struct LoadedModel {
     pub model_name: String,
 }
 
+fn checked_len(actual: usize, expected: usize, label: &str) -> Result<(), String> {
+    if actual != expected {
+        return Err(format!(
+            "{label} length mismatch: expected {expected} elements, got {actual}"
+        ));
+    }
+    Ok(())
+}
+
+fn push_checked(
+    dst: &mut Vec<f32>,
+    tensor: Vec<f32>,
+    expected: usize,
+    label: &str,
+) -> Result<(), String> {
+    checked_len(tensor.len(), expected, label)?;
+    dst.extend_from_slice(&tensor);
+    Ok(())
+}
+
 pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, String> {
     let cfg_bytes =
         std::fs::read(dir.join("config.json")).map_err(|e| format!("config.json: {e}"))?;
@@ -366,31 +403,76 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
     );
 
     let emb = sf.read_f32("embed.weight")?;
+    let vd = vocab
+        .checked_mul(d_model)
+        .ok_or("vocab_size * hidden_size overflow")?;
+    checked_len(emb.len(), vd, "embed.weight")?;
     let head = if !tied && sf.has("lm_head.weight") {
-        Some(sf.read_f32("lm_head.weight")?)
+        let h = sf.read_f32("lm_head.weight")?;
+        checked_len(h.len(), vd, "lm_head.weight")?;
+        Some(h)
     } else {
         None
     };
     let fnorm = sf.read_f32("final.weight")?;
+    checked_len(fnorm.len(), d_model, "final.weight")?;
     if !eng.set_embeddings(&emb, head.as_deref(), &fnorm) {
         return Err("set_embeddings failed".into());
     }
     if ponder_steps > 1 && sf.has("ponder_norm.weight") {
+        let dd = d_model
+            .checked_mul(d_model)
+            .ok_or("hidden_size^2 overflow")?;
         let pn = sf.read_f32("ponder_norm.weight")?;
         let pp = sf.read_f32("ponder_proj.weight")?;
         let phw = sf.read_f32("ponder_halt.weight")?;
         let phb = sf.read_f32("ponder_halt.bias")?;
+        checked_len(pn.len(), d_model, "ponder_norm.weight")?;
+        checked_len(pp.len(), dd, "ponder_proj.weight")?;
+        checked_len(phw.len(), d_model, "ponder_halt.weight")?;
+        checked_len(phb.len(), 1, "ponder_halt.bias")?;
         if !eng.set_ponder(&pn, &pp, &phw, phb[0]) {
             return Err("set_ponder failed".into());
         }
     }
 
-    let ltypes: Vec<String> = match cfg.get("layer_types").and_then(JsonVal::as_arr) {
-        Some(arr) => arr
+    let ltypes: Vec<String> = match cfg.get("layer_types") {
+        Some(JsonVal::Arr(arr)) => arr
             .iter()
             .filter_map(|v| v.as_str().map(ToString::to_string))
             .collect(),
-        None => vec!["omega".to_string(); n_layers],
+        Some(JsonVal::Str(preset)) => match preset.to_ascii_lowercase().as_str() {
+            "hybrid_v3" | "hybrid_3_1" => (0..n_layers)
+                .map(|idx| {
+                    if (idx + 1) % 4 == 0 || idx == n_layers - 1 {
+                        "gqa".to_string()
+                    } else {
+                        "omega".to_string()
+                    }
+                })
+                .collect(),
+            "hybrid_4_1" | "foundation" | "universal" => (0..n_layers)
+                .map(|idx| {
+                    if (idx + 1) % 5 == 0 || idx == n_layers - 1 {
+                        "gqa".to_string()
+                    } else {
+                        "omega".to_string()
+                    }
+                })
+                .collect(),
+            "hybrid_1_1" => (0..n_layers)
+                .map(|idx| {
+                    if idx % 2 == 0 {
+                        "omega".to_string()
+                    } else {
+                        "gqa".to_string()
+                    }
+                })
+                .collect(),
+            "gqa" | "swa" | "local" | "gated_local" => vec![preset.to_ascii_lowercase(); n_layers],
+            _ => vec!["omega".to_string(); n_layers],
+        },
+        _ => vec!["omega".to_string(); n_layers],
     };
 
     let eng_ptr: *mut DecoderEngine = &mut *eng;
@@ -398,21 +480,33 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
         let pfx = format!("blocks.{i}");
         let ln1 = sf.read_f32(&format!("{pfx}.ln1.weight"))?;
         let ln2 = sf.read_f32(&format!("{pfx}.ln2.weight"))?;
+        if ln1.len() != d_model || ln2.len() != d_model {
+            return Err(format!("block {i} ln1/ln2 length mismatch"));
+        }
         let pln1 = if sf.has(&format!("{pfx}.post_ln1.weight")) {
-            Some(sf.read_f32(&format!("{pfx}.post_ln1.weight"))?)
+            let v = sf.read_f32(&format!("{pfx}.post_ln1.weight"))?;
+            if v.len() != d_model {
+                return Err(format!("block {i} post_ln1 length mismatch"));
+            }
+            Some(v)
         } else {
             None
         };
         let pln2 = if sf.has(&format!("{pfx}.post_ln2.weight")) {
-            Some(sf.read_f32(&format!("{pfx}.post_ln2.weight"))?)
+            let v = sf.read_f32(&format!("{pfx}.post_ln2.weight"))?;
+            if v.len() != d_model {
+                return Err(format!("block {i} post_ln2 length mismatch"));
+            }
+            Some(v)
         } else {
             None
         };
         let mgw = if sf.has(&format!("{pfx}.memory_gate.weight")) {
-            Some((
-                sf.read_f32(&format!("{pfx}.memory_gate.weight"))?,
-                sf.read_f32(&format!("{pfx}.memory_gate.bias"))?[0],
-            ))
+            let mw = sf.read_f32(&format!("{pfx}.memory_gate.weight"))?;
+            let mb = sf.read_f32(&format!("{pfx}.memory_gate.bias"))?;
+            checked_len(mw.len(), d_model, &format!("{pfx}.memory_gate.weight"))?;
+            checked_len(mb.len(), 1, &format!("{pfx}.memory_gate.bias"))?;
+            Some((mw, mb[0]))
         } else {
             None
         };
@@ -420,33 +514,70 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
             let red = sf.read_f32(&format!("{pfx}.local.reduce.weight"))?;
             let taps = sf.read_f32(&format!("{pfx}.local.taps"))?;
             let exp = sf.read_f32(&format!("{pfx}.local.expand.weight"))?;
-            let rank = taps.len();
             let lags = cfg
                 .get("local_lags")
                 .and_then(JsonVal::as_usize)
                 .unwrap_or(3);
-            let r = rank / lags.max(1);
+            if lags == 0 {
+                return Err(format!("block {i} invalid local_lags=0"));
+            }
+            if taps.is_empty() || !taps.len().is_multiple_of(lags) {
+                return Err(format!(
+                    "block {i} local.taps length {} not a positive multiple of local_lags={lags}",
+                    taps.len()
+                ));
+            }
+            let r = taps.len() / lags;
+            let rd = r
+                .checked_mul(d_model)
+                .ok_or_else(|| format!("block {i} local projection size overflow"))?;
+            checked_len(red.len(), rd, &format!("{pfx}.local.reduce.weight"))?;
+            checked_len(exp.len(), rd, &format!("{pfx}.local.expand.weight"))?;
             Some((lags, r, red, taps, exp))
         } else {
             None
         };
 
+        if mlp_h == 0 || num_experts == 0 {
+            return Err(format!(
+                "block {i} invalid MLP config intermediate_size={mlp_h}, num_experts={num_experts}"
+            ));
+        }
+        let hd_len = mlp_h
+            .checked_mul(d_model)
+            .ok_or_else(|| format!("block {i} MLP weight size overflow"))?;
         let (router_w, w1, w3, w2) = if num_experts == 1 {
-            (
-                Vec::new(),
-                sf.read_f32(&format!("{pfx}.mlp.w1.weight"))?,
-                sf.read_f32(&format!("{pfx}.mlp.w3.weight"))?,
-                sf.read_f32(&format!("{pfx}.mlp.w2.weight"))?,
-            )
+            let mw1 = sf.read_f32(&format!("{pfx}.mlp.w1.weight"))?;
+            let mw3 = sf.read_f32(&format!("{pfx}.mlp.w3.weight"))?;
+            let mw2 = sf.read_f32(&format!("{pfx}.mlp.w2.weight"))?;
+            checked_len(mw1.len(), hd_len, &format!("{pfx}.mlp.w1.weight"))?;
+            checked_len(mw3.len(), hd_len, &format!("{pfx}.mlp.w3.weight"))?;
+            checked_len(mw2.len(), hd_len, &format!("{pfx}.mlp.w2.weight"))?;
+            (Vec::new(), mw1, mw3, mw2)
         } else {
+            if top_k_moe == 0 || top_k_moe > num_experts {
+                return Err(format!(
+                    "block {i} invalid MoE top_k={top_k_moe} for num_experts={num_experts}"
+                ));
+            }
+            let router_len = num_experts
+                .checked_mul(d_model)
+                .ok_or_else(|| format!("block {i} MoE router size overflow"))?;
             let rw = sf.read_f32(&format!("{pfx}.mlp.router.weight"))?;
-            let mut a1 = Vec::new();
-            let mut a3 = Vec::new();
-            let mut a2 = Vec::new();
+            checked_len(rw.len(), router_len, &format!("{pfx}.mlp.router.weight"))?;
+            let total_mlp = num_experts
+                .checked_mul(hd_len)
+                .ok_or_else(|| format!("block {i} MoE MLP total size overflow"))?;
+            let mut a1 = Vec::with_capacity(total_mlp);
+            let mut a3 = Vec::with_capacity(total_mlp);
+            let mut a2 = Vec::with_capacity(total_mlp);
             for e in 0..num_experts {
-                a1.extend_from_slice(&sf.read_f32(&format!("{pfx}.mlp.experts.{e}.w1.weight"))?);
-                a3.extend_from_slice(&sf.read_f32(&format!("{pfx}.mlp.experts.{e}.w3.weight"))?);
-                a2.extend_from_slice(&sf.read_f32(&format!("{pfx}.mlp.experts.{e}.w2.weight"))?);
+                let n1 = format!("{pfx}.mlp.experts.{e}.w1.weight");
+                let n3 = format!("{pfx}.mlp.experts.{e}.w3.weight");
+                let n2 = format!("{pfx}.mlp.experts.{e}.w2.weight");
+                push_checked(&mut a1, sf.read_f32(&n1)?, hd_len, &n1)?;
+                push_checked(&mut a3, sf.read_f32(&n3)?, hd_len, &n3)?;
+                push_checked(&mut a2, sf.read_f32(&n2)?, hd_len, &n2)?;
             }
             (rw, a1, a3, a2)
         };
@@ -523,14 +654,23 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
                 } else {
                     None
                 };
-                let conv_k = conv_w_opt
-                    .as_ref()
-                    .map(|cw| cw.len() / (2 * sem_h * r_k).max(1))
-                    .or_else(|| {
-                        dcfg.and_then(|c| c.get("short_conv_size"))
-                            .and_then(JsonVal::as_usize)
-                    })
-                    .unwrap_or(4);
+                let conv_k = if let Some(cw) = conv_w_opt.as_ref() {
+                    let conv_dim = 2usize
+                        .checked_mul(sem_h)
+                        .and_then(|v| v.checked_mul(r_k))
+                        .ok_or_else(|| format!("block {i} omega short_conv size overflow"))?;
+                    if conv_dim == 0 || cw.is_empty() || !cw.len().is_multiple_of(conv_dim) {
+                        return Err(format!(
+                            "block {i} short_conv.weight length {} is not a positive multiple of {conv_dim}",
+                            cw.len()
+                        ));
+                    }
+                    cw.len() / conv_dim
+                } else {
+                    dcfg.and_then(|c| c.get("short_conv_size"))
+                        .and_then(JsonVal::as_usize)
+                        .unwrap_or(4)
+                };
                 let use_onorm = usize::from(sf.has(&format!("{pfx}.mem.o_norm")));
                 let assoc_decay = usize::from(sf.has(&format!("{pfx}.mem.a_alpha.weight")));
                 let route_tau = dcfg
@@ -598,48 +738,114 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
                     dual_hash_routing,
                     route_salt,
                 };
-                let mut packed = Vec::new();
-                for sub in ["sq.weight", "sk.weight", "sv.weight"] {
-                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.{sub}"))?);
-                }
+                let layout = ocfg
+                    .layout()
+                    .ok_or_else(|| format!("block {i} invalid omega configuration"))?;
+                let mut packed = Vec::with_capacity(layout.weights_len);
+                let mut push_omega =
+                    |dst: &mut Vec<f32>, sub: &str, expected: usize| -> Result<(), String> {
+                        let full = format!("{pfx}.mem.{sub}");
+                        push_checked(dst, sf.read_f32(&full)?, expected, &full)
+                    };
+                push_omega(&mut packed, "sq.weight", layout.sk_off - layout.sq_off)?;
+                push_omega(&mut packed, "sk.weight", layout.sv_off - layout.sk_off)?;
+                push_omega(&mut packed, "sv.weight", layout.ak_off - layout.sv_off)?;
                 if ah > 0 {
-                    for sub in ["ak.weight", "aq_delta.weight", "av.weight"] {
-                        packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.{sub}"))?);
-                    }
+                    push_omega(&mut packed, "ak.weight", layout.aqd_off - layout.ak_off)?;
+                    push_omega(
+                        &mut packed,
+                        "aq_delta.weight",
+                        layout.av_off - layout.aqd_off,
+                    )?;
+                    push_omega(&mut packed, "av.weight", layout.sa_w_off - layout.av_off)?;
                 }
-                for sub in [
+                push_omega(
+                    &mut packed,
                     "s_alpha.weight",
+                    layout.sa_b_off - layout.sa_w_off,
+                )?;
+                push_omega(
+                    &mut packed,
                     "s_alpha.bias",
+                    layout.sb_w_off - layout.sa_b_off,
+                )?;
+                push_omega(
+                    &mut packed,
                     "s_beta.weight",
+                    layout.sb_b_off - layout.sb_w_off,
+                )?;
+                push_omega(
+                    &mut packed,
                     "s_beta.bias",
-                ] {
-                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.{sub}"))?);
-                }
+                    layout.route_off - layout.sb_b_off,
+                )?;
                 if ah > 0 {
-                    for sub in ["a_route", "a_rbias", "a_beta.weight", "a_beta.bias"] {
-                        packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.{sub}"))?);
-                    }
+                    push_omega(&mut packed, "a_route", layout.rbias_off - layout.route_off)?;
+                    push_omega(&mut packed, "a_rbias", layout.ab_w_off - layout.rbias_off)?;
+                    push_omega(
+                        &mut packed,
+                        "a_beta.weight",
+                        layout.ab_b_off - layout.ab_w_off,
+                    )?;
+                    push_omega(
+                        &mut packed,
+                        "a_beta.bias",
+                        layout.surp_off - layout.ab_b_off,
+                    )?;
                 }
                 if ocfg.has_surprise() {
-                    packed
-                        .extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.a_surprise.weight"))?);
+                    push_omega(
+                        &mut packed,
+                        "a_surprise.weight",
+                        layout.ogate_w_off - layout.surp_off,
+                    )?;
                 }
                 if use_ogate == 1 {
-                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.o_gate.weight"))?);
-                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.o_gate.bias"))?);
+                    push_omega(
+                        &mut packed,
+                        "o_gate.weight",
+                        layout.ogate_b_off - layout.ogate_w_off,
+                    )?;
+                    push_omega(
+                        &mut packed,
+                        "o_gate.bias",
+                        layout.conv_w_off - layout.ogate_b_off,
+                    )?;
                 }
                 if let Some(cw) = conv_w_opt {
-                    packed.extend_from_slice(&cw);
-                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.short_conv.bias"))?);
+                    push_checked(
+                        &mut packed,
+                        cw,
+                        layout.conv_b_off - layout.conv_w_off,
+                        &format!("{pfx}.mem.short_conv.weight"),
+                    )?;
+                    push_omega(
+                        &mut packed,
+                        "short_conv.bias",
+                        layout.onorm_off - layout.conv_b_off,
+                    )?;
                 }
                 if use_onorm == 1 {
-                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.o_norm"))?);
+                    push_omega(&mut packed, "o_norm", layout.aa_w_off - layout.onorm_off)?;
                 }
                 if assoc_decay == 1 && ah > 0 {
-                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.a_alpha.weight"))?);
-                    packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.a_alpha.bias"))?);
+                    push_omega(
+                        &mut packed,
+                        "a_alpha.weight",
+                        layout.aa_b_off - layout.aa_w_off,
+                    )?;
+                    push_omega(
+                        &mut packed,
+                        "a_alpha.bias",
+                        layout.wo_off - layout.aa_b_off,
+                    )?;
                 }
-                packed.extend_from_slice(&sf.read_f32(&format!("{pfx}.mem.W_o.weight"))?);
+                push_omega(&mut packed, "W_o.weight", layout.weights_len - layout.wo_off)?;
+                checked_len(
+                    packed.len(),
+                    layout.weights_len,
+                    &format!("{pfx}.mem packed omega weights"),
+                )?;
                 unsafe {
                     if !shrf_engine_add_omega_block_v2(eng_ptr, wrap, mlp, ocfg, packed.as_ptr()) {
                         return Err(format!("block {i} omega load failed"));
@@ -655,53 +861,89 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
                     .get("num_key_value_heads")
                     .and_then(JsonVal::as_usize)
                     .unwrap_or(nh);
+                if nh == 0 || nkv == 0 || nh % nkv != 0 {
+                    return Err(format!("block {i} invalid attention heads nh={nh}, nkv={nkv}"));
+                }
                 let hd = cfg
                     .get("head_dim")
                     .and_then(JsonVal::as_usize)
                     .unwrap_or(d_model / nh);
+                if hd == 0 {
+                    return Err(format!("block {i} invalid head_dim=0"));
+                }
+                let q_len = nh
+                    .checked_mul(hd)
+                    .ok_or_else(|| format!("block {i} attention q_len overflow"))?;
+                let kv_len = nkv
+                    .checked_mul(hd)
+                    .ok_or_else(|| format!("block {i} attention kv_len overflow"))?;
+                let qd_len = q_len
+                    .checked_mul(d_model)
+                    .ok_or_else(|| format!("block {i} attention q_proj size overflow"))?;
+                let kvd_len = kv_len
+                    .checked_mul(d_model)
+                    .ok_or_else(|| format!("block {i} attention kv_proj size overflow"))?;
                 let qw = sf.read_f32(&format!("{pfx}.mem.q_proj.weight"))?;
                 let kw = sf.read_f32(&format!("{pfx}.mem.k_proj.weight"))?;
                 let vw = sf.read_f32(&format!("{pfx}.mem.v_proj.weight"))?;
                 let ow = sf.read_f32(&format!("{pfx}.mem.o_proj.weight"))?;
+                checked_len(qw.len(), qd_len, &format!("{pfx}.mem.q_proj.weight"))?;
+                checked_len(kw.len(), kvd_len, &format!("{pfx}.mem.k_proj.weight"))?;
+                checked_len(vw.len(), kvd_len, &format!("{pfx}.mem.v_proj.weight"))?;
+                checked_len(ow.len(), qd_len, &format!("{pfx}.mem.o_proj.weight"))?;
                 let qb = if sf.has(&format!("{pfx}.mem.q_proj.bias")) {
-                    sf.read_f32(&format!("{pfx}.mem.q_proj.bias"))?
+                    let v = sf.read_f32(&format!("{pfx}.mem.q_proj.bias"))?;
+                    checked_len(v.len(), q_len, &format!("{pfx}.mem.q_proj.bias"))?;
+                    v
                 } else {
                     Vec::new()
                 };
                 let kb = if sf.has(&format!("{pfx}.mem.k_proj.bias")) {
-                    sf.read_f32(&format!("{pfx}.mem.k_proj.bias"))?
+                    let v = sf.read_f32(&format!("{pfx}.mem.k_proj.bias"))?;
+                    checked_len(v.len(), kv_len, &format!("{pfx}.mem.k_proj.bias"))?;
+                    v
                 } else {
                     Vec::new()
                 };
                 let vb = if sf.has(&format!("{pfx}.mem.v_proj.bias")) {
-                    sf.read_f32(&format!("{pfx}.mem.v_proj.bias"))?
+                    let v = sf.read_f32(&format!("{pfx}.mem.v_proj.bias"))?;
+                    checked_len(v.len(), kv_len, &format!("{pfx}.mem.v_proj.bias"))?;
+                    v
                 } else {
                     Vec::new()
                 };
                 let ob = if sf.has(&format!("{pfx}.mem.o_proj.bias")) {
-                    sf.read_f32(&format!("{pfx}.mem.o_proj.bias"))?
+                    let v = sf.read_f32(&format!("{pfx}.mem.o_proj.bias"))?;
+                    checked_len(v.len(), d_model, &format!("{pfx}.mem.o_proj.bias"))?;
+                    v
                 } else {
                     Vec::new()
                 };
                 let qn = sf.has(&format!("{pfx}.mem.q_norm"));
                 let (qnw, knw) = if qn {
-                    (
-                        sf.read_f32(&format!("{pfx}.mem.q_norm"))?,
-                        sf.read_f32(&format!("{pfx}.mem.k_norm"))?,
-                    )
+                    let qv = sf.read_f32(&format!("{pfx}.mem.q_norm"))?;
+                    let kv = sf.read_f32(&format!("{pfx}.mem.k_norm"))?;
+                    checked_len(qv.len(), hd, &format!("{pfx}.mem.q_norm"))?;
+                    checked_len(kv.len(), hd, &format!("{pfx}.mem.k_norm"))?;
+                    (qv, kv)
                 } else {
                     (Vec::new(), Vec::new())
                 };
                 let hg = sf.has(&format!("{pfx}.mem.gate_proj.weight"));
                 let (gw, gb) = if hg {
-                    (
-                        sf.read_f32(&format!("{pfx}.mem.gate_proj.weight"))?,
-                        if sf.has(&format!("{pfx}.mem.gate_proj.bias")) {
-                            sf.read_f32(&format!("{pfx}.mem.gate_proj.bias"))?
-                        } else {
-                            Vec::new()
-                        },
-                    )
+                    let gw_len = nh
+                        .checked_mul(d_model)
+                        .ok_or_else(|| format!("block {i} gate_proj size overflow"))?;
+                    let gwv = sf.read_f32(&format!("{pfx}.mem.gate_proj.weight"))?;
+                    checked_len(gwv.len(), gw_len, &format!("{pfx}.mem.gate_proj.weight"))?;
+                    let gbv = if sf.has(&format!("{pfx}.mem.gate_proj.bias")) {
+                        let v = sf.read_f32(&format!("{pfx}.mem.gate_proj.bias"))?;
+                        checked_len(v.len(), nh, &format!("{pfx}.mem.gate_proj.bias"))?;
+                        v
+                    } else {
+                        Vec::new()
+                    };
+                    (gwv, gbv)
                 } else {
                     (Vec::new(), Vec::new())
                 };
@@ -807,11 +1049,13 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
             "local" | "gated_local" => {
                 let gated = sf.has(&format!("{pfx}.mem.in_proj.weight"));
                 let taps = sf.read_f32(&format!("{pfx}.mem.taps"))?;
-                let (iw, ow, width, in_b_name, out_b_name) = if gated {
+                let (iw, ow, width, in_w_name, out_w_name, in_b_name, out_b_name) = if gated {
                     (
                         sf.read_f32(&format!("{pfx}.mem.in_proj.weight"))?,
                         sf.read_f32(&format!("{pfx}.mem.out_proj.weight"))?,
                         d_model,
+                        format!("{pfx}.mem.in_proj.weight"),
+                        format!("{pfx}.mem.out_proj.weight"),
                         format!("{pfx}.mem.in_proj.bias"),
                         format!("{pfx}.mem.out_proj.bias"),
                     )
@@ -822,22 +1066,52 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
                         cfg.get("local_rank")
                             .and_then(JsonVal::as_usize)
                             .unwrap_or(32),
+                        format!("{pfx}.mem.reduce.weight"),
+                        format!("{pfx}.mem.expand.weight"),
                         format!("{pfx}.mem.reduce.bias"),
                         format!("{pfx}.mem.expand.bias"),
                     )
                 };
+                if width == 0 {
+                    return Err(format!("block {i} invalid local width=0"));
+                }
+                if taps.is_empty() || !taps.len().is_multiple_of(width) {
+                    return Err(format!(
+                        "block {i} mem.taps length {} is not a positive multiple of width={width}",
+                        taps.len()
+                    ));
+                }
+                let lags = taps.len() / width;
+                let in_rows = if gated {
+                    3usize
+                        .checked_mul(d_model)
+                        .ok_or_else(|| format!("block {i} gated_local size overflow"))?
+                } else {
+                    width
+                };
+                let in_w_len = in_rows
+                    .checked_mul(d_model)
+                    .ok_or_else(|| format!("block {i} local in_proj size overflow"))?;
+                let out_w_len = d_model
+                    .checked_mul(width)
+                    .ok_or_else(|| format!("block {i} local out_proj size overflow"))?;
+                checked_len(iw.len(), in_w_len, &in_w_name)?;
+                checked_len(ow.len(), out_w_len, &out_w_name)?;
                 let has_bias = sf.has(&out_b_name) || sf.has(&in_b_name);
                 let in_b = if sf.has(&in_b_name) {
-                    sf.read_f32(&in_b_name)?
+                    let v = sf.read_f32(&in_b_name)?;
+                    checked_len(v.len(), in_rows, &in_b_name)?;
+                    v
                 } else {
                     Vec::new()
                 };
                 let out_b = if sf.has(&out_b_name) {
-                    sf.read_f32(&out_b_name)?
+                    let v = sf.read_f32(&out_b_name)?;
+                    checked_len(v.len(), d_model, &out_b_name)?;
+                    v
                 } else {
                     Vec::new()
                 };
-                let lags = taps.len() / width.max(1);
                 let spec = EngineLocalSpec {
                     gated: usize::from(gated),
                     include_current: usize::from(
@@ -1143,6 +1417,168 @@ mod tests {
         )
         .unwrap();
         assert!(SafetensorsStore::open_dir(&bad).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_model_dir_rejects_truncated_tensors_without_ub() {
+        let base = std::env::temp_dir().join(format!(
+            "shrf_loader_trunc_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let vocab = 16usize;
+        let d = 8usize;
+        let mlp_h = 12usize;
+        let nh = 2usize;
+        let nkv = 2usize;
+        let hd = 4usize;
+        let sem_h = 1usize;
+        let ah = 1usize;
+        let slots = 2usize;
+        let rk = 4usize;
+        let dv = 4usize;
+        let loc_lags = 2usize;
+        let loc_r = 4usize;
+
+        let config_json = format!(
+            r#"{{
+                "vocab_size": {vocab},
+                "hidden_size": {d},
+                "num_hidden_layers": 3,
+                "intermediate_size": {mlp_h},
+                "tie_word_embeddings": false,
+                "ponder_steps": 2,
+                "num_attention_heads": {nh},
+                "num_key_value_heads": {nkv},
+                "head_dim": {hd},
+                "local_lags": {loc_lags},
+                "local_rank": {loc_r},
+                "layer_types": ["omega", "gqa", "gated_local"],
+                "delta_config": {{
+                    "sem_heads": {sem_h},
+                    "assoc_heads": {ah},
+                    "assoc_slots": {slots},
+                    "assoc_top_k": 1,
+                    "r_key": {rk},
+                    "d_value": {dv}
+                }}
+            }}"#
+        );
+
+        let build_tensors = || -> Vec<(String, Vec<f32>)> {
+            let mut t: Vec<(String, Vec<f32>)> = vec![
+                ("embed.weight".into(), vec![0.05; vocab * d]),
+                ("lm_head.weight".into(), vec![0.05; vocab * d]),
+                ("final.weight".into(), vec![1.0; d]),
+                ("ponder_norm.weight".into(), vec![1.0; d]),
+                ("ponder_proj.weight".into(), vec![0.05; d * d]),
+                ("ponder_halt.weight".into(), vec![0.05; d]),
+                ("ponder_halt.bias".into(), vec![0.0]),
+            ];
+            for i in 0..3 {
+                let p = format!("blocks.{i}");
+                t.push((format!("{p}.ln1.weight"), vec![1.0; d]));
+                t.push((format!("{p}.ln2.weight"), vec![1.0; d]));
+                t.push((format!("{p}.mlp.w1.weight"), vec![0.05; mlp_h * d]));
+                t.push((format!("{p}.mlp.w3.weight"), vec![0.05; mlp_h * d]));
+                t.push((format!("{p}.mlp.w2.weight"), vec![0.05; d * mlp_h]));
+            }
+            // Block 0: omega + block.local wrapper
+            t.push(("blocks.0.local.reduce.weight".into(), vec![0.05; loc_r * d]));
+            t.push(("blocks.0.local.taps".into(), vec![0.1; loc_lags * loc_r]));
+            t.push(("blocks.0.local.expand.weight".into(), vec![0.05; d * loc_r]));
+            t.push(("blocks.0.mem.sq.weight".into(), vec![0.05; sem_h * rk * d]));
+            t.push(("blocks.0.mem.sk.weight".into(), vec![0.05; sem_h * rk * d]));
+            t.push(("blocks.0.mem.sv.weight".into(), vec![0.05; sem_h * dv * d]));
+            t.push(("blocks.0.mem.ak.weight".into(), vec![0.05; ah * rk * d]));
+            t.push(("blocks.0.mem.aq_delta.weight".into(), vec![0.05; ah * rk * d]));
+            t.push(("blocks.0.mem.av.weight".into(), vec![0.05; ah * dv * d]));
+            t.push(("blocks.0.mem.s_alpha.weight".into(), vec![0.05; sem_h * rk * d]));
+            t.push(("blocks.0.mem.s_alpha.bias".into(), vec![1.0; sem_h * rk]));
+            t.push(("blocks.0.mem.s_beta.weight".into(), vec![0.05; sem_h * d]));
+            t.push(("blocks.0.mem.s_beta.bias".into(), vec![0.0; sem_h]));
+            t.push(("blocks.0.mem.a_route".into(), vec![0.1; ah * slots * rk]));
+            t.push(("blocks.0.mem.a_rbias".into(), vec![0.0; ah * slots]));
+            t.push(("blocks.0.mem.a_beta.weight".into(), vec![0.05; ah * d]));
+            t.push(("blocks.0.mem.a_beta.bias".into(), vec![0.0; ah]));
+            t.push((
+                "blocks.0.mem.W_o.weight".into(),
+                vec![0.05; d * (sem_h + ah) * dv],
+            ));
+
+            // Block 1: gqa with biases, qk_norm, and gate_proj
+            t.push(("blocks.1.mem.q_proj.weight".into(), vec![0.05; nh * hd * d]));
+            t.push(("blocks.1.mem.k_proj.weight".into(), vec![0.05; nkv * hd * d]));
+            t.push(("blocks.1.mem.v_proj.weight".into(), vec![0.05; nkv * hd * d]));
+            t.push(("blocks.1.mem.o_proj.weight".into(), vec![0.05; d * nh * hd]));
+            t.push(("blocks.1.mem.q_proj.bias".into(), vec![0.0; nh * hd]));
+            t.push(("blocks.1.mem.k_proj.bias".into(), vec![0.0; nkv * hd]));
+            t.push(("blocks.1.mem.v_proj.bias".into(), vec![0.0; nkv * hd]));
+            t.push(("blocks.1.mem.o_proj.bias".into(), vec![0.0; d]));
+            t.push(("blocks.1.mem.q_norm".into(), vec![1.0; hd]));
+            t.push(("blocks.1.mem.k_norm".into(), vec![1.0; hd]));
+            t.push(("blocks.1.mem.gate_proj.weight".into(), vec![0.05; nh * d]));
+            t.push(("blocks.1.mem.gate_proj.bias".into(), vec![0.0; nh]));
+
+            // Block 2: gated_local with biases
+            t.push(("blocks.2.mem.in_proj.weight".into(), vec![0.05; 3 * d * d]));
+            t.push(("blocks.2.mem.in_proj.bias".into(), vec![0.0; 3 * d]));
+            t.push(("blocks.2.mem.taps".into(), vec![0.1; 2 * d]));
+            t.push(("blocks.2.mem.out_proj.weight".into(), vec![0.05; d * d]));
+            t.push(("blocks.2.mem.out_proj.bias".into(), vec![0.0; d]));
+            t
+        };
+
+        let write_case = |dir: &Path, tensors: &[(String, Vec<f32>)]| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("config.json"), &config_json).unwrap();
+            let refs: Vec<(&str, &[f32])> =
+                tensors.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+            write_minimal_safetensors(&dir.join("model.safetensors"), &refs);
+        };
+
+        // 1. Complete model loads cleanly.
+        let ok_dir = base.join("valid");
+        write_case(&ok_dir, &build_tensors());
+        assert!(load_model_dir(&ok_dir, QuantMode::F32).is_ok());
+
+        // 2. Truncating ANY tensor across embeddings, ponder, wrap.local, MLP, omega, gqa, gated_local must return Err cleanly.
+        for target in [
+            "embed.weight",
+            "lm_head.weight",
+            "final.weight",
+            "ponder_proj.weight",
+            "ponder_halt.bias",
+            "blocks.0.local.reduce.weight",
+            "blocks.0.local.taps",
+            "blocks.0.mlp.w1.weight",
+            "blocks.0.mem.W_o.weight",
+            "blocks.1.mem.q_proj.bias",
+            "blocks.1.mem.k_norm",
+            "blocks.1.mem.gate_proj.weight",
+            "blocks.1.mem.gate_proj.bias",
+            "blocks.2.mem.in_proj.weight",
+            "blocks.2.mem.out_proj.bias",
+            "blocks.2.mem.taps",
+        ] {
+            let mut tensors = build_tensors();
+            let entry = tensors
+                .iter_mut()
+                .find(|(name, _)| name == target)
+                .unwrap_or_else(|| panic!("missing test tensor {target}"));
+            entry.1.pop();
+            let bad_dir = base.join(format!("bad_{}", target.replace('.', "_")));
+            write_case(&bad_dir, &tensors);
+            let res = load_model_dir(&bad_dir, QuantMode::F32);
+            assert!(
+                res.is_err(),
+                "expected Err for truncated tensor {target}, got Ok"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

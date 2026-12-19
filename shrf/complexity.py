@@ -89,7 +89,7 @@ def build_report(c=None):
     shrf = memory_and_flops(c)
     rows = []
     for t in (128_000, 1_000_000, 10_000_000):
-        mha, gqa = (attention(c.d, width, t, c.layers) for width in (c.d, c.d//4))
+        mha, gqa = (attention(c.d, width, t, c.layers) for width in (c.d, c.d//8))
         rows.append({"tokens": t, "mha": mha, "gqa8": gqa,
                          "mha_hot_ratio": mha["kv_bytes"]/shrf["hot_fp32_bytes"],
                          "gqa8_hot_ratio": gqa["kv_bytes"]/shrf["hot_fp32_bytes"],

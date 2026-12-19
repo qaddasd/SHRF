@@ -234,7 +234,7 @@ impl ExactKey {
             return None;
         }
         let dim = self.shape[0];
-        if dim == 0 || self.bytes.len() != dim * 4 {
+        if dim == 0 || dim.checked_mul(4) != Some(self.bytes.len()) {
             return None;
         }
         let mut vec = Vec::with_capacity(dim);
@@ -1532,10 +1532,16 @@ pub unsafe extern "C" fn shrf_episodic_get_entry_rev(
         return -2;
     }
     if !rev.val_shape.is_empty() {
+        if out_val_shape.is_null() || !out_val_shape.is_aligned() {
+            return -1;
+        }
         slice::from_raw_parts_mut(out_val_shape, rev.val_shape.len())
             .copy_from_slice(&rev.val_shape);
     }
     if !rev.val_bytes.is_empty() {
+        if out_val_bytes.is_null() {
+            return -1;
+        }
         slice::from_raw_parts_mut(out_val_bytes, rev.val_bytes.len())
             .copy_from_slice(&rev.val_bytes);
     }
@@ -1558,7 +1564,14 @@ pub unsafe extern "C" fn shrf_episodic_last_evicted_key(
     key_bytes_cap: usize,
     out_key_nbytes: *mut usize,
 ) -> i32 {
-    if store.is_null() || !store.is_aligned() {
+    if store.is_null()
+        || !store.is_aligned()
+        || out_key_dtype.is_null()
+        || out_key_ndim.is_null()
+        || !out_key_ndim.is_aligned()
+        || out_key_nbytes.is_null()
+        || !out_key_nbytes.is_aligned()
+    {
         return -1;
     }
     let Some(ev) = (&*store).last_evicted.as_ref() else {
@@ -1571,9 +1584,15 @@ pub unsafe extern "C" fn shrf_episodic_last_evicted_key(
         return -2;
     }
     if !ev.key.shape.is_empty() {
+        if out_key_shape.is_null() || !out_key_shape.is_aligned() {
+            return -1;
+        }
         slice::from_raw_parts_mut(out_key_shape, ev.key.shape.len()).copy_from_slice(&ev.key.shape);
     }
     if !ev.key.bytes.is_empty() {
+        if out_key_bytes.is_null() {
+            return -1;
+        }
         slice::from_raw_parts_mut(out_key_bytes, ev.key.bytes.len()).copy_from_slice(&ev.key.bytes);
     }
     1
@@ -1598,7 +1617,16 @@ pub unsafe extern "C" fn shrf_episodic_last_removed_rev(
     out_val_nbytes: *mut usize,
     out_meta: *mut EpisodicRevisionMeta,
 ) -> i32 {
-    if store.is_null() || !store.is_aligned() {
+    if store.is_null()
+        || !store.is_aligned()
+        || out_val_dtype.is_null()
+        || out_val_ndim.is_null()
+        || !out_val_ndim.is_aligned()
+        || out_val_nbytes.is_null()
+        || !out_val_nbytes.is_aligned()
+        || out_meta.is_null()
+        || !out_meta.is_aligned()
+    {
         return -1;
     }
     let s = &*store;
@@ -1636,10 +1664,16 @@ pub unsafe extern "C" fn shrf_episodic_last_removed_rev(
         return -2;
     }
     if !rev.val_shape.is_empty() {
+        if out_val_shape.is_null() || !out_val_shape.is_aligned() {
+            return -1;
+        }
         slice::from_raw_parts_mut(out_val_shape, rev.val_shape.len())
             .copy_from_slice(&rev.val_shape);
     }
     if !rev.val_bytes.is_empty() {
+        if out_val_bytes.is_null() {
+            return -1;
+        }
         slice::from_raw_parts_mut(out_val_bytes, rev.val_bytes.len())
             .copy_from_slice(&rev.val_bytes);
     }
@@ -1672,7 +1706,13 @@ pub unsafe extern "C" fn shrf_episodic_restore_fact_begin(
     occurrence: u64,
     sequence: u64,
 ) -> usize {
-    if store.is_null() || !store.is_aligned() {
+    if store.is_null()
+        || !store.is_aligned()
+        || (key_ndim > 0 && (key_shape.is_null() || !key_shape.is_aligned()))
+        || (key_nbytes > 0 && key_bytes.is_null())
+        || (val_ndim > 0 && (val_shape.is_null() || !val_shape.is_aligned()))
+        || (val_nbytes > 0 && val_bytes.is_null())
+    {
         return usize::MAX;
     }
     let ks = if key_ndim > 0 {
@@ -1739,7 +1779,11 @@ pub unsafe extern "C" fn shrf_episodic_restore_fact_rev(
     occurrence: u64,
     sequence: u64,
 ) -> bool {
-    if store.is_null() || !store.is_aligned() {
+    if store.is_null()
+        || !store.is_aligned()
+        || (val_ndim > 0 && (val_shape.is_null() || !val_shape.is_aligned()))
+        || (val_nbytes > 0 && val_bytes.is_null())
+    {
         return false;
     }
     let s = &mut *store;

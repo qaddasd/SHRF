@@ -152,9 +152,21 @@ def launch(args):
 
 
 def train_steps(args, corpus, initializer, vision_flags, smoke_flags, steps):
+    grad_accum = 2 if args.smoke else int(getattr(args, "grad_accum", 32))
+    lr_schedule = str(getattr(args, "lr_schedule", "cosine"))
+    raw_warmup = getattr(args, "warmup_steps", None)
+    if args.smoke:
+        warmup_steps = 0
+    elif raw_warmup is not None:
+        warmup_steps = int(raw_warmup)
+    else:
+        total_steps = int(getattr(args, "steps", steps))
+        warmup_steps = min(total_steps, max(1, int(0.05 * total_steps)))
+    min_lr_scale = float(getattr(args, "min_lr_scale", 0.1))
     run("train_100m", "train", "--corpus", corpus, "--output", args.output, *initializer,
         "--mlp-hidden", 11456 if args.vision else 11464, *vision_flags,
-        "--steps", steps, "--microbatch", 1, "--accumulate", 2 if args.smoke else 8,
+        "--steps", steps, "--microbatch", 1, "--grad-accum", grad_accum,
+        "--lr-schedule", lr_schedule, "--warmup-steps", warmup_steps, "--min-lr-scale", min_lr_scale,
         "--save-every", min(250, steps), "--benchmark-external", "--direct-eval", "--device", "cuda",
         *smoke_flags)
 
@@ -195,11 +207,17 @@ def main():
     parser.add_argument("--text-teacher", action="store_true",
                         help="Use ChartQA labels for vision and the teacher for text only")
     for name, default in (("steps", 10000), ("teacher-limit", 7473),
-                          ("chart-limit", 20000), ("workers", 4)):
+                          ("chart-limit", 20000), ("workers", 4), ("grad-accum", 32)):
         parser.add_argument("--"+name, type=int, default=default)
+    parser.add_argument("--lr-schedule", choices=("cosine", "constant"), default="cosine")
+    parser.add_argument("--warmup-steps", type=int, default=None,
+                        help="LR warmup steps (default: 5% of total steps, or 0 in --smoke)")
+    parser.add_argument("--min-lr-scale", type=float, default=0.1)
     args = parser.parse_args()
-    if min(args.steps, args.teacher_limit, args.chart_limit, args.workers) < 1:
-        parser.error("Steps, worker count and sample limits must be positive")
+    if min(args.steps, args.teacher_limit, args.chart_limit, args.workers, args.grad_accum) < 1:
+        parser.error("Steps, worker count, grad-accum and sample limits must be positive")
+    if (args.warmup_steps is not None and args.warmup_steps < 0) or not 0.0 <= args.min_lr_scale <= 1.0:
+        parser.error("--warmup-steps must be nonnegative and --min-lr-scale in [0, 1]")
     fresh_preparation = needs_preparation(args) and not has_training_checkpoint(args.output)
     if fresh_preparation and not all((args.teacher_url, args.teacher_model, args.teacher_revision)):
         parser.error("A fresh run needs a teacher URL, served model ID and exact revision or weight digest")

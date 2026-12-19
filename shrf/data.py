@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import struct
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -179,10 +180,13 @@ class BinaryMmapShardWriter:
 
         self._shard_idx = 0
         self._bin_fh = None
+        self._idx_fh = None
         self._current_bin_name = ""
         self._current_idx_name = ""
+        self._current_bin_tmp: Path | None = None
+        self._current_idx_tmp: Path | None = None
         self._shard_tokens = 0
-        self._shard_offsets: list[int] = [0]
+        self._shard_docs = 0
         self._shards: list[dict[str, Any]] = []
         self._total_tokens = 0
         self._total_documents = 0
@@ -200,29 +204,51 @@ class BinaryMmapShardWriter:
             return
         self._current_bin_name = f"{self.prefix}_{self._shard_idx:05d}.bin"
         self._current_idx_name = f"{self.prefix}_{self._shard_idx:05d}.idx"
-        self._bin_fh = (self.output_dir / self._current_bin_name).open("wb")
+        suffix = f".{os.getpid()}.{uuid4().hex}.tmp"
+        self._current_bin_tmp = self.output_dir / f".{self._current_bin_name}{suffix}"
+        self._current_idx_tmp = self.output_dir / f".{self._current_idx_name}{suffix}"
+        self._bin_fh = self._current_bin_tmp.open("wb")
+        try:
+            self._idx_fh = self._current_idx_tmp.open("wb")
+            self._idx_fh.write(struct.pack("<Q", 0))
+        except BaseException:
+            self.close()
+            raise
         self._shard_tokens = 0
-        self._shard_offsets = [0]
+        self._shard_docs = 0
 
     def _flush_current_shard(self) -> None:
         if self._bin_fh is None:
             return
+        bin_tmp = self._current_bin_tmp
+        idx_tmp = self._current_idx_tmp
+        self._bin_fh.flush()
         self._bin_fh.close()
         self._bin_fh = None
+        if self._idx_fh is not None:
+            self._idx_fh.flush()
+            self._idx_fh.close()
+            self._idx_fh = None
+        self._current_bin_tmp = None
+        self._current_idx_tmp = None
         if self._shard_tokens == 0:
-            (self.output_dir / self._current_bin_name).unlink(missing_ok=True)
+            if bin_tmp is not None:
+                bin_tmp.unlink(missing_ok=True)
+            if idx_tmp is not None:
+                idx_tmp.unlink(missing_ok=True)
             return
-        offsets_arr = np.asarray(self._shard_offsets, dtype=np.dtype("<u8"))
-        (self.output_dir / self._current_idx_name).write_bytes(offsets_arr.tobytes())
+        assert bin_tmp is not None and idx_tmp is not None
+        os.replace(bin_tmp, self.output_dir / self._current_bin_name)
+        os.replace(idx_tmp, self.output_dir / self._current_idx_name)
         self._shards.append({
             "bin": self._current_bin_name,
             "idx": self._current_idx_name,
             "tokens": self._shard_tokens,
-            "documents": len(self._shard_offsets) - 1,
+            "documents": self._shard_docs,
         })
         self._shard_idx += 1
         self._shard_tokens = 0
-        self._shard_offsets = [0]
+        self._shard_docs = 0
 
     def add_document(self, tokens: Sequence[int] | np.ndarray | torch.Tensor) -> int:
         """Append one tokenized document; returns number of tokens written."""
@@ -254,7 +280,8 @@ class BinaryMmapShardWriter:
         self._bin_fh.write(arr.astype(self._np_dtype, copy=False).tobytes())
         n = int(arr.size)
         self._shard_tokens += n
-        self._shard_offsets.append(self._shard_tokens)
+        self._shard_docs += 1
+        self._idx_fh.write(struct.pack("<Q", self._shard_tokens))
         self._total_tokens += n
         self._total_documents += 1
         if self._shard_tokens >= self.shard_max_tokens:
@@ -311,6 +338,15 @@ class BinaryMmapShardWriter:
         if self._bin_fh is not None:
             self._bin_fh.close()
             self._bin_fh = None
+        if self._idx_fh is not None:
+            self._idx_fh.close()
+            self._idx_fh = None
+        if self._current_bin_tmp is not None:
+            self._current_bin_tmp.unlink(missing_ok=True)
+            self._current_bin_tmp = None
+        if self._current_idx_tmp is not None:
+            self._current_idx_tmp.unlink(missing_ok=True)
+            self._current_idx_tmp = None
 
     def __enter__(self) -> BinaryMmapShardWriter:
         return self
@@ -345,6 +381,7 @@ class BinaryMmapCorpus:
         shuffle: bool = True,
         ignore_index: int = -100,
         mask_cross_doc_labels: bool = True,
+        pre_shifted: bool = True,
     ) -> None:
         if world_size < 1:
             raise ValueError(f"world_size must be >= 1, got {world_size}")
@@ -403,6 +440,7 @@ class BinaryMmapCorpus:
         self.shuffle = bool(shuffle)
         self.ignore_index = int(ignore_index)
         self.mask_cross_doc_labels = bool(mask_cross_doc_labels)
+        self.pre_shifted = bool(pre_shifted)
 
         shards: list[ShardInfo] = []
         total_tokens = 0
@@ -425,7 +463,13 @@ class BinaryMmapCorpus:
         self.shards: tuple[ShardInfo, ...] = tuple(shards)
         self.total_tokens = total_tokens
         self.total_documents = total_docs
-        self._shard_partitioned = len(self.shards) >= self.world_size
+        self.total_windows = sum(s.windows for s in self.shards)
+        self._windows_per_rank = self.total_windows // self.world_size
+        if self._windows_per_rank < 1:
+            raise ValueError(
+                f"Rank {self.rank}/{self.world_size} received 0 packed windows of length {self.seq_len} "
+                f"(total_windows={self.total_windows}); add more tokens or reduce seq_len/world_size"
+            )
 
         self._active_shard_id: int | None = None
         self._tokens_mm: np.memmap | None = None
@@ -433,6 +477,7 @@ class BinaryMmapCorpus:
 
         self._epoch = 0
         self._epoch_shards: list[int] = []
+        self._epoch_shard_starts: list[int] = []
         self._epoch_shard_windows: list[int] = []
         self._epoch_prefix_windows: list[int] = [0]
         self._shard_cursor = 0
@@ -440,33 +485,39 @@ class BinaryMmapCorpus:
         self._windows_consumed = 0
         self._prepare_epoch(0)
 
-    def _rank_window_count(self, shard_id: int) -> int:
-        n_win = self.shards[shard_id].windows
-        if self._shard_partitioned:
-            return n_win
-        if self.rank >= n_win:
-            return 0
-        return (n_win - 1 - self.rank) // self.world_size + 1
-
     def _prepare_epoch(self, epoch: int) -> None:
         if epoch < 0:
             raise ValueError("epoch must be non-negative")
         order = list(range(len(self.shards)))
         if self.shuffle:
             random.Random(_derive_seed(self.seed, epoch, 0)).shuffle(order)
-        if self._shard_partitioned:
-            candidates = order[self.rank :: self.world_size]
-        else:
-            candidates = order
+
+        # Partition total_windows into world_size strictly disjoint, equal-sized contiguous
+        # global slices so every rank has identical windows_per_epoch and stays epoch-locked.
+        rank_start = self.rank * self._windows_per_rank
+        rank_end = rank_start + self._windows_per_rank
+
         epoch_shards: list[int] = []
+        shard_starts: list[int] = []
         shard_wins: list[int] = []
         prefix: list[int] = [0]
-        for sid in candidates:
-            cnt = self._rank_window_count(sid)
-            if cnt > 0:
+        g_pos = 0
+        for sid in order:
+            w_cnt = self.shards[sid].windows
+            g_next = g_pos + w_cnt
+            ov_start = max(g_pos, rank_start)
+            ov_end = min(g_next, rank_end)
+            if ov_end > ov_start:
+                local_start = ov_start - g_pos
+                local_cnt = ov_end - ov_start
                 epoch_shards.append(sid)
-                shard_wins.append(cnt)
-                prefix.append(prefix[-1] + cnt)
+                shard_starts.append(local_start)
+                shard_wins.append(local_cnt)
+                prefix.append(prefix[-1] + local_cnt)
+            g_pos = g_next
+            if g_pos >= rank_end:
+                break
+
         if not epoch_shards:
             raise ValueError(
                 f"Rank {self.rank}/{self.world_size} received 0 packed windows of length {self.seq_len}; "
@@ -474,6 +525,7 @@ class BinaryMmapCorpus:
             )
         self._epoch = epoch
         self._epoch_shards = epoch_shards
+        self._epoch_shard_starts = shard_starts
         self._epoch_shard_windows = shard_wins
         self._epoch_prefix_windows = prefix
         self._shard_cursor = 0
@@ -510,6 +562,20 @@ class BinaryMmapCorpus:
             return self._tokens_mm, self._offsets_mm
         self.close()
         info = self.shards[shard_id]
+        expected_bin_bytes = info.tokens * self._np_dtype.itemsize
+        actual_bin_bytes = info.bin_path.stat().st_size
+        if actual_bin_bytes < expected_bin_bytes:
+            raise ValueError(
+                f"Truncated binary shard {info.bin_path}: size {actual_bin_bytes} bytes "
+                f"< expected {expected_bin_bytes} bytes for {info.tokens} {self.dtype_name} tokens"
+            )
+        expected_idx_bytes = (info.documents + 1) * 8
+        actual_idx_bytes = info.idx_path.stat().st_size
+        if actual_idx_bytes < expected_idx_bytes:
+            raise ValueError(
+                f"Truncated index file {info.idx_path}: size {actual_idx_bytes} bytes "
+                f"< expected {expected_idx_bytes} bytes for {info.documents} documents"
+            )
         tokens_mm = np.memmap(info.bin_path, dtype=self._np_dtype, mode="r", shape=(info.tokens,))
         offsets_mm = np.memmap(info.idx_path, dtype=np.dtype("<u8"), mode="r", shape=(info.documents + 1,))
         self._tokens_mm = tokens_mm
@@ -521,10 +587,9 @@ class BinaryMmapCorpus:
         self,
         epoch: int,
         shard_id: int,
-        local_window_idx: int,
+        slot: int,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         info = self.shards[shard_id]
-        slot = local_window_idx if self._shard_partitioned else (self.rank + local_window_idx * self.world_size)
         if self.shuffle:
             phys_w = _feistel_perm(slot, info.windows, _derive_seed(self.seed, epoch, shard_id + 1))
         else:
@@ -536,26 +601,31 @@ class BinaryMmapCorpus:
         end = start + seq_len
 
         inp = np.asarray(tokens_mm[start:end], dtype=np.int64)
-        if end < info.tokens:
-            lbl = np.asarray(tokens_mm[start + 1 : end + 1], dtype=np.int64)
-        else:
-            lbl = np.empty(seq_len, dtype=np.int64)
-            if seq_len > 1:
-                lbl[:-1] = tokens_mm[start + 1 : end]
-            lbl[-1] = self.ignore_index
-
         reset = np.zeros(seq_len, dtype=np.bool_)
         lo = int(np.searchsorted(offsets_mm, start, side="left"))
         hi = int(np.searchsorted(offsets_mm, end, side="right"))
-        if hi > lo:
-            bounds = np.asarray(offsets_mm[lo:hi], dtype=np.int64)
+        bounds = np.asarray(offsets_mm[lo:hi], dtype=np.int64) if hi > lo else None
+        if bounds is not None:
             r_pos = bounds[bounds < end] - start
             if r_pos.size:
                 reset[r_pos] = True
-            if self.mask_cross_doc_labels:
+
+        if self.pre_shifted:
+            if end < info.tokens:
+                lbl = np.asarray(tokens_mm[start + 1 : end + 1], dtype=np.int64)
+            else:
+                lbl = np.empty(seq_len, dtype=np.int64)
+                if seq_len > 1:
+                    lbl[:-1] = tokens_mm[start + 1 : end]
+                lbl[-1] = self.ignore_index
+            if self.mask_cross_doc_labels and bounds is not None:
                 l_pos = bounds[bounds > start] - start - 1
                 if l_pos.size:
                     lbl[l_pos] = self.ignore_index
+        else:
+            lbl = inp.copy()
+            if self.mask_cross_doc_labels:
+                lbl[reset] = self.ignore_index
         return inp, lbl, reset
 
     def _advance_cursor(self) -> None:
@@ -579,12 +649,14 @@ class BinaryMmapCorpus:
             try:
                 self._prepare_epoch(epoch)
                 sid = self._epoch_shards[shard_cursor]
-                inp, lbl, rst = self._read_window_arrays(epoch, sid, window_cursor)
+                slot = self._epoch_shard_starts[shard_cursor] + window_cursor
+                inp, lbl, rst = self._read_window_arrays(epoch, sid, slot)
                 return torch.from_numpy(inp.copy()), torch.from_numpy(lbl.copy()), torch.from_numpy(rst.copy())
             finally:
                 self.load_state_dict(saved_state)
         sid = self._epoch_shards[shard_cursor]
-        inp, lbl, rst = self._read_window_arrays(epoch, sid, window_cursor)
+        slot = self._epoch_shard_starts[shard_cursor] + window_cursor
+        inp, lbl, rst = self._read_window_arrays(epoch, sid, slot)
         return torch.from_numpy(inp.copy()), torch.from_numpy(lbl.copy()), torch.from_numpy(rst.copy())
 
     def seek(self, epoch: int, shard_cursor: int = 0, window_cursor: int = 0) -> None:
@@ -594,15 +666,22 @@ class BinaryMmapCorpus:
         self._prepare_epoch(epoch)
         if shard_cursor >= len(self._epoch_shards):
             self._prepare_epoch(epoch + 1)
+            self._windows_consumed = self._epoch * self.windows_per_epoch
             return
         if window_cursor >= self._epoch_shard_windows[shard_cursor]:
             shard_cursor += 1
             window_cursor = 0
             if shard_cursor >= len(self._epoch_shards):
                 self._prepare_epoch(epoch + 1)
+                self._windows_consumed = self._epoch * self.windows_per_epoch
                 return
         self._shard_cursor = shard_cursor
         self._window_cursor = window_cursor
+        self._windows_consumed = (
+            self._epoch * self.windows_per_epoch
+            + self._epoch_prefix_windows[self._shard_cursor]
+            + self._window_cursor
+        )
 
     def _seek_in_current_epoch(self, in_epoch_offset: int) -> None:
         if in_epoch_offset < 0 or in_epoch_offset >= self.windows_per_epoch:
@@ -621,27 +700,17 @@ class BinaryMmapCorpus:
         """Seek to an absolute per-rank window index across epochs."""
         if window_index < 0:
             raise ValueError("window_index must be non-negative")
-        uniform_shards = len({s.windows for s in self.shards}) == 1
-        if not self._shard_partitioned or uniform_shards:
-            per_epoch = self.windows_per_epoch
-            epoch, rem = divmod(window_index, per_epoch)
-            self._prepare_epoch(epoch)
-            self._seek_in_current_epoch(rem)
-        else:
-            epoch = 0
-            rem = window_index
-            self._prepare_epoch(0)
-            while rem >= self.windows_per_epoch:
-                rem -= self.windows_per_epoch
-                epoch += 1
-                self._prepare_epoch(epoch)
-            self._seek_in_current_epoch(rem)
+        per_epoch = self.windows_per_epoch
+        epoch, rem = divmod(window_index, per_epoch)
+        self._prepare_epoch(epoch)
+        self._seek_in_current_epoch(rem)
         self._windows_consumed = window_index
 
     def next_window(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return the next packed ``(input_ids, labels, reset_mask)`` window."""
         sid = self._epoch_shards[self._shard_cursor]
-        inp, lbl, rst = self._read_window_arrays(self._epoch, sid, self._window_cursor)
+        slot = self._epoch_shard_starts[self._shard_cursor] + self._window_cursor
+        inp, lbl, rst = self._read_window_arrays(self._epoch, sid, slot)
         self._advance_cursor()
         return torch.from_numpy(inp.copy()), torch.from_numpy(lbl.copy()), torch.from_numpy(rst.copy())
 
@@ -654,7 +723,8 @@ class BinaryMmapCorpus:
         rst_np = np.empty((batch_size, self.seq_len), dtype=np.bool_)
         for i in range(batch_size):
             sid = self._epoch_shards[self._shard_cursor]
-            inp, lbl, rst = self._read_window_arrays(self._epoch, sid, self._window_cursor)
+            slot = self._epoch_shard_starts[self._shard_cursor] + self._window_cursor
+            inp, lbl, rst = self._read_window_arrays(self._epoch, sid, slot)
             ids_np[i] = inp
             lbl_np[i] = lbl
             rst_np[i] = rst
@@ -702,7 +772,7 @@ class BinaryMmapCorpus:
         self._prepare_epoch(epoch)
         target_in_epoch = min(self.windows_per_epoch - 1, int(frac * self.windows_per_epoch))
         self._seek_in_current_epoch(target_in_epoch)
-        self._windows_consumed = target_in_epoch
+        self._windows_consumed = epoch * self.windows_per_epoch + target_in_epoch
 
     def to_dataloader(
         self,
@@ -726,6 +796,7 @@ class BinaryMmapCorpus:
             shuffle=self.shuffle,
             ignore_index=self.ignore_index,
             mask_cross_doc_labels=self.mask_cross_doc_labels,
+            pre_shifted=self.pre_shifted,
             start_state=self.state_dict(),
             num_workers=num_workers,
             pin_memory=pin_memory,
@@ -750,6 +821,7 @@ class BinaryMmapIterableDataset(IterableDataset):
         shuffle: bool = True,
         ignore_index: int = -100,
         mask_cross_doc_labels: bool = True,
+        pre_shifted: bool = True,
         start_state: dict[str, Any] | None = None,
         max_windows: int | None = None,
         batch_size_hint: int = 1,
@@ -763,6 +835,7 @@ class BinaryMmapIterableDataset(IterableDataset):
         self.shuffle = bool(shuffle)
         self.ignore_index = int(ignore_index)
         self.mask_cross_doc_labels = bool(mask_cross_doc_labels)
+        self.pre_shifted = bool(pre_shifted)
         self.start_state = dict(start_state) if start_state is not None else None
         self.max_windows = max_windows
         self.batch_size_hint = max(1, int(batch_size_hint))
@@ -795,6 +868,7 @@ class BinaryMmapIterableDataset(IterableDataset):
             shuffle=self.shuffle,
             ignore_index=self.ignore_index,
             mask_cross_doc_labels=self.mask_cross_doc_labels,
+            pre_shifted=self.pre_shifted,
         )
         try:
             if self.start_state is not None:
@@ -818,6 +892,7 @@ def make_binary_dataloader(
     shuffle: bool = True,
     ignore_index: int = -100,
     mask_cross_doc_labels: bool = True,
+    pre_shifted: bool = True,
     start_state: dict[str, Any] | None = None,
     num_workers: int = 0,
     pin_memory: bool = False,
@@ -841,6 +916,7 @@ def make_binary_dataloader(
         shuffle=shuffle,
         ignore_index=ignore_index,
         mask_cross_doc_labels=mask_cross_doc_labels,
+        pre_shifted=pre_shifted,
         start_state=start_state,
         max_windows=max_windows,
         batch_size_hint=batch_size,

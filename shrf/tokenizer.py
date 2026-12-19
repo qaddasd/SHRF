@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import functools
+import heapq
 import json
 import re
 import sys
 import unicodedata
 import warnings
+from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -244,10 +246,19 @@ def _bytes_to_unicode() -> dict[int, str]:
 class _ByteLevelBPEBackend:
     """Zero-dependency HuggingFace tokenizer.json (ByteLevel BPE) reader."""
 
-    _SPLIT_RE = re.compile(r"'[sStTrRmMdD]|'ve|'ll|'re| ?[^\W\d_]+| ?\d{1,3}| ?[^\s\w]+|\s+")
+    _SPLIT_RE = re.compile(
+        r"'[sStTrRmMdD]|'ve|'ll|'re| ?[^\W\d_]+| ?\d{1,3}| ?(?:[^\s\w]|_)+|\s+(?!\S)|\s+"
+    )
 
     def __init__(self, tok_json: Path, tok_config: Path | None = None):
-        data = json.loads(tok_json.read_text(encoding="utf-8"))
+        raw_json_text = tok_json.read_text(encoding="utf-8")
+        data = json.loads(raw_json_text)
+        self._raw_json_text = raw_json_text
+        self._raw_config_text = (
+            tok_config.read_text(encoding="utf-8")
+            if tok_config is not None and tok_config.is_file()
+            else None
+        )
         model = data["model"]
         model_type = str(model.get("type", "BPE"))
         if model_type != "BPE":
@@ -258,11 +269,13 @@ class _ByteLevelBPEBackend:
         self.vocab: dict[str, int] = {k: int(v) for k, v in model["vocab"].items()}
         self.id_to_token: dict[int, str] = {v: k for k, v in self.vocab.items()}
         self.added: dict[str, int] = {}
+        self.added_ids: set[int] = set()
         self.special_ids: set[int] = set()
         for entry in data.get("added_tokens", ()):
             tid = int(entry["id"])
             content = entry["content"]
             self.added[content] = tid
+            self.added_ids.add(tid)
             self.id_to_token[tid] = content
             if entry.get("special", False):
                 self.special_ids.add(tid)
@@ -272,15 +285,24 @@ class _ByteLevelBPEBackend:
         self.bpe_ranks: dict[tuple[str, str], int] = {}
         for rank, item in enumerate(model.get("merges", ())):
             if isinstance(item, str):
-                parts = tuple(item.split(" ", 1))
+                if item.startswith("  "):
+                    parts = (" ", item[2:])
+                else:
+                    parts = tuple(item.split(" ", 1))
             else:
                 parts = (item[0], item[1])
-            self.bpe_ranks[parts] = rank
-        self._cache: dict[str, tuple[str, ...]] = {}
+            if len(parts) == 2:
+                self.bpe_ranks[parts] = rank
+        self._cache: OrderedDict[str, tuple[str, ...]] = OrderedDict()
+        non_empty_added = [k for k in self.added if k]
         self._added_re = (
-            re.compile("|".join(re.escape(k) for k in sorted(self.added, key=len, reverse=True)))
-            if self.added
+            re.compile("|".join(re.escape(k) for k in sorted(non_empty_added, key=len, reverse=True)))
+            if non_empty_added
             else None
+        )
+        unk_tok = model.get("unk_token")
+        self.unk_token_id: int | None = (
+            self.added.get(unk_tok, self.vocab.get(unk_tok)) if isinstance(unk_tok, str) else None
         )
         self._normalizer_cfg = data.get("normalizer")
         self._pretok_cfg = data.get("pre_tokenizer")
@@ -370,7 +392,7 @@ class _ByteLevelBPEBackend:
             return text
         return text
 
-    def _apply_pretokenizer(self, text: str, cfg: dict | None) -> list[str]:
+    def _apply_pretokenizer(self, text: str, cfg: dict | None, *, is_first: bool = True) -> list[str]:
         if not text:
             return []
         if not cfg:
@@ -380,12 +402,14 @@ class _ByteLevelBPEBackend:
             pieces = [text]
             for child in cfg.get("pretokenizers", ()):
                 next_pieces: list[str] = []
-                for p in pieces:
-                    next_pieces.extend(self._apply_pretokenizer(p, child))
+                for idx, p in enumerate(pieces):
+                    next_pieces.extend(
+                        self._apply_pretokenizer(p, child, is_first=is_first and idx == 0)
+                    )
                 pieces = next_pieces
             return pieces
         if ptype == "ByteLevel":
-            if cfg.get("add_prefix_space") and not text.startswith(" "):
+            if cfg.get("add_prefix_space") and is_first and not text.startswith(" "):
                 text = " " + text
             if cfg.get("use_regex", True):
                 return self._SPLIT_RE.findall(text)
@@ -394,9 +418,9 @@ class _ByteLevelBPEBackend:
             repl = str(cfg.get("replacement", "\u2581"))
             prepend_scheme = cfg.get("prepend_scheme")
             if prepend_scheme is not None:
-                add_prefix = prepend_scheme in ("always", "first")
+                add_prefix = (prepend_scheme == "always") or (prepend_scheme == "first" and is_first)
             else:
-                add_prefix = bool(cfg.get("add_prefix_space", True))
+                add_prefix = bool(cfg.get("add_prefix_space", True)) and is_first
             split_on_repl = bool(cfg.get("split", True))
             transformed = text.replace(" ", repl)
             if add_prefix and not transformed.startswith(repl):
@@ -437,11 +461,11 @@ class _ByteLevelBPEBackend:
             if cfg.get("invert", False):
                 segments = [(seg, not is_match) for seg, is_match in segments]
             behavior = cfg.get("behavior", "Isolated")
-            if behavior == "Removed":
+            if behavior in ("Removed", "removed"):
                 return [seg for seg, is_delim in segments if not is_delim and seg]
-            if behavior == "Isolated":
+            if behavior in ("Isolated", "isolated"):
                 return [seg for seg, _ in segments if seg]
-            if behavior == "MergedWithPrevious":
+            if behavior in ("MergedWithPrevious", "merged_with_previous"):
                 out_prev: list[str] = []
                 prev_was_delim = False
                 for seg, is_delim in segments:
@@ -454,23 +478,21 @@ class _ByteLevelBPEBackend:
                         out_prev.append(seg)
                         prev_was_delim = is_delim
                 return out_prev
-            if behavior == "MergedWithNext":
+            if behavior in ("MergedWithNext", "merged_with_next"):
                 out_next: list[str] = []
-                pending_merge_next = False
-                for seg, is_delim in segments:
+                prev_was_delim = False
+                for seg, is_delim in reversed(segments):
                     if not seg:
                         continue
-                    if not is_delim:
-                        if pending_merge_next and out_next:
-                            out_next[-1] += seg
-                            pending_merge_next = False
-                        else:
-                            out_next.append(seg)
+                    if is_delim and out_next and not prev_was_delim:
+                        out_next[-1] = seg + out_next[-1]
+                        prev_was_delim = True
                     else:
                         out_next.append(seg)
-                        pending_merge_next = True
+                        prev_was_delim = is_delim
+                out_next.reverse()
                 return out_next
-            if behavior == "Contiguous":
+            if behavior in ("Contiguous", "contiguous"):
                 out_cont: list[str] = []
                 prev_delim = False
                 for seg, is_delim in segments:
@@ -517,42 +539,118 @@ class _ByteLevelBPEBackend:
     def __len__(self) -> int:
         return max(self.id_to_token) + 1 if self.id_to_token else 0
 
+    def add_tokens(self, tokens: Sequence[str]) -> int:
+        added_count = 0
+        next_id = len(self)
+        for tok in tokens:
+            if not isinstance(tok, str) or not tok:
+                continue
+            if tok in self.added or tok in self.vocab:
+                continue
+            self.added[tok] = next_id
+            self.added_ids.add(next_id)
+            self.id_to_token[next_id] = tok
+            next_id += 1
+            added_count += 1
+        if added_count > 0:
+            non_empty_added = [k for k in self.added if k]
+            self._added_re = (
+                re.compile("|".join(re.escape(k) for k in sorted(non_empty_added, key=len, reverse=True)))
+                if non_empty_added
+                else None
+            )
+            data = json.loads(self._raw_json_text)
+            entries = list(data.get("added_tokens", ()))
+            existing = {e.get("content") for e in entries}
+            for tok, tid in self.added.items():
+                if tok not in existing:
+                    entries.append({
+                        "id": tid,
+                        "content": tok,
+                        "single_word": False,
+                        "lstrip": False,
+                        "rstrip": False,
+                        "normalized": False,
+                        "special": False,
+                    })
+            data["added_tokens"] = entries
+            self._raw_json_text = json.dumps(data, ensure_ascii=False)
+        return added_count
+
+    def save_pretrained(self, save_directory: str | Path) -> None:
+        out = Path(save_directory)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "tokenizer.json").write_text(self._raw_json_text, encoding="utf-8")
+        if self._raw_config_text is not None:
+            (out / "tokenizer_config.json").write_text(self._raw_config_text, encoding="utf-8")
+
     def _bpe(self, token: str) -> tuple[str, ...]:
         cached = self._cache.get(token)
         if cached is not None:
+            self._cache.move_to_end(token)
             return cached
-        word = tuple(token)
-        if len(word) < 2:
+        n = len(token)
+        if n < 2:
+            word = (token,) if n == 1 else ()
             self._cache[token] = word
+            if len(self._cache) > 65536:
+                self._cache.popitem(last=False)
             return word
-        pairs = {(word[i], word[i + 1]) for i in range(len(word) - 1)}
-        while pairs:
-            bigram = min(pairs, key=lambda p: self.bpe_ranks.get(p, float("inf")))
-            if bigram not in self.bpe_ranks:
-                break
-            first, second = bigram
-            new_word: list[str] = []
-            i = 0
-            while i < len(word):
-                try:
-                    j = word.index(first, i)
-                except ValueError:
-                    new_word.extend(word[i:])
-                    break
-                new_word.extend(word[i:j])
-                if j < len(word) - 1 and word[j + 1] == second:
-                    new_word.append(first + second)
-                    i = j + 2
-                else:
-                    new_word.append(word[j])
-                    i = j + 1
-            word = tuple(new_word)
-            if len(word) == 1:
-                break
-            pairs = {(word[k], word[k + 1]) for k in range(len(word) - 1)}
-        if len(self._cache) >= 65536:
-            self._cache.clear()
+
+        ranks = self.bpe_ranks
+        sym = list(token)
+        prev = [i - 1 for i in range(n)]
+        nxt = [i + 1 for i in range(n)]
+        nxt[n - 1] = -1
+        alive = [True] * n
+
+        heap: list[tuple[int, int, int]] = []
+        for i in range(n - 1):
+            r = ranks.get((sym[i], sym[i + 1]))
+            if r is not None:
+                heapq.heappush(heap, (r, i, i + 1))
+
+        while heap:
+            # Batch all valid merges at the minimum rank left-to-right so output is
+            # bit-for-bit identical to simultaneous-rank BPE even on non-monotonic merge tables.
+            cur_rank = heap[0][0]
+            merged_nodes: list[int] = []
+            while heap and heap[0][0] == cur_rank:
+                r, i, j = heapq.heappop(heap)
+                if not (alive[i] and alive[j] and nxt[i] == j):
+                    continue
+                if ranks.get((sym[i], sym[j])) != r:
+                    continue
+                sym[i] = sym[i] + sym[j]
+                alive[j] = False
+                k = nxt[j]
+                nxt[i] = k
+                if k != -1:
+                    prev[k] = i
+                merged_nodes.append(i)
+            for i in merged_nodes:
+                if not alive[i]:
+                    continue
+                p = prev[i]
+                if p != -1:
+                    rp = ranks.get((sym[p], sym[i]))
+                    if rp is not None:
+                        heapq.heappush(heap, (rp, p, i))
+                k = nxt[i]
+                if k != -1:
+                    rk = ranks.get((sym[i], sym[k]))
+                    if rk is not None:
+                        heapq.heappush(heap, (rk, i, k))
+
+        out: list[str] = []
+        idx = 0
+        while idx != -1:
+            out.append(sym[idx])
+            idx = nxt[idx]
+        word = tuple(out)
         self._cache[token] = word
+        if len(self._cache) > 65536:
+            self._cache.popitem(last=False)
         return word
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
@@ -590,6 +688,8 @@ class _ByteLevelBPEBackend:
                                 btok = f"<0x{b:02X}>"
                                 if btok in self.vocab:
                                     out.append(self.vocab[btok])
+                        elif self.unk_token_id is not None:
+                            out.append(self.unk_token_id)
         return out
 
     def decode(self, ids: Sequence[int], skip_special_tokens: bool = True) -> str:
@@ -597,12 +697,13 @@ class _ByteLevelBPEBackend:
         byte_buf = bytearray()
         if self._use_byte_level:
             for tid in ids:
-                if skip_special_tokens and tid in self.special_ids:
+                itid = int(tid)
+                if skip_special_tokens and itid in self.special_ids:
                     continue
-                tok = self.id_to_token.get(int(tid))
+                tok = self.id_to_token.get(itid)
                 if tok is None:
                     continue
-                if tok in self.added:
+                if itid in self.added_ids:
                     if byte_buf:
                         pieces.append(byte_buf.decode("utf-8", errors="replace"))
                         byte_buf.clear()
@@ -623,6 +724,7 @@ class _ByteLevelBPEBackend:
 
         repl = self._metaspace_replacement
         plain_buf: list[str] = []
+        first_seg = True
 
         def _flush_bytes() -> None:
             if byte_buf:
@@ -630,25 +732,29 @@ class _ByteLevelBPEBackend:
                 byte_buf.clear()
 
         def _flush_plain() -> None:
+            nonlocal first_seg
             _flush_bytes()
             if plain_buf:
                 seg = "".join(plain_buf)
                 plain_buf.clear()
                 if repl:
                     seg = seg.replace(repl, " ")
-                    if self._metaspace_strip_prefix and seg.startswith(" "):
+                    if first_seg and self._metaspace_strip_prefix and seg.startswith(" "):
                         seg = seg[1:]
                 pieces.append(seg)
+                first_seg = False
 
         for tid in ids:
-            if skip_special_tokens and tid in self.special_ids:
+            itid = int(tid)
+            if skip_special_tokens and itid in self.special_ids:
                 continue
-            tok = self.id_to_token.get(int(tid))
+            tok = self.id_to_token.get(itid)
             if tok is None:
                 continue
-            if tok in self.added:
+            if itid in self.added_ids:
                 _flush_plain()
                 pieces.append(tok)
+                first_seg = False
             elif len(tok) == 6 and tok.startswith("<0x") and tok.endswith(">"):
                 try:
                     byte_buf.append(int(tok[3:5], 16))
@@ -706,23 +812,29 @@ class UniversalTokenizer:
             self.bos_token = bos_token
             self.eos_token = eos_token
             self.pad_token = pad_token
-            self._tokens = [t.encode("utf-8") if isinstance(t, str) else bytes(t) for t in vocab]
+            seen_tokens: set[bytes] = set()
+            self._tokens = []
+            for t in vocab:
+                raw = t.encode("utf-8") if isinstance(t, str) else bytes(t)
+                if raw not in seen_tokens:
+                    seen_tokens.add(raw)
+                    self._tokens.append(raw)
             self._special = {}
             self._str_to_id = {}
             for special_tok in (bos_token, eos_token, pad_token):
                 raw = special_tok.encode("utf-8")
-                if raw in self._tokens:
+                if raw in seen_tokens:
                     self._special[special_tok] = self._tokens.index(raw)
                 else:
                     self._special[special_tok] = len(self._tokens)
                     self._tokens.append(raw)
+                    seen_tokens.add(raw)
             # Ensure lossless UTF-8 byte fallback for the first 256 single bytes when absent.
-            existing = set(self._tokens)
             for b in range(256):
                 raw = bytes([b])
-                if raw not in existing:
+                if raw not in seen_tokens:
                     self._tokens.append(raw)
-                    existing.add(raw)
+                    seen_tokens.add(raw)
             self.bos_token_id = self._special[bos_token]
             self.eos_token_id = self._special[eos_token]
             self.pad_token_id = self._special[pad_token]
@@ -764,7 +876,7 @@ class UniversalTokenizer:
     def encode(self, text: str, *, add_bos: bool = False, add_eos: bool = False) -> list[int]:
         if self._hf is not None:
             if hasattr(self._hf, "get_vocab_size") and not hasattr(self._hf, "apply_chat_template"):
-                ids = list(self._hf.encode(text).ids)
+                ids = list(self._hf.encode(text, add_special_tokens=False).ids)
             else:
                 ids = list(self._hf.encode(text, add_special_tokens=False))
             if add_bos and self.bos_token_id is not None:
