@@ -18,6 +18,7 @@ import sympy as sp
 import torch
 
 from shrf import SHRFForCausalLM, SHRFUniversalConfig, UniversalTokenizer, fast_mode
+from shrf._stream import defer_aux_free_updates
 from shrf.decoder import omega_v2_defaults
 from shrf.integration import optimizer_param_groups
 
@@ -32,14 +33,6 @@ MATH_VOCAB_TOKENS = [
     "system\n",
     "Ответ: ",
     "Answer: ",
-    "Шаг 1: ",
-    "Шаг 2: ",
-    "Шаг 3: ",
-    "Шаг 4: ",
-    "Step 1: ",
-    "Step 2: ",
-    "Step 3: ",
-    "Step 4: ",
     "Вычисли: ",
     "Умножь: ",
     "Вычисли дробь: ",
@@ -64,9 +57,6 @@ MATH_VOCAB_TOKENS = [
     "no solution",
     "все действительные числа",
     "all real numbers",
-    "x**2",
-    "x**3",
-    "x**4",
     "**",
     "sqrt(",
     "sin(",
@@ -952,9 +942,16 @@ def run_sft(args: argparse.Namespace) -> dict | None:
         if is_main:
             print(f"Model SHRF-Math params={n_params:,} ({layer_spec}, w={args.width}, L={args.layers})", flush=True)
 
+        ddp_unused = bool(
+            cfg.num_experts > 1
+            or getattr(raw_model.model, "vision", None) is not None
+            or getattr(raw_model.model, "modality", None) is not None
+        )
         model: torch.nn.Module = (
             torch.nn.parallel.DistributedDataParallel(
-                raw_model, device_ids=[local_rank] if "cuda" in device_str else None,
+                raw_model,
+                device_ids=[local_rank] if "cuda" in device_str else None,
+                find_unused_parameters=ddp_unused,
             )
             if distributed else raw_model
         )
@@ -1115,19 +1112,20 @@ def run_sft(args: argparse.Namespace) -> dict | None:
                     denom_toks = max(1.0, float(local_valid_toks))
 
                 step_loss_t = torch.zeros((), device=device_str, dtype=torch.float32)
-                for _micro, (ids, labels, mask, n_valid) in enumerate(micro_payloads):
-                    sync_ctx = (
-                        model.no_sync()
-                        if (distributed and _micro < accum - 1)
-                        else torch.enable_grad()
-                    )
-                    weight_scale = (n_valid / denom_toks) if local_valid_toks > 0 else (1.0 / accum)
-                    with sync_ctx, torch.amp.autocast(device_type, dtype=amp_dtype, enabled=use_amp):
-                        out = model(ids, attention_mask=mask, labels=labels, use_cache=False, chunk_loss_tokens=512)
-                        loss = out.loss
-                        total_loss = loss * weight_scale + out.aux_loss / accum
-                    scaler.scale(total_loss).backward()
-                    step_loss_t = step_loss_t + loss.detach().float() * weight_scale
+                with defer_aux_free_updates(True):
+                    for _micro, (ids, labels, mask, n_valid) in enumerate(micro_payloads):
+                        sync_ctx = (
+                            model.no_sync()
+                            if (distributed and _micro < accum - 1)
+                            else torch.enable_grad()
+                        )
+                        weight_scale = (n_valid / denom_toks) if local_valid_toks > 0 else (1.0 / accum)
+                        with sync_ctx, torch.amp.autocast(device_type, dtype=amp_dtype, enabled=use_amp):
+                            out = model(ids, attention_mask=mask, labels=labels, use_cache=False, chunk_loss_tokens=512)
+                            loss = out.loss
+                            total_loss = loss * weight_scale + out.aux_loss / accum
+                        scaler.scale(total_loss).backward()
+                        step_loss_t = step_loss_t + loss.detach().float() * weight_scale
                 if distributed and torch.distributed.is_initialized():
                     torch.distributed.all_reduce(step_loss_t, op=torch.distributed.ReduceOp.SUM)
                     step_loss_t = step_loss_t / world_size
@@ -1135,6 +1133,8 @@ def run_sft(args: argparse.Namespace) -> dict | None:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 scaler.step(opt)
                 scaler.update()
+                if hasattr(raw_model.model, "step_aux_free_balance"):
+                    raw_model.model.step_aux_free_balance()
 
                 if is_main and (step == 1 or step % 100 == 0 or step == args.steps):
                     elapsed = prior_seconds + (time.perf_counter() - t0)

@@ -423,6 +423,50 @@ fn matvec(w: &[f32], rows: usize, cols: usize, x: &[f32], out: &mut [f32]) {
     }
 }
 
+fn matvec_maybe_par(
+    w: &[f32],
+    rows: usize,
+    cols: usize,
+    x: &[f32],
+    out: &mut [f32],
+    allow_par: bool,
+) {
+    if rows == 0 {
+        return;
+    }
+    let work = rows.saturating_mul(cols);
+    if allow_par && rows >= 32 && work >= 16_384 {
+        let pool = MatvecPool::global();
+        let threads = pool.max_threads.min(rows / 16).min(work / 8_192).max(1);
+        if threads >= 2 {
+            let w_ptr = w.as_ptr() as usize;
+            let x_ptr = x.as_ptr() as usize;
+            let out_ptr = out.as_mut_ptr() as usize;
+            pool.parallel_for(threads, |tid, n_threads| {
+                let start = (rows * tid) / n_threads;
+                let end = (rows * (tid + 1)) / n_threads;
+                if start < end {
+                    let xr = unsafe { slice::from_raw_parts(x_ptr as *const f32, cols) };
+                    let wr = unsafe {
+                        slice::from_raw_parts(
+                            (w_ptr as *const f32).add(start * cols),
+                            (end - start) * cols,
+                        )
+                    };
+                    let or = unsafe {
+                        slice::from_raw_parts_mut((out_ptr as *mut f32).add(start), end - start)
+                    };
+                    for (dst, row) in or.iter_mut().zip(wr.chunks_exact(cols)) {
+                        *dst = dot_f32(row, xr);
+                    }
+                }
+            });
+            return;
+        }
+    }
+    matvec(w, rows, cols, x, out);
+}
+
 fn select_topk_range(
     logits: &[f32],
     start: usize,
@@ -840,7 +884,25 @@ impl OmegaState {
         let beta_scale = cfg.beta_scale as f32;
         let save_prior = cfg.prior_surprise == 1 && c.assoc_heads > 0;
         for (dst, &b) in sc.sa.iter_mut().zip(sa_b) {
-            *dst = sigmoid_f32(*dst + b);
+            *dst += b;
+        }
+        // Pair-tie semantic decay logits across half-split RoPE pairs (i, i + r/2)
+        // so decay commutes with 2D RoPE rotations (exact match with shrf/delta.py).
+        if c.use_rope == 1 && r.is_multiple_of(2) {
+            let half = r / 2;
+            for h in 0..hs {
+                let sa_h = &mut sc.sa[h * r..(h + 1) * r];
+                for i in 0..half {
+                    let avg = 0.5 * (sa_h[i] + sa_h[i + half]);
+                    let sig = sigmoid_f32(avg);
+                    sa_h[i] = sig;
+                    sa_h[i + half] = sig;
+                }
+            }
+        } else {
+            for dst in sc.sa.iter_mut() {
+                *dst = sigmoid_f32(*dst);
+            }
         }
         for (dst, &b) in sc.sb.iter_mut().zip(sb_b) {
             *dst = sigmoid_f32(*dst + b) * beta_scale * write_weight;
@@ -910,7 +972,7 @@ impl OmegaState {
         let hs = c.sem_heads;
         let ah = c.assoc_heads;
         if ah == 0 {
-            *count += 1;
+            *count = count.saturating_add(1);
             return;
         }
         let j = c.assoc_slots;
@@ -1064,7 +1126,7 @@ impl OmegaState {
 
             prev_key[a * r..(a + 1) * r].copy_from_slice(ak_cur);
         }
-        *count += 1;
+        *count = count.saturating_add(1);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1082,6 +1144,7 @@ impl OmegaState {
         conv_state: &mut [f32],
         count: &mut u64,
         sc: &mut OmegaScratch,
+        allow_par: bool,
     ) {
         let c = cfg.base;
         let d = c.d_model;
@@ -1113,11 +1176,11 @@ impl OmegaState {
         let aa_b = &weights[layout.aa_b_off..layout.wo_off];
         let wo_w = &weights[layout.wo_off..];
 
-        matvec(sq_w, hs * r, d, x, &mut sc.sq);
-        matvec(sk_w, hs * r, d, x, &mut sc.sk);
+        matvec_maybe_par(sq_w, hs * r, d, x, &mut sc.sq, allow_par);
+        matvec_maybe_par(sk_w, hs * r, d, x, &mut sc.sk, allow_par);
         Self::apply_short_conv_inplace(cfg, conv_w, conv_b, conv_state, sc);
-        matvec(sv_w, hs * q, d, x, &mut sc.sv);
-        matvec(sa_w, hs * r, d, x, &mut sc.sa);
+        matvec_maybe_par(sv_w, hs * q, d, x, &mut sc.sv, allow_par);
+        matvec_maybe_par(sa_w, hs * r, d, x, &mut sc.sa, allow_par);
         matvec(sb_w, hs, d, x, &mut sc.sb);
         Self::step_semantic_branch(
             cfg,
@@ -1132,12 +1195,12 @@ impl OmegaState {
         );
 
         if ah > 0 {
-            matvec(ak_w, ah * r, d, x, &mut sc.ak);
-            matvec(aqd_w, ah * r, d, x, &mut sc.aq);
-            matvec(av_w, ah * q, d, x, &mut sc.av);
+            matvec_maybe_par(ak_w, ah * r, d, x, &mut sc.ak, allow_par);
+            matvec_maybe_par(aqd_w, ah * r, d, x, &mut sc.aq, allow_par);
+            matvec_maybe_par(av_w, ah * q, d, x, &mut sc.av, allow_par);
             matvec(ab_w, ah, d, x, &mut sc.ab_logits);
             if c.assoc_decay == 1 {
-                matvec(aa_w, ah * r, d, x, &mut sc.aa);
+                matvec_maybe_par(aa_w, ah * r, d, x, &mut sc.aa, allow_par);
             }
         }
         Self::step_assoc_branch(
@@ -1158,7 +1221,7 @@ impl OmegaState {
 
         if c.use_output_gate == 1 {
             let y_len = (hs + ah) * q;
-            matvec(ogate_w, y_len, d, x, &mut sc.ogate);
+            matvec_maybe_par(ogate_w, y_len, d, x, &mut sc.ogate, allow_par);
             for ((y_val, &g_val), &b_val) in sc
                 .y_concat
                 .iter_mut()
@@ -1168,7 +1231,7 @@ impl OmegaState {
                 *y_val *= sigmoid_f32(g_val + b_val);
             }
         }
-        matvec(wo_w, d, (hs + ah) * q, &sc.y_concat, out);
+        matvec_maybe_par(wo_w, d, (hs + ah) * q, &sc.y_concat, out, allow_par);
     }
 
     pub fn step_batch(
@@ -1191,6 +1254,9 @@ impl OmegaState {
             return false;
         }
         if !x.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        if (0..b).any(|idx| valid_mask.is_none_or(|m| m[idx] != 0) && self.count[idx] == u64::MAX) {
             return false;
         }
         let cfg = self.cfg;
@@ -1262,6 +1328,7 @@ impl OmegaState {
                         cvi,
                         ci,
                         si,
+                        false,
                     );
                 }
             });
@@ -1296,6 +1363,7 @@ impl OmegaState {
                         [idx * layout.conv_per_batch..(idx + 1) * layout.conv_per_batch],
                     &mut self.count[idx],
                     &mut self.scratches[idx],
+                    b == 1,
                 );
             }
         }
@@ -1316,42 +1384,50 @@ fn alloc_omega(state: OmegaState) -> *mut OmegaState {
 
 #[no_mangle]
 pub extern "C" fn shrf_omega_new(cfg: OmegaConfig, batch: usize) -> *mut OmegaState {
-    let Some(state) = OmegaState::new_v2(cfg.into_v2(), batch) else {
-        return std::ptr::null_mut();
-    };
-    alloc_omega(state)
+    crate::ffi::ffi_guard!(std::ptr::null_mut(), {
+        let Some(state) = OmegaState::new_v2(cfg.into_v2(), batch) else {
+            return std::ptr::null_mut();
+        };
+        alloc_omega(state)
+    })
 }
 
 #[no_mangle]
 pub extern "C" fn shrf_omega_new_v2(cfg: OmegaConfigV2, batch: usize) -> *mut OmegaState {
-    let Some(state) = OmegaState::new_v2(cfg, batch) else {
-        return std::ptr::null_mut();
-    };
-    alloc_omega(state)
+    crate::ffi::ffi_guard!(std::ptr::null_mut(), {
+        let Some(state) = OmegaState::new_v2(cfg, batch) else {
+            return std::ptr::null_mut();
+        };
+        alloc_omega(state)
+    })
 }
 
 /// # Safety
 /// `state` must be null or a valid pointer returned once by `shrf_omega_new` / `shrf_omega_new_v2`.
 #[no_mangle]
 pub unsafe extern "C" fn shrf_omega_free(state: *mut OmegaState) {
-    if !state.is_null() && state.is_aligned() {
-        state.drop_in_place();
-        dealloc(state.cast::<u8>(), AllocLayout::new::<OmegaState>());
-    }
+    crate::ffi::ffi_guard!((), {
+        if !state.is_null() && state.is_aligned() {
+            state.drop_in_place();
+            dealloc(state.cast::<u8>(), AllocLayout::new::<OmegaState>());
+        }
+    })
 }
 
 /// # Safety
 /// `state` must be null or a valid handle from `shrf_omega_new` / `shrf_omega_new_v2`.
 #[no_mangle]
 pub unsafe extern "C" fn shrf_omega_reset(state: *mut OmegaState) {
-    if state.is_null() || !state.is_aligned() {
-        return;
-    }
-    let s = &mut *state;
-    s.memory.fill(0.0);
-    s.previous_key.fill(0.0);
-    s.conv_state.fill(0.0);
-    s.count.fill(0);
+    crate::ffi::ffi_guard!((), {
+        if state.is_null() || !state.is_aligned() {
+            return;
+        }
+        let s = &mut *state;
+        s.memory.fill(0.0);
+        s.previous_key.fill(0.0);
+        s.conv_state.fill(0.0);
+        s.count.fill(0);
+    })
 }
 
 /// Set per-batch 64-bit route salts and recompute SORF effective routes.
@@ -1364,28 +1440,24 @@ pub unsafe extern "C" fn shrf_omega_set_route_salts(
     salts: *const u64,
     len: usize,
 ) -> bool {
-    if state.is_null() || !state.is_aligned() || salts.is_null() || !salts.is_aligned() {
-        return false;
-    }
-    let s = &mut *state;
-    if len != s.batch {
-        return false;
-    }
-    let Some(bytes) = len.checked_mul(std::mem::size_of::<u64>()) else {
-        return false;
-    };
-    if !buffers_disjoint(
-        salts as usize,
-        bytes,
-        s.route_salts.as_ptr() as usize,
-        bytes,
-    ) {
-        return false;
-    }
-    let src = slice::from_raw_parts(salts, len);
-    s.route_salts.copy_from_slice(src);
-    s.recompute_eff_routes();
-    true
+    crate::ffi::ffi_guard!(false, {
+        if !crate::ffi::valid_ptr(state) || !crate::ffi::valid_span(salts, len) {
+            return false;
+        }
+        let s = &mut *state;
+        if len != s.batch
+            || !crate::ffi::disjoint_slices(salts, len, state as *const OmegaState, 1)
+            || !crate::ffi::disjoint_slices(salts, len, s.route_salts.as_ptr(), len)
+        {
+            return false;
+        }
+        let Some(src) = crate::ffi::slice_from_raw(salts, len) else {
+            return false;
+        };
+        s.route_salts.copy_from_slice(src);
+        s.recompute_eff_routes();
+        true
+    })
 }
 
 /// Read per-batch 64-bit route salts.
@@ -1398,21 +1470,23 @@ pub unsafe extern "C" fn shrf_omega_get_route_salts(
     out: *mut u64,
     len: usize,
 ) -> bool {
-    if state.is_null() || !state.is_aligned() || out.is_null() || !out.is_aligned() {
-        return false;
-    }
-    let s = &*state;
-    if len != s.batch {
-        return false;
-    }
-    let Some(bytes) = len.checked_mul(std::mem::size_of::<u64>()) else {
-        return false;
-    };
-    if !buffers_disjoint(out as usize, bytes, s.route_salts.as_ptr() as usize, bytes) {
-        return false;
-    }
-    slice::from_raw_parts_mut(out, len).copy_from_slice(&s.route_salts);
-    true
+    crate::ffi::ffi_guard!(false, {
+        if !crate::ffi::valid_ptr(state) || !crate::ffi::valid_span(out, len) {
+            return false;
+        }
+        let s = &*state;
+        if len != s.batch
+            || !crate::ffi::disjoint_slices(out, len, state, 1)
+            || !crate::ffi::disjoint_slices(out, len, s.route_salts.as_ptr(), len)
+        {
+            return false;
+        }
+        let Some(dst) = crate::ffi::slice_from_raw_mut(out, len) else {
+            return false;
+        };
+        dst.copy_from_slice(&s.route_salts);
+        true
+    })
 }
 
 /// # Safety
@@ -1423,36 +1497,32 @@ pub unsafe extern "C" fn shrf_omega_set_weights(
     weights: *const f32,
     len: usize,
 ) -> bool {
-    if state.is_null() || !state.is_aligned() || weights.is_null() || !weights.is_aligned() {
-        return false;
-    }
-    let s = &mut *state;
-    if len != s.weights.len() {
-        return false;
-    }
-    let Some(w_bytes) = len.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    if !buffers_disjoint(
-        weights as usize,
-        w_bytes,
-        s.weights.as_ptr() as usize,
-        w_bytes,
-    ) {
-        return false;
-    }
-    let src = slice::from_raw_parts(weights, len);
-    if !src.iter().all(|v| v.is_finite()) {
-        return false;
-    }
-    s.weights.copy_from_slice(src);
-    // Match PyTorch SHRFDeltaLayer: normalize a_route rows with eps=1e-6.
-    normalize_routes_inplace(
-        &mut s.weights[s.layout.route_off..s.layout.rbias_off],
-        s.cfg.base.r_key,
-    );
-    s.recompute_eff_routes();
-    true
+    crate::ffi::ffi_guard!(false, {
+        if !crate::ffi::valid_ptr(state) || !crate::ffi::valid_span(weights, len) {
+            return false;
+        }
+        let s = &mut *state;
+        if len != s.weights.len()
+            || !crate::ffi::disjoint_slices(weights, len, state as *const OmegaState, 1)
+            || !crate::ffi::disjoint_slices(weights, len, s.weights.as_ptr(), len)
+        {
+            return false;
+        }
+        let Some(src) = crate::ffi::slice_from_raw(weights, len) else {
+            return false;
+        };
+        if !src.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        s.weights.copy_from_slice(src);
+        // Match PyTorch SHRFDeltaLayer: normalize a_route rows with eps=1e-6.
+        normalize_routes_inplace(
+            &mut s.weights[s.layout.route_off..s.layout.rbias_off],
+            s.cfg.base.r_key,
+        );
+        s.recompute_eff_routes();
+        true
+    })
 }
 
 pub(crate) fn buffers_disjoint(a: usize, a_bytes: usize, b: usize, b_bytes: usize) -> bool {
@@ -1484,49 +1554,51 @@ pub unsafe extern "C" fn shrf_omega_step(
     write_weight: *const f32,
     valid_mask: *const u8,
 ) -> bool {
-    if state.is_null()
-        || !state.is_aligned()
-        || x.is_null()
-        || out.is_null()
-        || !x.is_aligned()
-        || !out.is_aligned()
-    {
-        return false;
-    }
-    let s = &mut *state;
-    let Some(total) = s.batch.checked_mul(s.cfg.base.d_model) else {
-        return false;
-    };
-    let Some(total_bytes) = total.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    if !buffers_disjoint(x as usize, total_bytes, out as usize, total_bytes) {
-        return false;
-    }
-    let ww = if write_weight.is_null() {
-        None
-    } else {
-        let Some(ww_bytes) = s.batch.checked_mul(std::mem::size_of::<f32>()) else {
+    crate::ffi::ffi_guard!(false, {
+        if !crate::ffi::valid_ptr(state) {
+            return false;
+        }
+        let s = &mut *state;
+        let Some(total) = s.batch.checked_mul(s.cfg.base.d_model) else {
             return false;
         };
-        if !write_weight.is_aligned()
-            || !buffers_disjoint(write_weight as usize, ww_bytes, out as usize, total_bytes)
+        if !crate::ffi::valid_span(x, total)
+            || !crate::ffi::valid_span(out, total)
+            || !crate::ffi::disjoint_slices(x, total, out, total)
+            || !crate::ffi::disjoint_slices(out, total, state as *const OmegaState, 1)
+            || !crate::ffi::disjoint_slices(out, total, s.memory.as_ptr(), s.memory.len())
+            || !crate::ffi::disjoint_slices(out, total, s.weights.as_ptr(), s.weights.len())
         {
             return false;
         }
-        Some(slice::from_raw_parts(write_weight, s.batch))
-    };
-    let vm = if valid_mask.is_null() {
-        None
-    } else {
-        if !buffers_disjoint(valid_mask as usize, s.batch, out as usize, total_bytes) {
+        let ww = if write_weight.is_null() {
+            None
+        } else {
+            if !crate::ffi::valid_span(write_weight, s.batch)
+                || !crate::ffi::disjoint_slices(write_weight, s.batch, out, total)
+            {
+                return false;
+            }
+            crate::ffi::slice_from_raw(write_weight, s.batch)
+        };
+        let vm = if valid_mask.is_null() {
+            None
+        } else {
+            if !crate::ffi::valid_span(valid_mask, s.batch)
+                || !crate::ffi::disjoint_slices(valid_mask, s.batch, out, total)
+            {
+                return false;
+            }
+            crate::ffi::slice_from_raw(valid_mask, s.batch)
+        };
+        let (Some(x_s), Some(out_s)) = (
+            crate::ffi::slice_from_raw(x, total),
+            crate::ffi::slice_from_raw_mut(out, total),
+        ) else {
             return false;
-        }
-        Some(slice::from_raw_parts(valid_mask, s.batch))
-    };
-    let x_s = slice::from_raw_parts(x, total);
-    let out_s = slice::from_raw_parts_mut(out, total);
-    s.step_batch(x_s, out_s, ww, vm)
+        };
+        s.step_batch(x_s, out_s, ww, vm)
+    })
 }
 
 /// Stream `[batch, len, d_model]` contiguous tensor through the Omega layer.
@@ -1542,177 +1614,206 @@ pub unsafe extern "C" fn shrf_omega_prefill(
     write_weight: *const f32,
     valid_mask: *const u8,
 ) -> usize {
-    if len == 0
-        || state.is_null()
-        || !state.is_aligned()
-        || x.is_null()
-        || out.is_null()
-        || !x.is_aligned()
-        || !out.is_aligned()
-    {
-        return 0;
-    }
-    let s = &mut *state;
-    let b = s.batch;
-    let d = s.cfg.base.d_model;
-    let Some(total) = b.checked_mul(len).and_then(|v| v.checked_mul(d)) else {
-        return 0;
-    };
-    let Some(total_bytes) = total.checked_mul(std::mem::size_of::<f32>()) else {
-        return 0;
-    };
-    if !buffers_disjoint(x as usize, total_bytes, out as usize, total_bytes) {
-        return 0;
-    }
-    let x_s = slice::from_raw_parts(x, total);
-    let out_s = slice::from_raw_parts_mut(out, total);
-    let Some(bt) = b.checked_mul(len) else {
-        return 0;
-    };
-    let ww_all = if write_weight.is_null() {
-        None
-    } else {
-        let Some(ww_bytes) = bt.checked_mul(std::mem::size_of::<f32>()) else {
+    crate::ffi::ffi_guard!(0, {
+        if len == 0 || !crate::ffi::valid_ptr(state) {
+            return 0;
+        }
+        let s = &mut *state;
+        let b = s.batch;
+        let d = s.cfg.base.d_model;
+        let Some(bt) = b.checked_mul(len) else {
             return 0;
         };
-        if !write_weight.is_aligned()
-            || !buffers_disjoint(write_weight as usize, ww_bytes, out as usize, total_bytes)
+        let Some(total) = bt.checked_mul(d) else {
+            return 0;
+        };
+        // Validate ALL spans and disjointness BEFORE creating any &mut [f32] slice!
+        if !crate::ffi::valid_span(x, total)
+            || !crate::ffi::valid_span(out, total)
+            || !crate::ffi::disjoint_slices(x, total, out, total)
+            || !crate::ffi::disjoint_slices(out, total, state as *const OmegaState, 1)
+            || !crate::ffi::disjoint_slices(out, total, s.memory.as_ptr(), s.memory.len())
+            || !crate::ffi::disjoint_slices(out, total, s.weights.as_ptr(), s.weights.len())
+            || !crate::ffi::disjoint_slices(
+                out,
+                total,
+                s.previous_key.as_ptr(),
+                s.previous_key.len(),
+            )
+            || !crate::ffi::disjoint_slices(out, total, s.conv_state.as_ptr(), s.conv_state.len())
         {
             return 0;
         }
-        let ww = slice::from_raw_parts(write_weight, bt);
-        if ww
-            .iter()
-            .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
-        {
-            return 0;
-        }
-        Some(ww)
-    };
-    let vm_all = if valid_mask.is_null() {
-        None
-    } else {
-        if !buffers_disjoint(valid_mask as usize, bt, out as usize, total_bytes) {
-            return 0;
-        }
-        Some(slice::from_raw_parts(valid_mask, bt))
-    };
-    if !x_s.iter().all(|v| v.is_finite()) {
-        return 0;
-    }
-
-    let cfg = s.cfg;
-    let layout = s.layout;
-    let weights = &s.weights;
-    let eff_routes = &s.eff_routes;
-    let inv_freqs = &s.inv_freqs;
-    let salted = cfg.uses_salted_routing();
-    let base_routes = &weights[layout.route_off..layout.rbias_off];
-
-    if b >= 2 {
-        let pool = MatvecPool::global();
-        let threads = pool.max_threads.min(b).max(1);
-        let stride_x = len * d;
-        let out_ptr = out_s.as_mut_ptr() as usize;
-        let mem_ptr = s.memory.as_mut_ptr() as usize;
-        let prev_ptr = s.previous_key.as_mut_ptr() as usize;
-        let conv_ptr = s.conv_state.as_mut_ptr() as usize;
-        let cnt_ptr = s.count.as_mut_ptr() as usize;
-        let sc_ptr = s.scratches.as_mut_ptr() as usize;
-        pool.parallel_for(threads, |tid, n_threads| {
-            let start = (b * tid) / n_threads;
-            let end = (b * (tid + 1)) / n_threads;
-            for bi in start..end {
-                let xb = &x_s[bi * stride_x..(bi + 1) * stride_x];
-                let ob = unsafe {
-                    slice::from_raw_parts_mut((out_ptr as *mut f32).add(bi * stride_x), stride_x)
-                };
-                let mb = unsafe {
-                    slice::from_raw_parts_mut(
-                        (mem_ptr as *mut f32).add(bi * layout.mem_per_batch),
-                        layout.mem_per_batch,
-                    )
-                };
-                let pb = unsafe {
-                    slice::from_raw_parts_mut(
-                        (prev_ptr as *mut f32).add(bi * layout.prev_per_batch),
-                        layout.prev_per_batch,
-                    )
-                };
-                let cvb = unsafe {
-                    slice::from_raw_parts_mut(
-                        (conv_ptr as *mut f32).add(bi * layout.conv_per_batch),
-                        layout.conv_per_batch,
-                    )
-                };
-                let cb = unsafe { &mut *(cnt_ptr as *mut u64).add(bi) };
-                let sb = unsafe { &mut *(sc_ptr as *mut OmegaScratch).add(bi) };
-                let w_row = ww_all.map(|w| &w[bi * len..(bi + 1) * len]);
-                let m_row = vm_all.map(|m| &m[bi * len..(bi + 1) * len]);
-                let route_row = if salted {
-                    &eff_routes
-                        [bi * layout.eff_route_per_batch..(bi + 1) * layout.eff_route_per_batch]
-                } else {
-                    base_routes
-                };
-                for t in 0..len {
-                    let ok = m_row.is_none_or(|m| m[t] != 0);
-                    let dst = &mut ob[t * d..(t + 1) * d];
-                    if !ok {
-                        dst.fill(0.0);
-                        continue;
-                    }
-                    let ww = w_row.map_or(1.0, |w| w[t]);
-                    OmegaState::step_row(
-                        cfg,
-                        layout,
-                        weights,
-                        route_row,
-                        inv_freqs,
-                        &xb[t * d..(t + 1) * d],
-                        dst,
-                        ww,
-                        mb,
-                        pb,
-                        cvb,
-                        cb,
-                        sb,
-                    );
-                }
-            }
-        });
-    } else {
-        let route_row = if salted {
-            &eff_routes[..layout.eff_route_per_batch]
+        let ww_all = if write_weight.is_null() {
+            None
         } else {
-            base_routes
-        };
-        for t in 0..len {
-            let ok = vm_all.is_none_or(|m| m[t] != 0);
-            let dst = &mut out_s[t * d..(t + 1) * d];
-            if !ok {
-                dst.fill(0.0);
-                continue;
+            if !crate::ffi::valid_span(write_weight, bt)
+                || !crate::ffi::disjoint_slices(write_weight, bt, out, total)
+            {
+                return 0;
             }
-            let ww = ww_all.map_or(1.0, |w| w[t]);
-            OmegaState::step_row(
-                cfg,
-                layout,
-                weights,
-                route_row,
-                inv_freqs,
-                &x_s[t * d..(t + 1) * d],
-                dst,
-                ww,
-                &mut s.memory,
-                &mut s.previous_key,
-                &mut s.conv_state,
-                &mut s.count[0],
-                &mut s.scratches[0],
-            );
+            let Some(ww) = crate::ffi::slice_from_raw(write_weight, bt) else {
+                return 0;
+            };
+            if ww
+                .iter()
+                .any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v))
+            {
+                return 0;
+            }
+            Some(ww)
+        };
+        let vm_all = if valid_mask.is_null() {
+            None
+        } else {
+            if !crate::ffi::valid_span(valid_mask, bt)
+                || !crate::ffi::disjoint_slices(valid_mask, bt, out, total)
+            {
+                return 0;
+            }
+            crate::ffi::slice_from_raw(valid_mask, bt)
+        };
+        let (Some(x_s), Some(out_s)) = (
+            crate::ffi::slice_from_raw(x, total),
+            crate::ffi::slice_from_raw_mut(out, total),
+        ) else {
+            return 0;
+        };
+        if !x_s.iter().all(|v| v.is_finite()) {
+            return 0;
         }
-    }
-    len
+        // Reject count overflow before mutating any state.
+        for bi in 0..b {
+            let valid_steps: u64 = match vm_all {
+                Some(m) => m[bi * len..(bi + 1) * len]
+                    .iter()
+                    .filter(|&&v| v != 0)
+                    .count() as u64,
+                None => len as u64,
+            };
+            if s.count[bi].checked_add(valid_steps).is_none() {
+                return 0;
+            }
+        }
+
+        let cfg = s.cfg;
+        let layout = s.layout;
+        let weights = &s.weights;
+        let eff_routes = &s.eff_routes;
+        let inv_freqs = &s.inv_freqs;
+        let salted = cfg.uses_salted_routing();
+        let base_routes = &weights[layout.route_off..layout.rbias_off];
+
+        if b >= 2 {
+            let pool = MatvecPool::global();
+            let threads = pool.max_threads.min(b).max(1);
+            let stride_x = len * d;
+            let out_ptr = out_s.as_mut_ptr() as usize;
+            let mem_ptr = s.memory.as_mut_ptr() as usize;
+            let prev_ptr = s.previous_key.as_mut_ptr() as usize;
+            let conv_ptr = s.conv_state.as_mut_ptr() as usize;
+            let cnt_ptr = s.count.as_mut_ptr() as usize;
+            let sc_ptr = s.scratches.as_mut_ptr() as usize;
+            pool.parallel_for(threads, |tid, n_threads| {
+                let start = (b * tid) / n_threads;
+                let end = (b * (tid + 1)) / n_threads;
+                for bi in start..end {
+                    let xb = &x_s[bi * stride_x..(bi + 1) * stride_x];
+                    let ob = unsafe {
+                        slice::from_raw_parts_mut(
+                            (out_ptr as *mut f32).add(bi * stride_x),
+                            stride_x,
+                        )
+                    };
+                    let mb = unsafe {
+                        slice::from_raw_parts_mut(
+                            (mem_ptr as *mut f32).add(bi * layout.mem_per_batch),
+                            layout.mem_per_batch,
+                        )
+                    };
+                    let pb = unsafe {
+                        slice::from_raw_parts_mut(
+                            (prev_ptr as *mut f32).add(bi * layout.prev_per_batch),
+                            layout.prev_per_batch,
+                        )
+                    };
+                    let cvb = unsafe {
+                        slice::from_raw_parts_mut(
+                            (conv_ptr as *mut f32).add(bi * layout.conv_per_batch),
+                            layout.conv_per_batch,
+                        )
+                    };
+                    let cb = unsafe { &mut *(cnt_ptr as *mut u64).add(bi) };
+                    let sb = unsafe { &mut *(sc_ptr as *mut OmegaScratch).add(bi) };
+                    let w_row = ww_all.map(|w| &w[bi * len..(bi + 1) * len]);
+                    let m_row = vm_all.map(|m| &m[bi * len..(bi + 1) * len]);
+                    let route_row = if salted {
+                        &eff_routes
+                            [bi * layout.eff_route_per_batch..(bi + 1) * layout.eff_route_per_batch]
+                    } else {
+                        base_routes
+                    };
+                    for t in 0..len {
+                        let ok = m_row.is_none_or(|m| m[t] != 0);
+                        let dst = &mut ob[t * d..(t + 1) * d];
+                        if !ok {
+                            dst.fill(0.0);
+                            continue;
+                        }
+                        let ww = w_row.map_or(1.0, |w| w[t]);
+                        OmegaState::step_row(
+                            cfg,
+                            layout,
+                            weights,
+                            route_row,
+                            inv_freqs,
+                            &xb[t * d..(t + 1) * d],
+                            dst,
+                            ww,
+                            mb,
+                            pb,
+                            cvb,
+                            cb,
+                            sb,
+                            false,
+                        );
+                    }
+                }
+            });
+        } else {
+            let route_row = if salted {
+                &eff_routes[..layout.eff_route_per_batch]
+            } else {
+                base_routes
+            };
+            for t in 0..len {
+                let ok = vm_all.is_none_or(|m| m[t] != 0);
+                let dst = &mut out_s[t * d..(t + 1) * d];
+                if !ok {
+                    dst.fill(0.0);
+                    continue;
+                }
+                let ww = ww_all.map_or(1.0, |w| w[t]);
+                OmegaState::step_row(
+                    cfg,
+                    layout,
+                    weights,
+                    route_row,
+                    inv_freqs,
+                    &x_s[t * d..(t + 1) * d],
+                    dst,
+                    ww,
+                    &mut s.memory,
+                    &mut s.previous_key,
+                    &mut s.conv_state,
+                    &mut s.count[0],
+                    &mut s.scratches[0],
+                    true,
+                );
+            }
+        }
+        len
+    })
 }
 
 /// # Safety
@@ -1724,55 +1825,61 @@ pub unsafe extern "C" fn shrf_omega_export_state(
     prev_out: *mut f32,
     count_out: *mut u64,
 ) -> bool {
-    if state.is_null()
-        || !state.is_aligned()
-        || mem_out.is_null()
-        || !mem_out.is_aligned()
-        || count_out.is_null()
-        || !count_out.is_aligned()
-    {
-        return false;
-    }
-    let s = &*state;
-    let prev_len = s.previous_key.len();
-    if prev_len > 0 && (prev_out.is_null() || !prev_out.is_aligned()) {
-        return false;
-    }
-    let Some(mem_bytes) = s.memory.len().checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    let Some(prev_bytes) = prev_len.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    let Some(cnt_bytes) = s.count.len().checked_mul(std::mem::size_of::<u64>()) else {
-        return false;
-    };
-    let outs = [
-        (mem_out as usize, mem_bytes),
-        (prev_out as usize, prev_bytes),
-        (count_out as usize, cnt_bytes),
-    ];
-    let internals = [
-        (s.memory.as_ptr() as usize, mem_bytes),
-        (s.previous_key.as_ptr() as usize, prev_bytes),
-        (s.count.as_ptr() as usize, cnt_bytes),
-    ];
-    if !regions_pairwise_disjoint(&outs) {
-        return false;
-    }
-    for &(oa, ob) in &outs {
-        for &(ia, ib) in &internals {
-            if !buffers_disjoint(oa, ob, ia, ib) {
-                return false;
+    crate::ffi::ffi_guard!(false, {
+        if !crate::ffi::valid_ptr(state) {
+            return false;
+        }
+        let s = &*state;
+        let mem_len = s.memory.len();
+        let prev_len = s.previous_key.len();
+        let cnt_len = s.count.len();
+        if !crate::ffi::valid_span(mem_out, mem_len)
+            || !crate::ffi::valid_span(prev_out, prev_len)
+            || !crate::ffi::valid_span(count_out, cnt_len)
+        {
+            return false;
+        }
+        let Some(mem_bytes) = mem_len.checked_mul(std::mem::size_of::<f32>()) else {
+            return false;
+        };
+        let Some(prev_bytes) = prev_len.checked_mul(std::mem::size_of::<f32>()) else {
+            return false;
+        };
+        let Some(cnt_bytes) = cnt_len.checked_mul(std::mem::size_of::<u64>()) else {
+            return false;
+        };
+        let outs = [
+            (mem_out as usize, mem_bytes),
+            (prev_out as usize, prev_bytes),
+            (count_out as usize, cnt_bytes),
+        ];
+        let internals = [
+            (s.memory.as_ptr() as usize, mem_bytes),
+            (s.previous_key.as_ptr() as usize, prev_bytes),
+            (s.count.as_ptr() as usize, cnt_bytes),
+            (state as usize, std::mem::size_of::<OmegaState>()),
+        ];
+        if !regions_pairwise_disjoint(&outs) {
+            return false;
+        }
+        for &(oa, ob) in &outs {
+            for &(ia, ib) in &internals {
+                if !buffers_disjoint(oa, ob, ia, ib) {
+                    return false;
+                }
             }
         }
-    }
-    slice::from_raw_parts_mut(mem_out, s.memory.len()).copy_from_slice(&s.memory);
-    if prev_len > 0 {
-        slice::from_raw_parts_mut(prev_out, prev_len).copy_from_slice(&s.previous_key);
-    }
-    slice::from_raw_parts_mut(count_out, s.count.len()).copy_from_slice(&s.count);
-    true
+        if let Some(dst) = crate::ffi::slice_from_raw_mut(mem_out, mem_len) {
+            dst.copy_from_slice(&s.memory);
+        }
+        if let Some(dst) = crate::ffi::slice_from_raw_mut(prev_out, prev_len) {
+            dst.copy_from_slice(&s.previous_key);
+        }
+        if let Some(dst) = crate::ffi::slice_from_raw_mut(count_out, cnt_len) {
+            dst.copy_from_slice(&s.count);
+        }
+        true
+    })
 }
 
 /// # Safety
@@ -1784,64 +1891,64 @@ pub unsafe extern "C" fn shrf_omega_import_state(
     prev_in: *const f32,
     count_in: *const u64,
 ) -> bool {
-    if state.is_null()
-        || !state.is_aligned()
-        || mem_in.is_null()
-        || !mem_in.is_aligned()
-        || count_in.is_null()
-        || !count_in.is_aligned()
-    {
-        return false;
-    }
-    let s = &mut *state;
-    let mem_len = s.memory.len();
-    let prev_len = s.previous_key.len();
-    let count_len = s.count.len();
-    if prev_len > 0 && (prev_in.is_null() || !prev_in.is_aligned()) {
-        return false;
-    }
-    let Some(mem_bytes) = mem_len.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    let Some(prev_bytes) = prev_len.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    let Some(cnt_bytes) = count_len.checked_mul(std::mem::size_of::<u64>()) else {
-        return false;
-    };
-    let ins = [
-        (mem_in as usize, mem_bytes),
-        (prev_in as usize, prev_bytes),
-        (count_in as usize, cnt_bytes),
-    ];
-    let internals = [
-        (s.memory.as_ptr() as usize, mem_bytes),
-        (s.previous_key.as_ptr() as usize, prev_bytes),
-        (s.count.as_ptr() as usize, cnt_bytes),
-    ];
-    for &(ia, ib) in &ins {
-        for &(sa, sb) in &internals {
-            if !buffers_disjoint(ia, ib, sa, sb) {
-                return false;
+    crate::ffi::ffi_guard!(false, {
+        if !crate::ffi::valid_ptr(state) {
+            return false;
+        }
+        let s = &mut *state;
+        let mem_len = s.memory.len();
+        let prev_len = s.previous_key.len();
+        let count_len = s.count.len();
+        if !crate::ffi::valid_span(mem_in, mem_len)
+            || !crate::ffi::valid_span(prev_in, prev_len)
+            || !crate::ffi::valid_span(count_in, count_len)
+        {
+            return false;
+        }
+        let Some(mem_bytes) = mem_len.checked_mul(std::mem::size_of::<f32>()) else {
+            return false;
+        };
+        let Some(prev_bytes) = prev_len.checked_mul(std::mem::size_of::<f32>()) else {
+            return false;
+        };
+        let Some(cnt_bytes) = count_len.checked_mul(std::mem::size_of::<u64>()) else {
+            return false;
+        };
+        let ins = [
+            (mem_in as usize, mem_bytes),
+            (prev_in as usize, prev_bytes),
+            (count_in as usize, cnt_bytes),
+        ];
+        let internals = [
+            (s.memory.as_ptr() as usize, mem_bytes),
+            (s.previous_key.as_ptr() as usize, prev_bytes),
+            (s.count.as_ptr() as usize, cnt_bytes),
+            (state as usize, std::mem::size_of::<OmegaState>()),
+        ];
+        for &(ia, ib) in &ins {
+            for &(sa, sb) in &internals {
+                if !buffers_disjoint(ia, ib, sa, sb) {
+                    return false;
+                }
             }
         }
-    }
-    let mem_s = slice::from_raw_parts(mem_in, mem_len);
-    let prev_s = if prev_len > 0 {
-        slice::from_raw_parts(prev_in, prev_len)
-    } else {
-        &[]
-    };
-    let cnt_s = slice::from_raw_parts(count_in, count_len);
-    if !mem_s.iter().all(|v| v.is_finite()) || !prev_s.iter().all(|v| v.is_finite()) {
-        return false;
-    }
-    s.memory.copy_from_slice(mem_s);
-    if prev_len > 0 {
-        s.previous_key.copy_from_slice(prev_s);
-    }
-    s.count.copy_from_slice(cnt_s);
-    true
+        let (Some(mem_s), Some(prev_s), Some(cnt_s)) = (
+            crate::ffi::slice_from_raw(mem_in, mem_len),
+            crate::ffi::slice_from_raw(prev_in, prev_len),
+            crate::ffi::slice_from_raw(count_in, count_len),
+        ) else {
+            return false;
+        };
+        if !mem_s.iter().all(|v| v.is_finite()) || !prev_s.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        s.memory.copy_from_slice(mem_s);
+        if prev_len > 0 {
+            s.previous_key.copy_from_slice(prev_s);
+        }
+        s.count.copy_from_slice(cnt_s);
+        true
+    })
 }
 
 /// Export full Omega state including `conv_state` with explicit lengths, alignment, and overlap checks.
@@ -1861,71 +1968,74 @@ pub unsafe extern "C" fn shrf_omega_export_state_v2(
     count_out: *mut u64,
     count_len: usize,
 ) -> bool {
-    if state.is_null() || !state.is_aligned() {
-        return false;
-    }
-    let s = &*state;
-    if mem_len != s.memory.len()
-        || prev_len != s.previous_key.len()
-        || conv_len != s.conv_state.len()
-        || count_len != s.count.len()
-    {
-        return false;
-    }
-    if (mem_len > 0 && (mem_out.is_null() || !mem_out.is_aligned()))
-        || (prev_len > 0 && (prev_out.is_null() || !prev_out.is_aligned()))
-        || (conv_len > 0 && (conv_out.is_null() || !conv_out.is_aligned()))
-        || (count_len > 0 && (count_out.is_null() || !count_out.is_aligned()))
-    {
-        return false;
-    }
-    let Some(mem_bytes) = mem_len.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    let Some(prev_bytes) = prev_len.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    let Some(conv_bytes) = conv_len.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    let Some(cnt_bytes) = count_len.checked_mul(std::mem::size_of::<u64>()) else {
-        return false;
-    };
-    let outs = [
-        (mem_out as usize, mem_bytes),
-        (prev_out as usize, prev_bytes),
-        (conv_out as usize, conv_bytes),
-        (count_out as usize, cnt_bytes),
-    ];
-    let internals = [
-        (s.memory.as_ptr() as usize, mem_bytes),
-        (s.previous_key.as_ptr() as usize, prev_bytes),
-        (s.conv_state.as_ptr() as usize, conv_bytes),
-        (s.count.as_ptr() as usize, cnt_bytes),
-    ];
-    if !regions_pairwise_disjoint(&outs) {
-        return false;
-    }
-    for &(oa, ob) in &outs {
-        for &(ia, ib) in &internals {
-            if !buffers_disjoint(oa, ob, ia, ib) {
-                return false;
+    crate::ffi::ffi_guard!(false, {
+        if !crate::ffi::valid_ptr(state) {
+            return false;
+        }
+        let s = &*state;
+        if mem_len != s.memory.len()
+            || prev_len != s.previous_key.len()
+            || conv_len != s.conv_state.len()
+            || count_len != s.count.len()
+        {
+            return false;
+        }
+        if !crate::ffi::valid_span(mem_out, mem_len)
+            || !crate::ffi::valid_span(prev_out, prev_len)
+            || !crate::ffi::valid_span(conv_out, conv_len)
+            || !crate::ffi::valid_span(count_out, count_len)
+        {
+            return false;
+        }
+        let Some(mem_bytes) = mem_len.checked_mul(std::mem::size_of::<f32>()) else {
+            return false;
+        };
+        let Some(prev_bytes) = prev_len.checked_mul(std::mem::size_of::<f32>()) else {
+            return false;
+        };
+        let Some(conv_bytes) = conv_len.checked_mul(std::mem::size_of::<f32>()) else {
+            return false;
+        };
+        let Some(cnt_bytes) = count_len.checked_mul(std::mem::size_of::<u64>()) else {
+            return false;
+        };
+        let outs = [
+            (mem_out as usize, mem_bytes),
+            (prev_out as usize, prev_bytes),
+            (conv_out as usize, conv_bytes),
+            (count_out as usize, cnt_bytes),
+        ];
+        let internals = [
+            (s.memory.as_ptr() as usize, mem_bytes),
+            (s.previous_key.as_ptr() as usize, prev_bytes),
+            (s.conv_state.as_ptr() as usize, conv_bytes),
+            (s.count.as_ptr() as usize, cnt_bytes),
+            (state as usize, std::mem::size_of::<OmegaState>()),
+        ];
+        if !regions_pairwise_disjoint(&outs) {
+            return false;
+        }
+        for &(oa, ob) in &outs {
+            for &(ia, ib) in &internals {
+                if !buffers_disjoint(oa, ob, ia, ib) {
+                    return false;
+                }
             }
         }
-    }
-    if mem_len > 0 {
-        slice::from_raw_parts_mut(mem_out, mem_len).copy_from_slice(&s.memory);
-    }
-    if prev_len > 0 {
-        slice::from_raw_parts_mut(prev_out, prev_len).copy_from_slice(&s.previous_key);
-    }
-    if conv_len > 0 {
-        slice::from_raw_parts_mut(conv_out, conv_len).copy_from_slice(&s.conv_state);
-    }
-    if count_len > 0 {
-        slice::from_raw_parts_mut(count_out, count_len).copy_from_slice(&s.count);
-    }
-    true
+        if let Some(dst) = crate::ffi::slice_from_raw_mut(mem_out, mem_len) {
+            dst.copy_from_slice(&s.memory);
+        }
+        if let Some(dst) = crate::ffi::slice_from_raw_mut(prev_out, prev_len) {
+            dst.copy_from_slice(&s.previous_key);
+        }
+        if let Some(dst) = crate::ffi::slice_from_raw_mut(conv_out, conv_len) {
+            dst.copy_from_slice(&s.conv_state);
+        }
+        if let Some(dst) = crate::ffi::slice_from_raw_mut(count_out, count_len) {
+            dst.copy_from_slice(&s.count);
+        }
+        true
+    })
 }
 
 /// Import full Omega state including `conv_state` with explicit lengths, alignment, overlap, and finiteness checks.
@@ -1946,94 +2056,85 @@ pub unsafe extern "C" fn shrf_omega_import_state_v2(
     count_in: *const u64,
     count_len: usize,
 ) -> bool {
-    if state.is_null() || !state.is_aligned() {
-        return false;
-    }
-    let s = &mut *state;
-    if mem_len != s.memory.len()
-        || prev_len != s.previous_key.len()
-        || conv_len != s.conv_state.len()
-        || count_len != s.count.len()
-    {
-        return false;
-    }
-    if (mem_len > 0 && (mem_in.is_null() || !mem_in.is_aligned()))
-        || (prev_len > 0 && (prev_in.is_null() || !prev_in.is_aligned()))
-        || (conv_len > 0 && (conv_in.is_null() || !conv_in.is_aligned()))
-        || (count_len > 0 && (count_in.is_null() || !count_in.is_aligned()))
-    {
-        return false;
-    }
-    let Some(mem_bytes) = mem_len.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    let Some(prev_bytes) = prev_len.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    let Some(conv_bytes) = conv_len.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    let Some(cnt_bytes) = count_len.checked_mul(std::mem::size_of::<u64>()) else {
-        return false;
-    };
-    let ins = [
-        (mem_in as usize, mem_bytes),
-        (prev_in as usize, prev_bytes),
-        (conv_in as usize, conv_bytes),
-        (count_in as usize, cnt_bytes),
-    ];
-    let internals = [
-        (s.memory.as_ptr() as usize, mem_bytes),
-        (s.previous_key.as_ptr() as usize, prev_bytes),
-        (s.conv_state.as_ptr() as usize, conv_bytes),
-        (s.count.as_ptr() as usize, cnt_bytes),
-    ];
-    for &(ia, ib) in &ins {
-        for &(sa, sb) in &internals {
-            if !buffers_disjoint(ia, ib, sa, sb) {
-                return false;
+    crate::ffi::ffi_guard!(false, {
+        if !crate::ffi::valid_ptr(state) {
+            return false;
+        }
+        let s = &mut *state;
+        if mem_len != s.memory.len()
+            || prev_len != s.previous_key.len()
+            || conv_len != s.conv_state.len()
+            || count_len != s.count.len()
+        {
+            return false;
+        }
+        if !crate::ffi::valid_span(mem_in, mem_len)
+            || !crate::ffi::valid_span(prev_in, prev_len)
+            || !crate::ffi::valid_span(conv_in, conv_len)
+            || !crate::ffi::valid_span(count_in, count_len)
+        {
+            return false;
+        }
+        let Some(mem_bytes) = mem_len.checked_mul(std::mem::size_of::<f32>()) else {
+            return false;
+        };
+        let Some(prev_bytes) = prev_len.checked_mul(std::mem::size_of::<f32>()) else {
+            return false;
+        };
+        let Some(conv_bytes) = conv_len.checked_mul(std::mem::size_of::<f32>()) else {
+            return false;
+        };
+        let Some(cnt_bytes) = count_len.checked_mul(std::mem::size_of::<u64>()) else {
+            return false;
+        };
+        let ins = [
+            (mem_in as usize, mem_bytes),
+            (prev_in as usize, prev_bytes),
+            (conv_in as usize, conv_bytes),
+            (count_in as usize, cnt_bytes),
+        ];
+        let internals = [
+            (s.memory.as_ptr() as usize, mem_bytes),
+            (s.previous_key.as_ptr() as usize, prev_bytes),
+            (s.conv_state.as_ptr() as usize, conv_bytes),
+            (s.count.as_ptr() as usize, cnt_bytes),
+            (state as usize, std::mem::size_of::<OmegaState>()),
+        ];
+        for &(ia, ib) in &ins {
+            for &(sa, sb) in &internals {
+                if !buffers_disjoint(ia, ib, sa, sb) {
+                    return false;
+                }
             }
         }
-    }
-    let mem_s = if mem_len > 0 {
-        slice::from_raw_parts(mem_in, mem_len)
-    } else {
-        &[]
-    };
-    let prev_s = if prev_len > 0 {
-        slice::from_raw_parts(prev_in, prev_len)
-    } else {
-        &[]
-    };
-    let conv_s = if conv_len > 0 {
-        slice::from_raw_parts(conv_in, conv_len)
-    } else {
-        &[]
-    };
-    let cnt_s = if count_len > 0 {
-        slice::from_raw_parts(count_in, count_len)
-    } else {
-        &[]
-    };
-    if !mem_s.iter().all(|v| v.is_finite())
-        || !prev_s.iter().all(|v| v.is_finite())
-        || !conv_s.iter().all(|v| v.is_finite())
-    {
-        return false;
-    }
-    if mem_len > 0 {
-        s.memory.copy_from_slice(mem_s);
-    }
-    if prev_len > 0 {
-        s.previous_key.copy_from_slice(prev_s);
-    }
-    if conv_len > 0 {
-        s.conv_state.copy_from_slice(conv_s);
-    }
-    if count_len > 0 {
-        s.count.copy_from_slice(cnt_s);
-    }
-    true
+        let (Some(mem_s), Some(prev_s), Some(conv_s), Some(cnt_s)) = (
+            crate::ffi::slice_from_raw(mem_in, mem_len),
+            crate::ffi::slice_from_raw(prev_in, prev_len),
+            crate::ffi::slice_from_raw(conv_in, conv_len),
+            crate::ffi::slice_from_raw(count_in, count_len),
+        ) else {
+            return false;
+        };
+        if !mem_s.iter().all(|v| v.is_finite())
+            || !prev_s.iter().all(|v| v.is_finite())
+            || !conv_s.iter().all(|v| v.is_finite())
+        {
+            return false;
+        }
+        if mem_len > 0 {
+            s.memory.copy_from_slice(mem_s);
+        }
+        if prev_len > 0 {
+            s.previous_key.copy_from_slice(prev_s);
+        }
+        if conv_len > 0 {
+            s.conv_state.copy_from_slice(conv_s);
+        }
+        if count_len > 0 {
+            s.count.copy_from_slice(cnt_s);
+        }
+        true
+    })
 }
 
 #[cfg(test)]

@@ -169,14 +169,21 @@ def test_cuda_graph_decode_clean_fallback():
     device = torch.device("cuda")
     p_cu = p_cpu.to(device)
 
-    # fast=False, padded attention_mask, short auto-enable (<8), episodic_retrieval, and shrf all fall back cleanly;
-    # all-ones attention_mask and SwiGLUMoE now accelerate via CUDA Graphs with bit-exact parity.
+    # fast=False, right-padded attention_mask, short auto-enable (<8), episodic_retrieval, and shrf fall back cleanly;
+    # all-ones, left-padded attention_mask, and SwiGLUMoE now accelerate via CUDA Graphs with bit-exact parity.
     m_cu = SHRFForCausalLM(cfg_cpu).to(device).eval()
     _ = m_cu.generate(p_cu, max_new_tokens=10, fast=False, use_cuda_graph=True)
     assert not m_cu._last_generate_used_cuda_graph
-    padded_mask = torch.ones_like(p_cu, dtype=torch.bool)
-    padded_mask[:, 0] = False
-    _ = m_cu.generate(p_cu, max_new_tokens=10, attention_mask=padded_mask, use_cuda_graph=True)
+    left_mask = torch.ones_like(p_cu, dtype=torch.bool)
+    left_mask[:, 0] = False
+    out_lp_g = m_cu.generate(p_cu, max_new_tokens=10, attention_mask=left_mask, use_cuda_graph=True)
+    assert m_cu._last_generate_used_cuda_graph
+    out_lp_e = m_cu.generate(p_cu, max_new_tokens=10, attention_mask=left_mask, use_cuda_graph=False)
+    assert torch.equal(out_lp_g, out_lp_e)
+    right_mask = torch.ones_like(p_cu, dtype=torch.bool)
+    right_mask[:, -1] = False
+    with pytest.warns(UserWarning, match="(?i)right-padded"):
+        _ = m_cu.generate(p_cu, max_new_tokens=10, attention_mask=right_mask, use_cuda_graph=True)
     assert not m_cu._last_generate_used_cuda_graph
     _ = m_cu.generate(p_cu, max_new_tokens=4, fast=True, use_cuda_graph=None)
     assert not m_cu._last_generate_used_cuda_graph

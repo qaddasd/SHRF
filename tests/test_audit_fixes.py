@@ -114,12 +114,29 @@ def test_episodic_bridge_batch_isolation_and_long_sequence():
     l_swapped, _, _ = decoder(torch.cat((probe, probe), dim=0), restored)
     torch.testing.assert_close(l_swapped[0:1], l_single_row1, atol=1e-5, rtol=1e-5)
 
-    # Long-sequence (> block_size=128) bounded forward + backward passes cleanly.
-    decoder.train()
+    # Long-sequence (> block_size=128) exact parity (full vs chunked vs 2-stage carry+eviction) + backward.
     long_ids = torch.randint(0, 32, (1, 180))
+    decoder.eval()
+    with torch.no_grad():
+        logits_full, _, _ = decoder(long_ids)
+        c_chk = decoder.new_cache(1)
+        chunks = [decoder(long_ids[:, s : s + 37], c_chk)[0] for s in range(0, 180, 37)]
+        logits_chk = torch.cat(chunks, dim=1)
+        torch.testing.assert_close(logits_full, logits_chk, atol=1e-4, rtol=1e-4)
+
+        # 2-stage prefill (16 tokens into row_episodic) + 164-token (> block_size=128) continuation
+        # forces eviction of all 16 carried bank entries across chunk boundary.
+        c_two = decoder.new_cache(1)
+        l_head, _, _ = decoder(long_ids[:, :16], c_two)
+        l_tail, _, _ = decoder(long_ids[:, 16:], c_two)
+        torch.testing.assert_close(logits_full, torch.cat((l_head, l_tail), dim=1), atol=1e-4, rtol=1e-4)
+
+    decoder.train()
     logits, _, aux = decoder(long_ids)
     assert logits.shape == (1, 180, 32)
     (logits.square().mean() + aux).backward()
+    assert decoder.episodic_bridge.ep_out.weight.grad is not None
+    assert torch.isfinite(decoder.episodic_bridge.ep_out.weight.grad).all()
 
 
 def test_multimodal_adapter_and_hf_config_roundtrip(tmp_path):

@@ -2,8 +2,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
-from pathlib import Path
 
 import pytest
 import torch
@@ -15,24 +13,30 @@ from shrf._snapshot import snapshot as save_stream
 from shrf._stream import fast_mode
 from shrf.attention import AttentionConfig
 from shrf.cache import RecurrentCache
-from shrf.complexity import Config as ComplexityConfig, build_report
-from shrf.consolidate import consolidate
+from shrf.complexity import Config as ComplexityConfig
+from shrf.complexity import build_report
 from shrf.convert import shrf_from_hf_config
 from shrf.decoder import EpisodicBridge, SHRFDecoder
-from shrf.delta import SHRFDeltaConfig, SHRFDeltaLayer
-from shrf.distill import distill_stage1_operator_alignment, distill_stage2_hidden_alignment
+from shrf.distill import (
+    distill_stage1_operator_alignment,
+    distill_stage2_hidden_alignment,
+)
 from shrf.episodic import EpisodicTier
 from shrf.export import (
     _pack_gguf_kv,
+    export_gguf,
     export_stateful_torchscript,
     init_stateful_export_inputs,
     read_gguf,
-    export_gguf,
 )
 from shrf.hf import SHRFForCausalLM, SHRFUniversalConfig
-from shrf.integration import SwiGLUMoE, optimizer_param_groups
-from shrf.layer import SHRFConfig, SHRFLayer
-from shrf.multimodal import UniversalInputAdapter, UniversalModalityConfig, _sincos_2d_pos
+from shrf.integration import optimizer_param_groups
+from shrf.layer import SHRFConfig
+from shrf.multimodal import (
+    UniversalInputAdapter,
+    UniversalModalityConfig,
+    _sincos_2d_pos,
+)
 from shrf.rust_backend import RustOmega, RustSHRF
 from shrf.stats import shrinkage_lambda
 from shrf.tape import IDTape

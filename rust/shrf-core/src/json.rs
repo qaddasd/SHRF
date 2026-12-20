@@ -20,22 +20,40 @@ impl JsonVal {
     }
 
     pub fn as_usize(&self) -> Option<usize> {
+        // Exact integer range representable in IEEE-754 f64 without loss (2^53 - 1).
+        const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_991.0;
         match self {
-            Self::Num(n) if *n >= 0.0 && n.is_finite() => Some(*n as usize),
+            Self::Num(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= 0.0
+                    && *n <= MAX_EXACT_F64_INT
+                    && (*n as u64) <= usize::MAX as u64 =>
+            {
+                Some(*n as usize)
+            }
             _ => None,
         }
     }
 
     pub fn as_i64(&self) -> Option<i64> {
+        const MAX_EXACT_F64_INT: f64 = 9_007_199_254_740_991.0;
         match self {
-            Self::Num(n) if n.is_finite() => Some(*n as i64),
+            Self::Num(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && *n >= -MAX_EXACT_F64_INT
+                    && *n <= MAX_EXACT_F64_INT =>
+            {
+                Some(*n as i64)
+            }
             _ => None,
         }
     }
 
     pub fn as_f64(&self) -> Option<f64> {
         match self {
-            Self::Num(n) => Some(*n),
+            Self::Num(n) if n.is_finite() => Some(*n),
             _ => None,
         }
     }
@@ -167,27 +185,45 @@ impl<'a> JsonParser<'a> {
                     b'b' => out.push('\x08'),
                     b'f' => out.push('\x0c'),
                     b'u' => {
-                        let code = self.parse_hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code)
-                            && self.i + 2 <= self.b.len()
-                            && self.b[self.i] == b'\\'
-                            && self.b[self.i + 1] == b'u'
-                        {
-                            self.i += 2;
-                            let low = self.parse_hex4()?;
-                            if (0xDC00..=0xDFFF).contains(&low) {
-                                let cp = 0x10000
-                                    + (((u32::from(code) - 0xD800) << 10)
-                                        | (u32::from(low) - 0xDC00));
-                                if let Some(ch) = char::from_u32(cp) {
-                                    out.push(ch);
+                        let mut code = self.parse_hex4()?;
+                        loop {
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.i + 2 <= self.b.len()
+                                    && self.b[self.i] == b'\\'
+                                    && self.b[self.i + 1] == b'u'
+                                {
+                                    self.i += 2;
+                                    let next = self.parse_hex4()?;
+                                    if (0xDC00..=0xDFFF).contains(&next) {
+                                        let cp = 0x10000
+                                            + (((u32::from(code) - 0xD800) << 10)
+                                                | (u32::from(next) - 0xDC00));
+                                        if let Some(ch) = char::from_u32(cp) {
+                                            out.push(ch);
+                                        }
+                                        break;
+                                    }
+                                    // Lone high surrogate followed by non-low \uXXXX:
+                                    // emit replacement char and process `next` without dropping it.
+                                    out.push('\u{FFFD}');
+                                    code = next;
+                                    continue;
                                 }
+                                out.push('\u{FFFD}');
+                                break;
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                out.push('\u{FFFD}');
+                                break;
+                            } else if let Some(ch) = char::from_u32(u32::from(code)) {
+                                out.push(ch);
+                                break;
+                            } else {
+                                out.push('\u{FFFD}');
+                                break;
                             }
-                        } else if let Some(ch) = char::from_u32(u32::from(code)) {
-                            out.push(ch);
                         }
                     }
-                    other => out.push(other as char),
+                    other => return Err(format!("invalid escape byte 0x{other:02x}")),
                 }
             } else {
                 let start = self.i - 1;
@@ -213,6 +249,9 @@ impl<'a> JsonParser<'a> {
         }
         let s = std::str::from_utf8(&self.b[start..self.i]).map_err(|_| "bad num")?;
         let n: f64 = s.parse().map_err(|_| format!("bad float {s}"))?;
+        if !n.is_finite() {
+            return Err(format!("non-finite number {s}"));
+        }
         Ok(JsonVal::Num(n))
     }
 
@@ -278,7 +317,12 @@ pub fn parse_json(text: &[u8]) -> Result<JsonVal, String> {
         i: 0,
         depth: 0,
     };
-    p.parse()
+    let val = p.parse()?;
+    p.skip_ws();
+    if p.i != p.b.len() {
+        return Err(format!("trailing garbage at byte {}", p.i));
+    }
+    Ok(val)
 }
 
 pub fn json_escape(s: &str) -> String {
@@ -321,5 +365,22 @@ mod tests {
         deeply_nested.extend(vec![b']'; 512]);
         let err = parse_json(&deeply_nested).unwrap_err();
         assert!(err.contains("depth"));
+    }
+
+    #[test]
+    fn json_rfc8259_strictness_and_surrogate_recovery() {
+        assert!(parse_json(b"{} trailing").is_err());
+        assert!(parse_json(b"1e309").is_err());
+        let big = parse_json(b"1e300").unwrap();
+        assert_eq!(big.as_usize(), None);
+        assert_eq!(big.as_i64(), None);
+        let flt = parse_json(b"1.9").unwrap();
+        assert_eq!(flt.as_usize(), None);
+        assert_eq!(flt.as_i64(), None);
+        let sur = parse_json(br#""\uD83D\u0041""#).unwrap();
+        assert_eq!(sur.as_str(), Some("\u{FFFD}A"));
+        let sur2 = parse_json(br#""\uD83D\uD83D\uDE00""#).unwrap();
+        assert_eq!(sur2.as_str(), Some("\u{FFFD}😀"));
+        assert!(parse_json("\"\\\u{00e9}\"".as_bytes()).is_err());
     }
 }

@@ -51,19 +51,31 @@ def _masked_mse(pred: Tensor, target: Tensor, mask: Tensor | None = None) -> Ten
     return diff2.mean()
 
 
-def _normalize_batch(item: Tensor | Sequence[Tensor | None]) -> tuple[Tensor, Tensor | None]:
+def _normalize_batch(
+    item: Tensor | Sequence[Tensor | None] | dict[str, Tensor | None],
+) -> tuple[Tensor, Tensor | None, Tensor | None]:
+    if isinstance(item, dict):
+        ids = item.get("input_ids")
+        if ids is None:
+            raise ValueError("Distillation dict batch must contain 'input_ids'")
+        return ids, item.get("attention_mask", item.get("valid_mask")), item.get("reset_mask")
     if isinstance(item, (tuple, list)):
+        if len(item) == 3:
+            return item[0], item[1], item[2]
         if len(item) == 2:
-            return item[0], item[1]
+            return item[0], item[1], None
         if len(item) == 1:
-            return item[0], None
+            return item[0], None, None
         raise ValueError(
-            f"Distillation batch must be `input_ids` or `(input_ids, attention_mask)`, got {type(item).__name__} of length {len(item)}"
+            "Distillation batch must be `input_ids`, `(input_ids, attention_mask)`, or "
+            f"`(input_ids, attention_mask, reset_mask)`, got {type(item).__name__} of length {len(item)}"
         )
-    return item, None
+    return item, None, None
 
 
-def _as_batch_stream(batches: Iterable[Tensor | tuple[Tensor, Tensor | None]] | _BatchStream) -> _BatchStream:
+def _as_batch_stream(
+    batches: Iterable[Tensor | tuple[Tensor, Tensor | None] | tuple[Tensor, Tensor | None, Tensor | None]] | _BatchStream,
+) -> _BatchStream:
     return batches if isinstance(batches, _BatchStream) else _BatchStream(batches)
 
 
@@ -78,7 +90,9 @@ def _restore_train_state(decoder: SHRFDecoder, state: tuple[bool, list[tuple[nn.
     decoder.train(was_training)
 
 
-def _iter_batches(batches: Iterable[Tensor | tuple[Tensor, Tensor | None]]) -> list[tuple[Tensor, Tensor | None]]:
+def _iter_batches(
+    batches: Iterable[Tensor | tuple[Tensor, Tensor | None] | tuple[Tensor, Tensor | None, Tensor | None]],
+) -> list[tuple[Tensor, Tensor | None, Tensor | None]]:
     normalized = [_normalize_batch(item) for item in batches]
     if not normalized:
         raise ValueError("Distillation requires at least one calibration batch")
@@ -90,7 +104,10 @@ class _BatchStream:
 
     _MAX_REPLAY = 64
 
-    def __init__(self, batches: Iterable[Tensor | tuple[Tensor, Tensor | None]]):
+    def __init__(
+        self,
+        batches: Iterable[Tensor | tuple[Tensor, Tensor | None] | tuple[Tensor, Tensor | None, Tensor | None]],
+    ):
         if isinstance(batches, _BatchStream):
             self._source = batches._source
             self._is_seq = batches._is_seq
@@ -106,11 +123,11 @@ class _BatchStream:
             raise ValueError("Distillation requires at least one calibration batch")
         self._is_iter = isinstance(batches, Iterator)
         self._it: Iterator | None = batches if self._is_iter else None
-        self._replay: list[tuple[Tensor, Tensor | None]] = []
+        self._replay: list[tuple[Tensor, Tensor | None, Tensor | None]] = []
         self._exhausted = False
         self._cursor = 0
 
-    def next_batch(self) -> tuple[Tensor, Tensor | None]:
+    def next_batch(self) -> tuple[Tensor, Tensor | None, Tensor | None]:
         if self._is_seq:
             item = self._source[self._cursor % len(self._source)]
             self._cursor += 1
@@ -119,12 +136,17 @@ class _BatchStream:
             if not self._exhausted:
                 assert self._it is not None
                 try:
-                    ids, mask = _normalize_batch(next(self._it))
+                    ids, mask, reset_mask = _normalize_batch(next(self._it))
                     if len(self._replay) < self._MAX_REPLAY:
                         ids_cpu = ids.detach().cpu() if ids.is_cuda else ids
                         mask_cpu = (mask.detach().cpu() if mask.is_cuda else mask) if mask is not None else None
-                        self._replay.append((ids_cpu, mask_cpu))
-                    return ids, mask
+                        rst_cpu = (
+                            (reset_mask.detach().cpu() if reset_mask.is_cuda else reset_mask)
+                            if reset_mask is not None
+                            else None
+                        )
+                        self._replay.append((ids_cpu, mask_cpu, rst_cpu))
+                    return ids, mask, reset_mask
                 except StopIteration:
                     self._exhausted = True
                     if not self._replay:
@@ -149,7 +171,8 @@ def _move_batch(
     ids: Tensor,
     mask: Tensor | None,
     device: torch.device,
-) -> tuple[Tensor, Tensor | None]:
+    reset_mask: Tensor | None = None,
+) -> tuple[Tensor, Tensor | None, Tensor | None]:
     if ids.device != device:
         ids = ids.to(device, non_blocking=True)
     if mask is not None:
@@ -158,7 +181,13 @@ def _move_batch(
             valid_mask = valid_mask.to(device, non_blocking=True)
     else:
         valid_mask = None
-    return ids, valid_mask
+    if reset_mask is not None:
+        rst_mask: Tensor | None = reset_mask.bool()
+        if rst_mask.device != device:
+            rst_mask = rst_mask.to(device, non_blocking=True)
+    else:
+        rst_mask = None
+    return ids, valid_mask, rst_mask
 
 
 def _set_trainable(
@@ -225,12 +254,13 @@ class DistillationConfig:
     chunk_vocab_tokens: int = 256
     train_all_stage3: bool = False
     checkpoint_blocks: bool = False
+    amp_dtype: torch.dtype | None = None
 
 
 def distill_stage1_operator_alignment(
     teacher: SHRFDecoder | SHRFForCausalLM,
     student: SHRFDecoder | SHRFForCausalLM,
-    batches: Iterable[Tensor | tuple[Tensor, Tensor | None]],
+    batches: Iterable[Tensor | tuple[Tensor, Tensor | None] | tuple[Tensor, Tensor | None, Tensor | None]],
     *,
     layer_indices: Sequence[int] | None = None,
     steps: int = 50,
@@ -238,6 +268,7 @@ def distill_stage1_operator_alignment(
     weight_decay: float = 0.01,
     grad_clip: float = 1.0,
     cosine_weight: float = 0.25,
+    amp_dtype: torch.dtype | None = None,
 ) -> dict[str, float]:
     """Stage 1 (MOHAWK): Align each replaced memory operator output to its teacher block."""
     t_dec = _unwrap_decoder(teacher)
@@ -268,12 +299,17 @@ def distill_stage1_operator_alignment(
         last_loss = 0.0
         with fast_mode(True):
             for _ in range(steps):
-                raw_ids, raw_mask = stream.next_batch()
-                t_ids, t_valid = _move_batch(raw_ids, raw_mask, t_device)
+                raw_ids, raw_mask, raw_reset = stream.next_batch()
+                t_ids, t_valid, t_reset = _move_batch(raw_ids, raw_mask, t_device, raw_reset)
                 s_valid = (
                     t_valid
                     if (t_valid is None or t_device == s_device)
                     else t_valid.to(s_device, non_blocking=True)
+                )
+                s_reset = (
+                    t_reset
+                    if (t_reset is None or t_device == s_device)
+                    else t_reset.to(s_device, non_blocking=True)
                 )
                 opt.zero_grad(set_to_none=True)
                 total_loss = torch.zeros((), device=s_device, dtype=torch.float32)
@@ -285,11 +321,11 @@ def distill_stage1_operator_alignment(
                 for idx, tb in enumerate(t_dec.blocks):
                     with torch.no_grad():
                         norm_in = tb.ln1(h)
-                        h_op, _ = tb.mem(norm_in, valid_mask=t_valid)
+                        h_op, _ = tb.mem(norm_in, valid_mask=t_valid, reset_mask=t_reset)
                         if tb.memory_gate is not None:
                             h_op = h_op * tb.memory_gate(norm_in).sigmoid()
                         if tb.local is not None:
-                            loc, _ = tb.local(norm_in, valid_mask=t_valid)
+                            loc, _ = tb.local(norm_in, valid_mask=t_valid, reset_mask=t_reset)
                             h_op = h_op + loc
                         t_op = h_op.detach() if idx in target_set else None
                         if idx < max_target_idx:
@@ -308,18 +344,23 @@ def distill_stage1_operator_alignment(
                         if t_op_s.device != s_device:
                             t_op_s = t_op_s.to(s_device, non_blocking=True)
                         sb = s_dec.blocks[idx]
-                        s_op, _ = sb.mem(norm_in_s, valid_mask=s_valid)
-                        if sb.memory_gate is not None:
-                            s_op = s_op * sb.memory_gate(norm_in_s).sigmoid()
-                        if sb.local is not None:
-                            loc_s, _ = sb.local(norm_in_s, valid_mask=s_valid)
-                            s_op = s_op + loc_s
-                        aux = getattr(sb.mem, "last_aux", 0.0)
-                        loss_l = (
-                            _masked_mse(s_op, t_op_s, s_valid)
-                            + cosine_weight * _cosine_distance(s_op, t_op_s, s_valid)
-                            + (aux.float() if isinstance(aux, Tensor) else float(aux))
-                        )
+                        with torch.amp.autocast(
+                            device_type=s_device.type,
+                            dtype=amp_dtype if amp_dtype is not None else torch.float32,
+                            enabled=amp_dtype is not None and s_device.type == "cuda",
+                        ):
+                            s_op, _ = sb.mem(norm_in_s, valid_mask=s_valid, reset_mask=s_reset)
+                            if sb.memory_gate is not None:
+                                s_op = s_op * sb.memory_gate(norm_in_s).sigmoid()
+                            if sb.local is not None:
+                                loc_s, _ = sb.local(norm_in_s, valid_mask=s_valid, reset_mask=s_reset)
+                                s_op = s_op + loc_s
+                            aux = getattr(sb.mem, "last_aux", 0.0)
+                            loss_l = (
+                                _masked_mse(s_op, t_op_s, s_valid)
+                                + cosine_weight * _cosine_distance(s_op, t_op_s, s_valid)
+                                + (aux.float() if isinstance(aux, Tensor) else float(aux))
+                            )
                         (loss_l * inv_layers).backward()
                         total_loss = total_loss + loss_l.detach() * inv_layers
                         del norm_in_s, t_op_s, s_op, loss_l
@@ -329,6 +370,8 @@ def distill_stage1_operator_alignment(
                 del h
                 torch.nn.utils.clip_grad_norm_(params, grad_clip)
                 opt.step()
+                if hasattr(s_dec, "step_aux_free_balance"):
+                    s_dec.step_aux_free_balance()
                 last_loss = float(total_loss.item())
         return {"stage1_loss": last_loss, "layers": float(len(indices))}
     finally:
@@ -339,7 +382,7 @@ def distill_stage1_operator_alignment(
 def distill_stage2_hidden_alignment(
     teacher: SHRFDecoder | SHRFForCausalLM,
     student: SHRFDecoder | SHRFForCausalLM,
-    batches: Iterable[Tensor | tuple[Tensor, Tensor | None]],
+    batches: Iterable[Tensor | tuple[Tensor, Tensor | None] | tuple[Tensor, Tensor | None, Tensor | None]],
     *,
     layer_indices: Sequence[int] | None = None,
     steps: int = 50,
@@ -348,6 +391,7 @@ def distill_stage2_hidden_alignment(
     grad_clip: float = 1.0,
     cosine_weight: float = 0.25,
     checkpoint_blocks: bool = False,
+    amp_dtype: torch.dtype | None = None,
 ) -> dict[str, float]:
     """Stage 2 (MOHAWK): Align end-to-end residual hidden-state trajectories across blocks."""
     t_dec = _unwrap_decoder(teacher)
@@ -376,68 +420,77 @@ def distill_stage2_hidden_alignment(
         last_loss = 0.0
         with fast_mode(True):
             for _ in range(steps):
-                raw_ids, raw_mask = stream.next_batch()
-                t_ids, t_valid = _move_batch(raw_ids, raw_mask, t_device)
-                s_ids, s_valid = (
-                    (t_ids, t_valid) if t_device == s_device else _move_batch(raw_ids, raw_mask, s_device)
+                raw_ids, raw_mask, raw_reset = stream.next_batch()
+                t_ids, t_valid, t_reset = _move_batch(raw_ids, raw_mask, t_device, raw_reset)
+                s_ids, s_valid, s_reset = (
+                    (t_ids, t_valid, t_reset)
+                    if t_device == s_device
+                    else _move_batch(raw_ids, raw_mask, s_device, raw_reset)
                 )
                 with torch.no_grad():
                     th = _embed_text(t_dec, t_ids)
                     t_states: list[Tensor] = []
                     for idx, tb in enumerate(t_dec.blocks):
-                        th, _ = tb(th, valid_mask=t_valid)
+                        th, _ = tb(th, valid_mask=t_valid, reset_mask=t_reset)
                         if idx in target_set:
                             t_states.append(th.detach().cpu() if offload_cpu else th.detach())
                     t_final_h: Tensor | None = None
                     if has_decoder_aux:
                         if t_dec.episodic_bridge is not None:
-                            th = t_dec.episodic_bridge(th, valid_mask=t_valid)
+                            th = t_dec.episodic_bridge(th, valid_mask=t_valid, reset_mask=t_reset)
                         if t_dec.ponder_halt is not None:
                             th, _ = t_dec._apply_ponder(th, valid_mask=t_valid)
                         t_final_h = th.detach().cpu() if offload_cpu else th.detach()
                     del th
 
                 opt.zero_grad(set_to_none=True)
-                sh = _embed_text(s_dec, s_ids)
-                loss = torch.zeros((), device=s_device, dtype=torch.float32)
-                ponder_term = torch.zeros((), device=s_device, dtype=torch.float32)
-                t_ptr = 0
-                for idx, sb in enumerate(s_dec.blocks):
-                    if checkpoint_blocks:
-                        sh, sb_aux = checkpoint(
-                            SHRFDecoder._train_block, sb, sh, None, s_valid, None, True, use_reentrant=False
-                        )
-                    else:
-                        sh, _ = sb(sh, valid_mask=s_valid)
-                        sb_aux = getattr(sb, "last_aux", 0.0)
-                    if idx in target_set:
-                        target_h = t_states[t_ptr]
-                        if target_h.device != s_device:
-                            target_h = target_h.to(s_device, non_blocking=True)
-                        t_ptr += 1
+                with torch.amp.autocast(
+                    device_type=s_device.type,
+                    dtype=amp_dtype if amp_dtype is not None else torch.float32,
+                    enabled=amp_dtype is not None and s_device.type == "cuda",
+                ):
+                    sh = _embed_text(s_dec, s_ids)
+                    loss = torch.zeros((), device=s_device, dtype=torch.float32)
+                    ponder_term = torch.zeros((), device=s_device, dtype=torch.float32)
+                    t_ptr = 0
+                    for idx, sb in enumerate(s_dec.blocks):
+                        if checkpoint_blocks:
+                            sh, sb_aux = checkpoint(
+                                SHRFDecoder._train_block, sb, sh, None, s_valid, s_reset, True, use_reentrant=False
+                            )
+                        else:
+                            sh, _ = sb(sh, valid_mask=s_valid, reset_mask=s_reset)
+                            sb_aux = getattr(sb, "last_aux", 0.0)
+                        if idx in target_set:
+                            target_h = t_states[t_ptr]
+                            if target_h.device != s_device:
+                                target_h = target_h.to(s_device, non_blocking=True)
+                            t_ptr += 1
+                            loss = (
+                                loss
+                                + _masked_mse(sh, target_h, s_valid)
+                                + cosine_weight * _cosine_distance(sh, target_h, s_valid)
+                                + (sb_aux.float() if isinstance(sb_aux, Tensor) else float(sb_aux))
+                            )
+                    if has_decoder_aux and t_final_h is not None:
+                        if s_dec.episodic_bridge is not None:
+                            sh = s_dec.episodic_bridge(sh, valid_mask=s_valid, reset_mask=s_reset)
+                        if s_dec.ponder_halt is not None:
+                            sh, ponder_cost = s_dec._apply_ponder(sh, valid_mask=s_valid)
+                            if s_dec.ponder_aux_weight > 0.0:
+                                ponder_term = s_dec.ponder_aux_weight * ponder_cost.float()
+                        target_final = t_final_h.to(s_device, non_blocking=True) if t_final_h.device != s_device else t_final_h
                         loss = (
                             loss
-                            + _masked_mse(sh, target_h, s_valid)
-                            + cosine_weight * _cosine_distance(sh, target_h, s_valid)
-                            + (sb_aux.float() if isinstance(sb_aux, Tensor) else float(sb_aux))
+                            + _masked_mse(sh, target_final, s_valid)
+                            + cosine_weight * _cosine_distance(sh, target_final, s_valid)
                         )
-                if has_decoder_aux and t_final_h is not None:
-                    if s_dec.episodic_bridge is not None:
-                        sh = s_dec.episodic_bridge(sh, valid_mask=s_valid)
-                    if s_dec.ponder_halt is not None:
-                        sh, ponder_cost = s_dec._apply_ponder(sh, valid_mask=s_valid)
-                        if s_dec.ponder_aux_weight > 0.0:
-                            ponder_term = s_dec.ponder_aux_weight * ponder_cost.float()
-                    target_final = t_final_h.to(s_device, non_blocking=True) if t_final_h.device != s_device else t_final_h
-                    loss = (
-                        loss
-                        + _masked_mse(sh, target_final, s_valid)
-                        + cosine_weight * _cosine_distance(sh, target_final, s_valid)
-                    )
-                loss = loss / num_terms + ponder_term
+                    loss = loss / num_terms + ponder_term
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(params, grad_clip)
                 opt.step()
+                if hasattr(s_dec, "step_aux_free_balance"):
+                    s_dec.step_aux_free_balance()
                 last_loss = float(loss.item())
         return {"stage2_loss": last_loss}
     finally:
@@ -448,7 +501,7 @@ def distill_stage2_hidden_alignment(
 def distill_stage3_kl_logits(
     teacher: SHRFDecoder | SHRFForCausalLM,
     student: SHRFDecoder | SHRFForCausalLM,
-    batches: Iterable[Tensor | tuple[Tensor, Tensor | None]],
+    batches: Iterable[Tensor | tuple[Tensor, Tensor | None] | tuple[Tensor, Tensor | None, Tensor | None]],
     *,
     layer_indices: Sequence[int] | None = None,
     steps: int = 50,
@@ -460,6 +513,7 @@ def distill_stage3_kl_logits(
     chunk_tokens: int = 256,
     train_all: bool = False,
     checkpoint_blocks: bool = False,
+    amp_dtype: torch.dtype | None = None,
 ) -> dict[str, float]:
     """Stage 3 (RADLADS/LoLCATs): Memory-bounded chunked KL + CE logit distillation."""
     t_dec = _unwrap_decoder(teacher)
@@ -489,49 +543,61 @@ def distill_stage3_kl_logits(
         last_loss = 0.0
         with fast_mode(True):
             for _ in range(steps):
-                raw_ids, raw_mask = stream.next_batch()
-                t_ids, t_valid = _move_batch(raw_ids, raw_mask, t_device)
-                s_ids, valid_mask = (
-                    (t_ids, t_valid) if t_device == s_device else _move_batch(raw_ids, raw_mask, s_device)
+                raw_ids, raw_mask, raw_reset = stream.next_batch()
+                t_ids, t_valid, t_reset = _move_batch(raw_ids, raw_mask, t_device, raw_reset)
+                s_ids, valid_mask, s_reset = (
+                    (t_ids, t_valid, t_reset)
+                    if t_device == s_device
+                    else _move_batch(raw_ids, raw_mask, s_device, raw_reset)
                 )
                 with torch.no_grad():
-                    t_hidden, _, _ = t_dec(t_ids, valid_mask=t_valid, return_hidden=True)
+                    t_hidden, _, _ = t_dec(t_ids, valid_mask=t_valid, reset_mask=t_reset, return_hidden=True)
                     t_normed = t_dec.final(t_hidden).detach()
                     if t_device != s_device:
                         t_normed = t_normed.to(s_device, non_blocking=True)
 
                 opt.zero_grad(set_to_none=True)
-                s_hidden, _, aux = s_dec(
-                    s_ids,
-                    valid_mask=valid_mask,
-                    return_hidden=True,
-                    checkpoint_blocks=checkpoint_blocks,
-                )
-                s_normed = s_dec.final(s_hidden)
-                kl = chunked_kl_divergence(
-                    s_normed,
-                    s_dec._output_weight(),
-                    t_normed,
-                    t_out_w,
-                    mask=valid_mask,
-                    temperature=temperature,
-                    chunk_tokens=chunk_tokens,
-                )
-                loss = kl + aux.float()
-                if ce_weight > 0.0 and s_ids.shape[1] > 1:
-                    targets = s_ids[:, 1:]
-                    if valid_mask is not None:
-                        targets = targets.masked_fill(~(valid_mask[:, :-1] & valid_mask[:, 1:]), -100)
-                    ce = chunked_cross_entropy(
-                        s_normed[:, :-1],
+                with torch.amp.autocast(
+                    device_type=s_device.type,
+                    dtype=amp_dtype if amp_dtype is not None else torch.float32,
+                    enabled=amp_dtype is not None and s_device.type == "cuda",
+                ):
+                    s_hidden, _, aux = s_dec(
+                        s_ids,
+                        valid_mask=valid_mask,
+                        reset_mask=s_reset,
+                        return_hidden=True,
+                        checkpoint_blocks=checkpoint_blocks,
+                    )
+                    s_normed = s_dec.final(s_hidden)
+                    kl = chunked_kl_divergence(
+                        s_normed,
                         s_dec._output_weight(),
-                        targets,
+                        t_normed,
+                        t_out_w,
+                        mask=valid_mask,
+                        temperature=temperature,
                         chunk_tokens=chunk_tokens,
                     )
-                    loss = loss + ce_weight * ce
+                    loss = kl + aux.float()
+                    if ce_weight > 0.0 and s_ids.shape[1] > 1:
+                        targets = s_ids[:, 1:]
+                        if valid_mask is not None:
+                            targets = targets.masked_fill(~(valid_mask[:, :-1] & valid_mask[:, 1:]), -100)
+                        if s_reset is not None:
+                            targets = targets.masked_fill(s_reset[:, 1:], -100)
+                        ce = chunked_cross_entropy(
+                            s_normed[:, :-1],
+                            s_dec._output_weight(),
+                            targets,
+                            chunk_tokens=chunk_tokens,
+                        )
+                        loss = loss + ce_weight * ce
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(params, grad_clip)
                 opt.step()
+                if hasattr(s_dec, "step_aux_free_balance"):
+                    s_dec.step_aux_free_balance()
                 last_loss = float(loss.item())
         return {"stage3_loss": last_loss}
     finally:
@@ -559,6 +625,7 @@ def distill_cross_architecture(
         weight_decay=cfg.weight_decay,
         grad_clip=cfg.grad_clip,
         cosine_weight=cfg.cosine_weight,
+        amp_dtype=cfg.amp_dtype,
     )
     r2 = distill_stage2_hidden_alignment(
         teacher,
@@ -571,6 +638,7 @@ def distill_cross_architecture(
         grad_clip=cfg.grad_clip,
         cosine_weight=cfg.cosine_weight,
         checkpoint_blocks=cfg.checkpoint_blocks,
+        amp_dtype=cfg.amp_dtype,
     )
     r3 = distill_stage3_kl_logits(
         teacher,
@@ -586,5 +654,6 @@ def distill_cross_architecture(
         chunk_tokens=cfg.chunk_vocab_tokens,
         train_all=cfg.train_all_stage3,
         checkpoint_blocks=cfg.checkpoint_blocks,
+        amp_dtype=cfg.amp_dtype,
     )
     return {**r1, **r2, **r3}

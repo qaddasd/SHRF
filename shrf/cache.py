@@ -263,8 +263,88 @@ class RecurrentCache:
                              else [EpisodicTier.restore(t.snapshot(), backend=t.backend) for t in prefix.row_episodic])
         return self
 
-    rollback = restore
+    def rollback(self, prefix: RecurrentCache) -> RecurrentCache:
+        return self.restore(prefix)
+
     restore_prefix = restore
+
+    def reset(self) -> RecurrentCache:
+        """Reset all recurrent block states, local histories, and episodic tiers to empty zeros in-place."""
+        new_states: list[BlockState] = []
+        branches: dict[str, str] = {}
+        for state in self.states:
+            mem = _memory_state(state)
+            if isinstance(mem, SHRFDeltaState):
+                fresh_mem: MemoryState = SHRFDeltaState(
+                    memory=torch.zeros_like(mem.memory),
+                    previous_key=torch.zeros_like(mem.previous_key),
+                    count=torch.zeros_like(mem.count),
+                    tape=None,
+                    conv_state=None if mem.conv_state is None else torch.zeros_like(mem.conv_state),
+                    route_salt=None if mem.route_salt is None else mem.route_salt.clone(),
+                )
+            elif isinstance(mem, AttentionState):
+                fresh_mem = AttentionState(
+                    k_cache=mem.k_cache[:, :, :0].clone(),
+                    v_cache=mem.v_cache[:, :, :0].clone(),
+                    count=torch.zeros_like(mem.count),
+                    tape=None,
+                )
+                fresh_mem._has_left_pad = False
+                fresh_mem._uniform_pos = 0
+                fresh_mem._k_buf = None
+                fresh_mem._v_buf = None
+                fresh_mem._buf_k_ref = None
+                fresh_mem._buf_v_ref = None
+            elif isinstance(mem, LocalState):
+                fresh_mem = LocalState(
+                    history=torch.zeros_like(mem.history),
+                    count=torch.zeros_like(mem.count),
+                    tape=None,
+                )
+            elif isinstance(mem, SHRFState):
+                slots = torch.zeros_like(mem.leaf_slots)
+                if slots.numel() > 0 and mem.extra.shape[-2] > 1:
+                    n_s = slots.shape[-1]
+                    slots[..., :n_s] = torch.arange(1, n_s + 1, device=slots.device, dtype=slots.dtype)
+                fresh_mem = SHRFState(
+                    heap=torch.zeros_like(mem.heap),
+                    extra=torch.zeros_like(mem.extra),
+                    leaf_slots=slots,
+                    previous_key=torch.zeros_like(mem.previous_key),
+                    count=torch.zeros_like(mem.count),
+                    route_version=mem.route_version,
+                    tape=None,
+                    key_history=None if mem.key_history is None else torch.zeros_like(mem.key_history),
+                    heap_time=None if mem.heap_time is None else torch.zeros_like(mem.heap_time),
+                    extra_time=None if mem.extra_time is None else torch.zeros_like(mem.extra_time),
+                    decay=mem.decay,
+                    key_origin=None,
+                    value_origin=None,
+                    feature_origin=None,
+                )
+            else:
+                raise TypeError(f"Unsupported recurrent state type: {type(mem)!r}")
+            fresh_mem._cow_shared = False
+            if hasattr(mem, "_owner"):
+                fresh_mem._owner, fresh_mem._stamp = mem._owner, mem._stamp
+            binding = getattr(mem, "_decoder_binding", None)
+            if binding is not None:
+                weights, branch = binding
+                if branch not in branches:
+                    branches[branch] = uuid4().hex
+                fresh_mem._decoder_binding = weights, branches[branch]
+            if _is_memory_state(state):
+                new_states.append(fresh_mem)
+            else:
+                new_states.append((fresh_mem, torch.zeros_like(state[1])))
+        self.states[:] = new_states
+        if self.episodic is not None:
+            self.episodic.clear()
+        if self.row_episodic is not None:
+            for tier in self.row_episodic:
+                tier.clear()
+        return self
 
     def _batch_size(self) -> int:
         if not self.states:

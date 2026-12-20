@@ -88,9 +88,10 @@ def _build_calibration_batches(
     seq_len: int,
     batch_size: int,
     device: str,
-) -> list[tuple[torch.Tensor, torch.Tensor]]:
+) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     pad_id = 0 if tokenizer.pad_token_id is None else int(tokenizer.pad_token_id)
-    token_rows: list[list[int]] = []
+    eos_id = tokenizer.eos_token_id
+    token_rows: list[tuple[list[int], list[bool]]] = []
     for text in texts:
         ids = tokenizer.encode(text, add_bos=tokenizer.bos_token_id is not None)
         if not ids:
@@ -98,20 +99,27 @@ def _build_calibration_batches(
         for start in range(0, len(ids), seq_len):
             chunk = ids[start : start + seq_len]
             if len(chunk) >= 4:
-                token_rows.append(chunk)
+                rst = [False] * len(chunk)
+                if eos_id is not None:
+                    for pos in range(1, len(chunk)):
+                        if chunk[pos - 1] == eos_id:
+                            rst[pos] = True
+                token_rows.append((chunk, rst))
     if not token_rows:
         raise ValueError("No valid calibration sequences produced")
 
-    batches: list[tuple[torch.Tensor, torch.Tensor]] = []
+    batches: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
     for start in range(0, len(token_rows), batch_size):
         group = token_rows[start : start + batch_size]
-        max_len = max(len(r) for r in group)
+        max_len = max(len(r) for r, _ in group)
         x = torch.full((len(group), max_len), pad_id, dtype=torch.long, device=device)
         m = torch.zeros((len(group), max_len), dtype=torch.bool, device=device)
-        for i, r in enumerate(group):
+        rst_t = torch.zeros((len(group), max_len), dtype=torch.bool, device=device)
+        for i, (r, rst_row) in enumerate(group):
             x[i, : len(r)] = torch.tensor(r, dtype=torch.long, device=device)
             m[i, : len(r)] = True
-        batches.append((x, m))
+            rst_t[i, : len(rst_row)] = torch.tensor(rst_row, dtype=torch.bool, device=device)
+        batches.append((x, m, rst_t))
     return batches
 
 
@@ -181,14 +189,15 @@ def main():
             "Write a clean Python function to compute the greatest common divisor using Euclid's algorithm.",
         ]
     batches = _build_calibration_batches(tokenizer, texts, args.seq_len, args.batch_size, args.device)
+    use_bf16_amp = dtype == torch.bfloat16
     cfg = DistillationConfig(
         stage1_steps=args.stage1_steps,
         stage2_steps=args.stage2_steps,
         stage3_steps=args.stage3_steps,
+        amp_dtype=(torch.bfloat16 if use_bf16_amp else None),
     )
-    use_bf16_amp = dtype == torch.bfloat16
-    with torch.amp.autocast(device_type=args.device, dtype=torch.bfloat16, enabled=use_bf16_amp):
-        metrics = distill_cross_architecture(teacher, student, batches, cfg)
+    # Keep opt.step() strictly outside autocast (autocast is scoped inside distill_stage1/2/3).
+    metrics = distill_cross_architecture(teacher, student, batches, cfg)
     student.save_pretrained(args.output)
     _save_or_copy_tokenizer(tokenizer, args.teacher, args.output)
     (args.output / "distill_report.json").write_text(

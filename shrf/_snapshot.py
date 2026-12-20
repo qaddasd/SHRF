@@ -13,6 +13,7 @@ from .episodic import EpisodicTier
 from .layer import SHRFState
 
 _FORMAT = "shrf-stream-1"
+_EPHEMERAL_CFG_FIELDS = frozenset(("strict_checks", "chunk_size", "max_state_bytes"))
 _TENSORS = tuple(field.name for field in fields(SHRFState)
                  if field.name not in {"route_version", "decay", "tape"})
 _DELTA_TENSORS = tuple(field.name for field in fields(SHRFDeltaState)
@@ -24,8 +25,13 @@ _LOCAL_TENSORS = tuple(field.name for field in fields(LocalState)
 
 
 def _fingerprint(decoder):
-    config = {"layers": [asdict(block.mem.cfg) for block in decoder.blocks],
-              "local_lags": [block.local.lags if block.local else 0 for block in decoder.blocks]}
+    config = {
+        "layers": [
+            {k: v for k, v in asdict(block.mem.cfg).items() if k not in _EPHEMERAL_CFG_FIELDS}
+            for block in decoder.blocks
+        ],
+        "local_lags": [block.local.lags if block.local else 0 for block in decoder.blocks],
+    }
     if getattr(decoder, "memory_mode", "shrf") != "shrf":
         config["memory_mode"] = decoder.memory_mode
     if getattr(decoder, "layer_types", None) is not None and any(
@@ -59,6 +65,17 @@ def _fingerprint(decoder):
             (getattr(block.mlp, "num_experts", 1), getattr(block.mlp, "top_k", 1), getattr(block.mlp, "aux_weight", 0.0))
             for block in decoder.blocks
         ]
+        if any(
+            getattr(block.mlp, "aux_loss_free", False) or getattr(block.mlp, "shared_expert", None) is not None
+            for block in decoder.blocks
+        ):
+            config["moe_extras"] = [
+                (
+                    bool(getattr(block.mlp, "aux_loss_free", False)),
+                    getattr(block.mlp, "shared_expert", None) is not None,
+                )
+                for block in decoder.blocks
+            ]
     eps = [
         decoder.final.eps,
         *(
@@ -118,7 +135,13 @@ def _check_block(block, mem, history):
         check(mem.previous_key, (batch, cfg.assoc_heads, cfg.r_key), (dtype,), "previous_key", device)
         check(mem.count, (batch,), (torch.long,), "count", device)
         if cfg.use_short_conv and cfg.short_conv_size > 1:
-            check(mem.conv_state, (batch, 2 * cfg.sem_heads * cfg.r_key, cfg.short_conv_size - 1),
+            short_conv = getattr(block.mem, "short_conv", None)
+            conv_ch = (
+                int(short_conv.weight.shape[0])
+                if short_conv is not None and hasattr(short_conv, "weight")
+                else 2 * cfg.sem_heads * cfg.r_key
+            )
+            check(mem.conv_state, (batch, conv_ch, cfg.short_conv_size - 1),
                   (torch.float16, torch.bfloat16, torch.float32, torch.float64), "conv_state", device)
         elif mem.conv_state is not None:
             raise ValueError("Unexpected conv_state for delta layer without short_conv")

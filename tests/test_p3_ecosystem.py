@@ -227,6 +227,11 @@ def test_p3_gguf_v3_export_and_roundtrip(tmp_path, quantize: str):
             else:
                 cos = torch.nn.functional.cosine_similarity(recon.flatten(), orig_f.flatten(), dim=0).item()
                 assert cos > 0.999
+                max_abs = float(orig_f.abs().max())
+                err_max = float((recon - orig_f).abs().max())
+                rel_l2 = float((recon - orig_f).norm() / orig_f.norm().clamp_min(1e-8))
+                assert err_max <= max_abs * 0.02 + 1e-4, f"Q8_0 scale/value drift on {name}: {err_max} vs {max_abs}"
+                assert rel_l2 < 0.03, f"Q8_0 rel_l2 too high on {name}: {rel_l2}"
 
 
 def test_p3_torchscript_and_onnx_export(tmp_path):
@@ -253,8 +258,20 @@ def test_p3_torchscript_and_onnx_export(tmp_path):
 
     onnx_path = tmp_path / "model.onnx"
     if importlib.util.find_spec("onnx") is not None:
+        import onnx
+
         model.export_onnx(onnx_path, seq_len=6)
         assert onnx_path.is_file() and onnx_path.stat().st_size > 0
+        onnx.checker.check_model(str(onnx_path))
+        if importlib.util.find_spec("onnxruntime") is not None:
+            import onnxruntime as ort
+
+            sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+            ids_ort = torch.randint(0, 48, (2, 11))
+            with torch.inference_mode():
+                y_ref = model(ids_ort).logits.numpy()
+            y_ort = sess.run(None, {sess.get_inputs()[0].name: ids_ort.numpy()})[0]
+            np.testing.assert_allclose(y_ort, y_ref, atol=1e-4, rtol=1e-4)
     else:
         with pytest.raises(RuntimeError, match="pip install onnx"):
             model.export_onnx(onnx_path, seq_len=6)

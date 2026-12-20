@@ -6,26 +6,26 @@
 \end{center}
 \vspace{-6pt}
 {\small
-We introduce \textbf{SHRF} (\emph{Shrinkage Heap Regression Forest}) and \textbf{SHRF-Omega v3} (\texttt{SHRFDeltaLayer}, presets \texttt{omega\_v2}, \texttt{omega\_v3}, and \texttt{hybrid\_v3}), an original $O(1)$-state sequence-memory architecture, custom CUDA kernel stack, and zero-dependency native Rust inference ecosystem developed by \textbf{Manus Labs}. Subquadratic recurrent architectures face two core mathematical ceilings: (i)~strictly non-negative transition eigenvalues ($\beta_t \in (0, 1]$) cannot execute orthogonal sign flips and therefore collapse to random chance on length-extrapolated state tracking, and (ii)~fixed deterministic associative routers partition $\Ssp^{r-1}$ into static Voronoi cells that saturate under clustered or adaptive key streams---mirroring the cell-probe lower bound recently proven and Lean-verified by Yingchareonthawornchai and Zuzic \cite{yingchareonthawornchai2026dynamic}, establishing that no deterministic $O(N)$-space dynamic dictionary can sustain $O(1)$ online updates and lookups.
+We introduce \textbf{SHRF} (\emph{Shrinkage Heap Regression Forest}) and \textbf{SHRF-Omega} (\texttt{SHRFDeltaLayer}, presets \texttt{omega\_v2}, \texttt{omega\_v3}, \texttt{hybrid\_v3}, and Wave-4 opt-in \texttt{omega\_v4}/\texttt{hybrid\_v4}), an $O(1)$-state sequence-memory architecture, custom CUDA kernel stack (\texttt{v6}), and zero-dependency native Rust inference ecosystem developed by \textbf{Manus Labs}. Subquadratic recurrent architectures face two core mathematical ceilings: (i)~non-negative transition eigenvalues ($\beta_t \in (0, 1]$) cannot execute orthogonal sign flips and collapse to chance on length-extrapolated state tracking, and (ii)~fixed deterministic associative routers partition $\Ssp^{r-1}$ into static Voronoi cells that saturate under adaptive key streams---mirroring the Lean-verified cell-probe lower bound of Yingchareonthawornchai and Zuzic \cite{yingchareonthawornchai2026dynamic}.
 
-SHRF-Omega v3 resolves both bottlenecks inside a unified dual-mode \textbf{Delta-Forest} pairing continuous semantic Householder heads ($\beta_t \in (0, 2]$, $\|\bI - \beta_t \bk_t\bk_t^\top\|_2 \le 1$) with sparse top-$k$ key-routed associative slots governed by causal single-pass pre-update surprise gating (\texttt{prior\_surprise=True}, \texttt{write\_lag=0}). We formulate a \emph{zero-decay-safe} direct-product chunkwise WY algorithm (exact even at $\alpha_{t,c}{=}0$ without $\log/\exp$ clamping), warp-skipped broadcast associative WY CUDA kernels ($3.61\times$ peak VRAM reduction at $r{=}q{=}64$), and \emph{per-stream salted 3-round overlapping Walsh--Hadamard SORF} (plus 2-table Power-of-Two-Choices) routing that is bit-exact across Python/CUDA and Rust---lifting adversarial clustered-key recall from $42.4$--$46.9\%$ to \textbf{87.7--94.7\%} and retention from $18.8$--$24.2\%$ to \textbf{82.2--92.1\%} at ${\sim}0\%$ runtime overhead.
+SHRF-Omega v3 unifies continuous semantic Householder heads ($\beta_t \in (0, 2]$, $\|\bI - \beta_t \bk_t\bk_t^\top\|_2 \le 1$) with sparse top-$k$ key-routed associative slots gated by causal pre-update surprise (\texttt{prior\_surprise=True}, \texttt{write\_lag=0}), zero-decay-safe direct-product chunkwise WY kernels ($3.61\times$ VRAM cut at $r{=}q{=}64$), and bit-exact per-stream salted 3-round Walsh--Hadamard SORF routing lifting adversarial recall from $42.4$--$46.9\%$ to \textbf{87.7--94.7\%} ($18.8$--$24.2\% \to \mathbf{82.2\text{--}92.1\%}$ retention). Our Wave-4 technical audit hardens the full numerical stack---restoring exact RoPE$\times$decay shift invariance via complex-pair tying (spread $0.0837 \to 1.86{\times}10^{-8}$), cutting $T{=}16{,}384$ WY state drift \textbf{527$\times$} via FP64 $T_{\text{inv}}$ solves ($0.881 \to 1.67{\times}10^{-3}$), eliminating FP16 chunked CE/KL underflow and \texttt{GradScaler} overflow ($\cos\!: 0.691 \to 0.999999$), making aux-loss-free routing checkpoint-/DDP-safe (\texttt{ddp\_diff}$\,{=}\,0.0$), and introducing \textbf{SHRF-Omega v4} with log-space decay (half-life $170 \to 16{,}384$), rank-2 \texttt{DeltaProduct} $SO(r_k)$ reflections \cite{siems2025deltaproduct}, norm surprise, all-projection \texttt{ShortConv}, and \texttt{SiLU}-gated \texttt{RMSNorm}.
 
-Composing uniform 3:1 \texttt{hybrid\_v3} layers with exact packed document isolation (\texttt{reset\_mask}: $\le 9.54{\times}10^{-7}$ logit parity, $0.0$ gradient leakage), pinned-AMP static CUDA Graphs ($432.5$\,tok/s at $B{=}1$, $1{,}492.9$\,tok/s at $B{=}4$, $100\%$ exact greedy match on GTX~1650), and a pure-\texttt{std} Rust runtime (\texttt{shrf-core}: AVX2+FMA \texttt{Q4\_0} up to $1{,}265.2$\,tok/s, OS-CSPRNG keyed SipHash-1-3 \texttt{EpisodicStore} at $10.04\text{M}$\,ops/s, native ByteLevel BPE, and an OpenAI SSE server) delivers a complete, verified research and deployment foundation. Finally, we train \textbf{SHRF-350M} ($362.64\text{M}$ parameters, 18 \texttt{omega\_v3} + 6 \texttt{gqa}, custom $49{,}152$-vocab bilingual Byte-Level BPE) from random initialization across NVIDIA L4, A100-40GB/80GB, and H100-80GB GPUs ($1.887\text{B}$ pretraining tokens, $\text{PPL}\approx 21{,}846 \to 12.6$ with low-entropy batches at $8.6$; $98.3\text{M}$ assistant-only SFT tokens, loss $1.98 \to 1.48$ min), achieving $38.4\text{K}$\,tok/s on H100 ($1.75\times$ A100 speedup via zero-break full-block \texttt{torch.compile}, \texttt{FlexAttention}, and Triton chunked cross-entropy) and exporting a $368$\,MiB \texttt{Q8\_0} GGUF artifact while transparently documenting under-trained ($5.2$\,tok/param) factual and arithmetic limits.\footnote{\faGithub~\href{https://github.com/qaddasd/SHRF}{\texttt{https://github.com/qaddasd/SHRF}} --- full Python, CUDA, and zero-dependency Rust source, tests, and benchmarks.}\footnote{\faTelegram~\href{https://t.me/manus_labs}{\texttt{https://t.me/manus\_labs}} --- Manus Labs research updates and releases.}
+On systems, Wave-4 \textbf{Split-KV FlashDecoding v6} \cite{dao2023flashdecoding} and left-padded/early-EOS static CUDA Graphs accelerate 70M $8\text{K}$-context decoding by \textbf{12.1--12.5$\times$} on GQA ($10.8 \to 134.7$\,tok/s, $-48.4\%$ KV buffer), \textbf{9.06$\times$} on left-padded \texttt{hybrid\_v3} ($20.6 \to 186.5$\,tok/s), and \textbf{4.33--4.71$\times$} on unpadded \texttt{hybrid\_v3} ($37.3 \to 175.6$\,tok/s), with \textbf{4.78$\times$} faster \texttt{gated\_local} AMP and \textbf{0} strict \texttt{torch.compile} graph breaks. Pure-\texttt{std} Rust \texttt{shrf-core} v6 protects all \textbf{71} \texttt{extern "C"} exports ($64$ \texttt{ffi\_guard!} \texttt{catch\_unwind} $+$ $7$ const ABI getters), accelerates episodic \texttt{export\_bank} \textbf{695$\times$} and $O(L\log L)$ BPE \textbf{123--1600$\times$}, lifts \texttt{Q4\_0} cosine to $0.995$ median via \texttt{Q8\_0}-promoted recurrent projections, and passes a \textbf{545 CUDA / 481 CPU / 50 Rust / 36 adversarial} verification gate alongside our \textbf{SHRF-350M} ($362.64\text{M}$, $1.887\text{B}$ pretrain + $98.3\text{M}$ SFT tokens, $38.4\text{K}$\,tok/s on H100, $368$\,MiB \texttt{Q8\_0} GGUF) bilingual run.\footnote{\faGithub~\href{https://github.com/qaddasd/SHRF}{\texttt{https://github.com/qaddasd/SHRF}} --- full Python, CUDA, and zero-dependency Rust source, tests, and benchmarks.}\footnote{\faTelegram~\href{https://t.me/manus_labs}{\texttt{https://t.me/manus\_labs}} --- Manus Labs research updates and releases.}
 }
 
 \vspace{3pt}
 
-% ---- FIGURE 1: Pure-White SWE-2 Style Pareto & Long-Context Latency Showcase (Fits cleanly on Page 1!) ----
+% ---- FIGURE 1: Classic arXiv Editorial Pareto & Long-Context Latency Showcase (Fits cleanly on Page 1!) ----
 \begin{figure}[H]
 \centering
 \begin{tikzpicture}
-  % ---- Panel (a): SWE-2 Pure-White Pareto Scatter (Quality vs. T=32K Speedup) ----
+  % ---- Panel (a): Classic arXiv Pareto Scatter (Quality vs. T=32K Speedup) ----
   \begin{axis}[
-    sweWhite,
+    arxivAcademic,
     name=axA,
-    width=0.47\textwidth,
+    width=0.46\textwidth,
     height=4.05cm,
-    xmin=0, xmax=21.0,
+    xmin=0, xmax=21.2,
     ymin=10, ymax=108,
     xtick={1, 5, 10, 15, 19},
     xticklabels={$1\times$, $5\times$, $10\times$, $15\times$, $19\times$},
@@ -34,41 +34,41 @@ Composing uniform 3:1 \texttt{hybrid\_v3} layers with exact packed document isol
     ylabel={Accuracy (\%)},
     title={(a) State-Tracking \& Copy Quality vs.\ Speedup},
   ]
-    % Subtle dashed Pareto frontier connecting Hybrid-v3 / Omega-v3 (Mod-2)
-    \addplot[color=manusBlue!45, dashed, line width=0.8pt] coordinates {(1.0, 51.2) (8.2, 98.6) (9.6, 99.8)};
-    \addplot[color=accentCoral!45, dashed, line width=0.8pt] coordinates {(1.0, 31.5) (8.2, 60.9) (9.6, 67.7)};
+    % Subtle dashed Pareto frontier connecting Hybrid-v3 / Omega-v3
+    \addplot[color=acadBlue!65, dashed, line width=0.75pt] coordinates {(1.0, 51.2) (8.2, 98.6) (9.6, 99.8)};
+    \addplot[color=acadRose!65, dashed, line width=0.75pt] coordinates {(1.0, 31.5) (8.2, 60.9) (9.6, 67.7)};
 
-    % Series 1: Mod-2@128 Extrapolation (%) — blue circles
-    \addplot[only marks, mark=*, mark size=3.0pt, color=peerTop] coordinates {(1.0, 51.2) (18.7, 52.2)};
-    \addplot[only marks, mark=*, mark size=3.3pt, color=manusBlue] coordinates {(8.2, 98.6) (9.6, 99.8)};
+    % Series 1: Mod-2@128 Extrapolation (%) -- circles with crisp thin black outline
+    \addplot[only marks, mark=*, mark size=2.6pt, draw=kimiInk, mark options={fill=acadGrayLight, line width=0.55pt}] coordinates {(1.0, 51.2) (18.7, 52.2)};
+    \addplot[only marks, mark=*, mark size=2.8pt, draw=kimiInk, mark options={fill=acadBlue, line width=0.55pt}] coordinates {(8.2, 98.6) (9.6, 99.8)};
 
-    % Series 2: Copy-6 Greedy Rollout (%) — coral triangles
-    \addplot[only marks, mark=triangle*, mark size=3.2pt, color=peerTop] coordinates {(1.0, 31.5) (18.7, 19.7)};
-    \addplot[only marks, mark=triangle*, mark size=3.5pt, color=accentCoral] coordinates {(8.2, 60.9) (9.6, 67.7)};
+    % Series 2: Copy-6 Greedy Rollout (%) -- triangles with crisp thin black outline
+    \addplot[only marks, mark=triangle*, mark size=2.9pt, draw=kimiInk, mark options={fill=acadGrayLight, line width=0.55pt}] coordinates {(1.0, 31.5) (18.7, 19.7)};
+    \addplot[only marks, mark=triangle*, mark size=3.1pt, draw=kimiInk, mark options={fill=acadRose, line width=0.55pt}] coordinates {(8.2, 60.9) (9.6, 67.7)};
 
-    % SWE-2 direct colored pill badges (ZERO overlaps!)
-    \node[swePill, fill=manusBlue, anchor=west] at (axis cs:10.4, 99.8) {Omega-v3 99.8\%};
-    \node[swePill, fill=manusCyan, anchor=east] at (axis cs:7.4, 98.6) {Hybrid-v3 98.6\%};
-    \node[swePill, fill=accentCoral, anchor=west] at (axis cs:10.4, 68.5) {Omega-v3 67.7\%};
-    \node[swePill, fill=accentCoral!80, anchor=south east] at (axis cs:7.6, 64.5) {Hybrid-v3 60.9\%};
-    \node[swePillMuted, anchor=west] at (axis cs:1.8, 49.5) {GQA 51.2\%};
-    \node[swePillMuted, anchor=west] at (axis cs:1.8, 30.5) {GQA 31.5\%};
-    \node[swePillMuted, anchor=east] at (axis cs:17.8, 52.2) {Om-v2 52.2\%};
-    \node[swePillMuted, anchor=east] at (axis cs:17.8, 19.7) {Om-v2 19.7\%};
+    % Understated classic serif inline annotations (zero neon pills)
+    \node[font=\rmfamily\fontsize{6.4}{7.2}\selectfont, text=acadBlue, anchor=west] at (axis cs:10.3, 99.8) {Omega-v3 (99.8\%)};
+    \node[font=\rmfamily\fontsize{6.4}{7.2}\selectfont, text=acadBlue, anchor=east] at (axis cs:7.5, 98.6) {Hybrid-v3 (98.6\%)};
+    \node[font=\rmfamily\fontsize{6.4}{7.2}\selectfont, text=acadRose, anchor=west] at (axis cs:10.3, 67.7) {Omega-v3 (67.7\%)};
+    \node[font=\rmfamily\fontsize{6.4}{7.2}\selectfont, text=acadRose, anchor=east] at (axis cs:7.5, 62.5) {Hybrid-v3 (60.9\%)};
+    \node[font=\rmfamily\fontsize{6.3}{7.0}\selectfont, text=kimiInk!75, anchor=west] at (axis cs:1.7, 50.5) {GQA 51.2\%};
+    \node[font=\rmfamily\fontsize{6.3}{7.0}\selectfont, text=kimiInk!75, anchor=west] at (axis cs:1.7, 30.8) {GQA 31.5\%};
+    \node[font=\rmfamily\fontsize{6.3}{7.0}\selectfont, text=kimiInk!75, anchor=east] at (axis cs:18.0, 52.2) {Om-v2 52.2\%};
+    \node[font=\rmfamily\fontsize{6.3}{7.0}\selectfont, text=kimiInk!75, anchor=east] at (axis cs:18.0, 19.7) {Om-v2 19.7\%};
 
-    % Ultra-clean inline series key at top-right whitespace
-    \node[font=\sffamily\tiny\bfseries, text=manusBlue, anchor=west] at (axis cs:12.0, 86.0) {$\bullet$\;Mod-2@128};
-    \node[font=\sffamily\tiny\bfseries, text=accentCoral, anchor=west] at (axis cs:12.0, 78.0) {$\blacktriangle$\;Copy-6 Rollout};
+    % Clean inline serif series key in top-right whitespace
+    \node[font=\rmfamily\fontsize{6.2}{7.0}\selectfont, text=acadBlue, anchor=west] at (axis cs:12.4, 85.5) {$\bullet$\;Mod-2@128};
+    \node[font=\rmfamily\fontsize{6.2}{7.0}\selectfont, text=acadRose, anchor=west] at (axis cs:12.4, 77.5) {$\blacktriangle$\;Copy-6 Rollout};
   \end{axis}
 
-  % ---- Panel (b): SWE-2 Pure-White Long-Context Training Step Time (512 -> 32K) ----
+  % ---- Panel (b): Classic arXiv Long-Context Training Step Time (512 -> 32K) ----
   \begin{axis}[
-    sweWhite,
+    arxivAcademic,
     at={($(axA.east)+(1.35cm,0)$)},
     anchor=west,
-    width=0.47\textwidth,
+    width=0.46\textwidth,
     height=4.05cm,
-    xmin=0.75, xmax=4.45,
+    xmin=0.75, xmax=4.55,
     ymin=0, ymax=7.6,
     xtick={1, 2, 3, 4},
     xticklabels={512, 2K, 8K, 32K},
@@ -78,36 +78,36 @@ Composing uniform 3:1 \texttt{hybrid\_v3} layers with exact packed document isol
     title={(b) Long-Context Training Step Time (1L, $d{=}512$)},
   ]
     % Muted baseline: GQA quadratic curve
-    \addplot[color=peerTop, dashed, line width=1.45pt, mark=*, mark size=2.3pt, mark options={fill=peerTop}]
+    \addplot[color=acadSlate, dashed, line width=1.15pt, mark=*, mark size=2.1pt, mark options={fill=acadGrayLight, draw=kimiInk, line width=0.5pt}]
       coordinates {(1, 0.012) (2, 0.058) (3, 0.531) (4, 6.970)};
     % Omega-r64 (J=16)
-    \addplot[color=accentCoral, line width=1.35pt, mark=square*, mark size=2.1pt]
+    \addplot[color=acadRose, line width=1.15pt, mark=square*, mark size=2.0pt, mark options={fill=acadRose, draw=kimiInk, line width=0.45pt}]
       coordinates {(1, 0.016) (2, 0.054) (3, 0.209) (4, 0.894)};
     % Omega-v3 (Hero)
-    \addplot[color=manusBlue, line width=1.9pt, mark=*, mark size=2.5pt]
+    \addplot[color=acadBlue, line width=1.45pt, mark=*, mark size=2.2pt, mark options={fill=acadBlue, draw=kimiInk, line width=0.45pt}]
       coordinates {(1, 0.015) (2, 0.043) (3, 0.165) (4, 0.724)};
     % Omega-v2
-    \addplot[color=manusCyan, line width=1.5pt, mark=triangle*, mark size=2.4pt]
+    \addplot[color=acadTeal, line width=1.2pt, mark=triangle*, mark size=2.3pt, mark options={fill=acadTeal, draw=kimiInk, line width=0.45pt}]
       coordinates {(1, 0.013) (2, 0.035) (3, 0.093) (4, 0.372)};
 
-    % SWE-2 direct colored pill badges (ZERO boxed legends!)
-    \node[swePillMuted, anchor=east] at (axis cs:3.72, 6.95) {GQA (6.97\,s)};
-    \node[swePill, fill=accentCoral, anchor=east] at (axis cs:2.95, 2.35) {Omega-$r64$ (0.89\,s)};
-    \draw[->, >=Stealth, accentCoral!80, line width=0.6pt] (axis cs:2.95, 2.08) -- (axis cs:3.92, 0.96);
-    \node[swePill, fill=manusBlue, anchor=east] at (axis cs:2.75, 1.25) {Omega-v3 (0.72\,s)};
-    \draw[->, >=Stealth, manusBlue!80, line width=0.6pt] (axis cs:2.75, 1.12) -- (axis cs:3.90, 0.74);
-    \node[swePill, fill=manusCyan, anchor=west] at (axis cs:1.05, 3.60) {Omega-v2 (0.37\,s)};
-    \draw[->, >=Stealth, manusCyan!80, line width=0.6pt] (axis cs:2.15, 3.32) -- (axis cs:3.45, 0.28);
+    % Understated classic serif inline annotations with thin leader lines
+    \node[font=\rmfamily\fontsize{6.4}{7.2}\selectfont, text=kimiInk!80, anchor=east] at (axis cs:3.76, 6.95) {GQA (6.97\,s)};
+    \node[font=\rmfamily\fontsize{6.4}{7.2}\selectfont, text=acadRose, anchor=east] at (axis cs:2.95, 2.50) {Omega-$r64$ (0.89\,s)};
+    \draw[->, >=Stealth, kimiInk!70, line width=0.55pt] (axis cs:2.97, 2.28) -- (axis cs:3.92, 0.96);
+    \node[font=\rmfamily\fontsize{6.4}{7.2}\selectfont, text=acadBlue, anchor=east] at (axis cs:2.75, 1.40) {Omega-v3 (0.72\,s)};
+    \draw[->, >=Stealth, kimiInk!70, line width=0.55pt] (axis cs:2.77, 1.25) -- (axis cs:3.90, 0.74);
+    \node[font=\rmfamily\fontsize{6.4}{7.2}\selectfont, text=acadTeal, anchor=west] at (axis cs:1.05, 3.60) {Omega-v2 (0.37\,s)};
+    \draw[->, >=Stealth, kimiInk!70, line width=0.55pt] (axis cs:2.22, 3.38) -- (axis cs:3.48, 0.30);
 
     % Crisp speedup arrows at T=32K
-    \draw[<->, >=Stealth, manusBlue, line width=0.9pt] (axis cs:4.06, 0.78) -- (axis cs:4.06, 6.88)
-      node[midway, right, font=\sffamily\tiny\bfseries, text=manusBlueDeep] {$9.6\times$};
-    \draw[<->, >=Stealth, manusCyan, line width=0.9pt] (axis cs:3.84, 0.42) -- (axis cs:3.84, 6.88)
-      node[pos=0.45, left, font=\sffamily\tiny\bfseries, text=manusCyan] {$18.7\times$};
+    \draw[<->, >=Stealth, acadBlue, line width=0.75pt] (axis cs:4.10, 0.78) -- (axis cs:4.10, 6.88)
+      node[midway, right, font=\rmfamily\fontsize{6.4}{7.2}\selectfont, text=acadBlue] {$9.6\times$};
+    \draw[<->, >=Stealth, acadTeal, line width=0.75pt] (axis cs:3.84, 0.42) -- (axis cs:3.84, 6.88)
+      node[pos=0.45, left, font=\rmfamily\fontsize{6.4}{7.2}\selectfont, text=acadTeal] {$18.7\times$};
   \end{axis}
 \end{tikzpicture}
 \vspace{-4pt}
-\caption{\textbf{Headline quality--efficiency frontier of SHRF-Omega v3 and Hybrid-v3} (commit \texttt{bdc8aaa}, GTX~1650 FP16-AMP). \textbf{(a)}~Householder updates ($\beta_t \in (0, 2]$) and causal pre-update surprise break both the state-tracking ceiling ($99.8\%$ / $98.6\%$ Mod-2@128 vs.\ ${\sim}51\%$ chance) and the Copy-6 rollout ceiling ($67.7\%$ / $60.9\%$ vs.\ $31.5\%$ GQA). \textbf{(b)}~Zero-decay-safe chunkwise WY runs $7.8\times$--$18.7\times$ faster than quadratic GQA at $T{=}32{,}768$.}
+\caption{\textbf{Headline quality--efficiency frontier of SHRF-Omega v3 and Hybrid-v3} (GTX~1650 FP16-AMP). \textbf{(a)}~Householder updates ($\beta_t \in (0, 2]$) and causal pre-update surprise break both the state-tracking ceiling ($99.8\%$ / $98.6\%$ Mod-2@128 vs.\ ${\sim}51\%$ chance) and the Copy-6 rollout ceiling ($67.7\%$ / $60.9\%$ vs.\ $31.5\%$ GQA). \textbf{(b)}~Zero-decay-safe chunkwise WY runs $7.8\times$--$18.7\times$ faster than quadratic GQA at $T{=}32{,}768$.}
 \label{fig:hero}
 \end{figure}
 
@@ -128,153 +128,155 @@ Subquadratic recurrent models---spanning kernelized linear attention \cite{katha
   \item \textbf{GPU Launch Overhead, Training Leakage, and Edge Deployment Gaps.} Small-batch PyTorch decoding spends $>80\%$ of wall time in Python kernel-launch overhead and redundant FP32$\to$FP16 autocast weight recasts; packed pretraining across concatenated documents leaks recurrent state and RoPE positions across document boundaries without end-to-end \texttt{reset\_mask} isolation; and CPU/edge deployment lacks a zero-dependency, UB-free quantized native engine supporting hybrid Delta + Attention architectures and collision-resistant episodic memory.
 \end{enumerate}
 
-At \textbf{Manus Labs}, we co-designed \textbf{SHRF} and \textbf{SHRF-Omega v3} from first principles to resolve all four limitations simultaneously across mathematics, custom CUDA kernels, and a zero-external-dependency Rust runtime (\texttt{rust/shrf-core/}). Figure~\ref{fig:minimax_overview} summarizes our six headline empirical improvements across state tracking, multi-token copying, adversarial key collisions, long-context training throughput, static-cache GPU decoding, and quantized native Rust CPU inference.
+At \textbf{Manus Labs}, we co-designed \textbf{SHRF} and \textbf{SHRF-Omega} from first principles to resolve all four limitations simultaneously across mathematics, custom CUDA kernels, and a zero-external-dependency Rust runtime (\texttt{rust/shrf-core/}). In our subsequent \textbf{Wave-4 full technical audit} (\texttt{v6}), we further subjected every mathematical kernel, autograd boundary, training pipeline, export path, and all $71$ Rust \texttt{extern "C"} FFI exports to adversarial verification---closing subtle precision and scaling flaws (RoPE$\times$decay commutation, $\Theta(C^2)$ WY conditioning, FP16 chunked CE/KL underflow, checkpoint-/DDP-unsafe aux-loss-free routing \cite{wang2024auxfree}, and long-context GQA decode bottlenecks via Split-KV FlashDecoding \cite{dao2023flashdecoding}) while introducing the opt-in \textbf{SHRF-Omega v4} preset (\texttt{omega\_v4}/\texttt{hybrid\_v4}) incorporating log-space decay, rank-2 \texttt{DeltaProduct} $SO(r_k)$ reflections \cite{siems2025deltaproduct}, norm-based surprise \cite{behrouz2024titans}, all-projection causal \texttt{ShortConv}, and \texttt{SiLU}-gated \texttt{RMSNorm}. Figure~\ref{fig:minimax_overview} summarizes our six headline empirical improvements across state tracking, multi-token copying, adversarial key collisions, long-context training throughput, Wave-4 FlashDecoding v6 $8\text{K}$ GPU decoding, and quantized native Rust CPU inference.
 
-% ---- FIGURE 2: MiniMax M4 6-Panel Pure-White Gradient Vertical Bar Showcase ----
+% ---- FIGURE 2: Classic arXiv Six-Axis Muted Editorial Bar Overview ----
 \begin{figure}[t!]
 \centering
-% Clean MiniMax-M4 header legend strip on pure white background
+% Clean classic serif legend strip on pure white background
 \begin{tikzpicture}
-  \node[anchor=west, font=\sffamily\footnotesize\bfseries, text=manusInk] at (0, 0) {Verified Improvements Across Six Evaluation Axes};
-  \fill[top color=manusBlue, bottom color=manusBlueGrad, draw=manusBlue, rounded corners=1pt] (7.65, -0.10) rectangle (7.90, 0.12);
-  \node[anchor=west, font=\sffamily\tiny\bfseries, text=manusInk] at (7.97, 0.01) {Omega v3 / Hybrid v3};
-  \fill[top color=accentCoral, bottom color=accentCoral!35, draw=accentCoral, rounded corners=1pt] (10.75, -0.10) rectangle (11.00, 0.12);
-  \node[anchor=west, font=\sffamily\tiny\bfseries, text=manusInk] at (11.07, 0.01) {Salted SORF};
-  \fill[top color=peerTop, bottom color=peerBot, draw=peerTop, rounded corners=1pt] (12.85, -0.10) rectangle (13.10, 0.12);
-  \node[anchor=west, font=\sffamily\tiny, text=manusSlate] at (13.17, 0.01) {Baselines};
+  \node[anchor=west, font=\rmfamily\footnotesize\bfseries, text=kimiInk] at (0, 0) {Verified Improvements Across Six Evaluation Axes};
+  \filldraw[fill=acadBlueLight, draw=kimiInk, line width=0.55pt] (6.45, -0.09) rectangle (6.70, 0.11);
+  \node[anchor=west, font=\rmfamily\scriptsize, text=kimiInk] at (6.76, 0.01) {Omega / FlashDecode v6};
+  \filldraw[fill=acadRoseLight, draw=kimiInk, line width=0.55pt] (9.75, -0.09) rectangle (10.00, 0.11);
+  \node[anchor=west, font=\rmfamily\scriptsize, text=kimiInk] at (10.06, 0.01) {Salted SORF};
+  \filldraw[fill=acadTealLight, draw=kimiInk, line width=0.55pt] (11.75, -0.09) rectangle (12.00, 0.11);
+  \node[anchor=west, font=\rmfamily\scriptsize, text=kimiInk] at (12.06, 0.01) {Rust Q4};
+  \filldraw[fill=acadGrayLight, draw=kimiInk, line width=0.55pt] (13.30, -0.09) rectangle (13.55, 0.11);
+  \node[anchor=west, font=\rmfamily\scriptsize, text=kimiInk] at (13.61, 0.01) {Baselines};
 \end{tikzpicture}
 
 \vspace{7pt}
 
-\begin{tikzpicture}[font=\sffamily]
+\begin{tikzpicture}[font=\rmfamily]
   % ==================== TOP ROW (3 panels) ====================
   % Panel (a): Mod-2@128 Extrapolation (%)
   \begin{scope}[xshift=0cm, yshift=3.75cm]
-    \def\w{0.82}\def\g{0.22}\def\H{2.45}
+    \def\w{0.82}\def\g{0.22}\def\H{2.40}
     \foreach \idx/\lbl/\val/\ours in {0/GQA/51.2/0, 1/Om-v2/52.2/0, 2/Om-v3/99.8/1, 3/Hyb-v3/98.6/1} {
       \pgfmathsetmacro{\x}{\idx*(\w+\g)}
       \pgfmathsetmacro{\bh}{\val/100*\H}
       \ifnum\ours=1
-        \shade[top color=manusBlue, bottom color=manusBlueGrad] (\x, 0) rectangle (\x+\w, \bh);
-        \node[anchor=north, font=\sffamily\tiny\bfseries, text=white] at (\x+\w/2, \bh-0.06) {\val};
-        \node[anchor=south, font=\sffamily\tiny\bfseries, text=manusBlueDeep] at (\x+\w/2, \bh+0.03) {\lbl};
+        \filldraw[fill=acadBlueLight, draw=kimiInk, line width=0.6pt] (\x, 0) rectangle (\x+\w, \bh);
+        \node[anchor=north, font=\rmfamily\fontsize{6.2}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh-0.06) {\val};
+        \node[anchor=south, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh+0.04) {\lbl};
       \else
-        \shade[top color=peerTop, bottom color=peerBot] (\x, 0) rectangle (\x+\w, \bh);
-        \node[anchor=north, font=\sffamily\tiny\bfseries, text=white] at (\x+\w/2, \bh-0.06) {\val};
-        \node[anchor=south, font=\sffamily\tiny, text=manusSlate] at (\x+\w/2, \bh+0.03) {\lbl};
+        \filldraw[fill=acadGrayLight, draw=kimiInk, line width=0.6pt] (\x, 0) rectangle (\x+\w, \bh);
+        \node[anchor=north, font=\rmfamily\fontsize{6.2}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh-0.06) {\val};
+        \node[anchor=south, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk!75] at (\x+\w/2, \bh+0.04) {\lbl};
       \fi
     }
-    \draw[manusInk!75, line width=0.8pt] (-0.15, 0) -- (4.09, 0);
-    \node[anchor=north, font=\sffamily\scriptsize\bfseries, text=manusInk] at (1.97, -0.14) {(a) Mod-2@128 Extrap.\ (\%)};
+    \draw[kimiInk, line width=0.75pt] (-0.15, 0) -- (4.09, 0);
+    \node[anchor=north, font=\rmfamily\scriptsize, text=kimiInk] at (1.97, -0.14) {(a) Mod-2@128 Extrap.\ (\%)};
   \end{scope}
 
   % Panel (b): Copy-6 Greedy Rollout (%)
   \begin{scope}[xshift=5.25cm, yshift=3.75cm]
-    \def\w{0.82}\def\g{0.22}\def\H{2.45}
+    \def\w{0.82}\def\g{0.22}\def\H{2.40}
     \foreach \idx/\lbl/\val/\ours in {0/GQA/31.5/0, 1/Om-v2/19.7/0, 2/Om-v3/67.7/1, 3/Hyb-v3/60.9/1} {
       \pgfmathsetmacro{\x}{\idx*(\w+\g)}
       \pgfmathsetmacro{\bh}{\val/72*\H}
       \ifnum\ours=1
-        \shade[top color=manusBlue, bottom color=manusBlueGrad] (\x, 0) rectangle (\x+\w, \bh);
-        \node[anchor=north, font=\sffamily\tiny\bfseries, text=white] at (\x+\w/2, \bh-0.06) {\val};
-        \node[anchor=south, font=\sffamily\tiny\bfseries, text=manusBlueDeep] at (\x+\w/2, \bh+0.03) {\lbl};
+        \filldraw[fill=acadBlueLight, draw=kimiInk, line width=0.6pt] (\x, 0) rectangle (\x+\w, \bh);
+        \node[anchor=north, font=\rmfamily\fontsize{6.2}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh-0.06) {\val};
+        \node[anchor=south, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh+0.04) {\lbl};
       \else
-        \shade[top color=peerTop, bottom color=peerBot] (\x, 0) rectangle (\x+\w, \bh);
-        \node[anchor=north, font=\sffamily\tiny\bfseries, text=white] at (\x+\w/2, \bh-0.06) {\val};
-        \node[anchor=south, font=\sffamily\tiny, text=manusSlate] at (\x+\w/2, \bh+0.03) {\lbl};
+        \filldraw[fill=acadGrayLight, draw=kimiInk, line width=0.6pt] (\x, 0) rectangle (\x+\w, \bh);
+        \node[anchor=north, font=\rmfamily\fontsize{6.2}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh-0.06) {\val};
+        \node[anchor=south, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk!75] at (\x+\w/2, \bh+0.04) {\lbl};
       \fi
     }
-    \draw[manusInk!75, line width=0.8pt] (-0.15, 0) -- (4.09, 0);
-    \node[anchor=north, font=\sffamily\scriptsize\bfseries, text=manusInk] at (1.97, -0.14) {(b) Copy-6 Greedy Rollout (\%)};
+    \draw[kimiInk, line width=0.75pt] (-0.15, 0) -- (4.09, 0);
+    \node[anchor=north, font=\rmfamily\scriptsize, text=kimiInk] at (1.97, -0.14) {(b) Copy-6 Greedy Rollout (\%)};
   \end{scope}
 
   % Panel (c): Adversarial Recall hot1 & hot2 (arXiv:2612.15100)
   \begin{scope}[xshift=10.50cm, yshift=3.75cm]
-    \def\w{0.82}\def\g{0.22}\def\H{2.45}
+    \def\w{0.82}\def\g{0.22}\def\H{2.40}
     \foreach \idx/\lbl/\val/\ours in {0/Det H1/46.9/0, 1/SORF H1/94.7/1, 2/Det H2/42.4/0, 3/SORF H2/89.4/1} {
       \pgfmathsetmacro{\x}{\idx*(\w+\g)}
       \pgfmathsetmacro{\bh}{\val/100*\H}
       \ifnum\ours=1
-        \shade[top color=accentCoral, bottom color=accentCoral!35] (\x, 0) rectangle (\x+\w, \bh);
-        \node[anchor=north, font=\sffamily\tiny\bfseries, text=white] at (\x+\w/2, \bh-0.06) {\val};
-        \node[anchor=south, font=\sffamily\tiny\bfseries, text=accentCoral] at (\x+\w/2, \bh+0.03) {\lbl};
+        \filldraw[fill=acadRoseLight, draw=kimiInk, line width=0.6pt] (\x, 0) rectangle (\x+\w, \bh);
+        \node[anchor=north, font=\rmfamily\fontsize{6.2}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh-0.06) {\val};
+        \node[anchor=south, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh+0.04) {\lbl};
       \else
-        \shade[top color=peerTop, bottom color=peerBot] (\x, 0) rectangle (\x+\w, \bh);
-        \node[anchor=north, font=\sffamily\tiny\bfseries, text=white] at (\x+\w/2, \bh-0.06) {\val};
-        \node[anchor=south, font=\sffamily\tiny, text=manusSlate] at (\x+\w/2, \bh+0.03) {\lbl};
+        \filldraw[fill=acadGrayLight, draw=kimiInk, line width=0.6pt] (\x, 0) rectangle (\x+\w, \bh);
+        \node[anchor=north, font=\rmfamily\fontsize{6.2}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh-0.06) {\val};
+        \node[anchor=south, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk!75] at (\x+\w/2, \bh+0.04) {\lbl};
       \fi
     }
-    \draw[manusInk!75, line width=0.8pt] (-0.15, 0) -- (4.09, 0);
-    \node[anchor=north, font=\sffamily\scriptsize\bfseries, text=manusInk] at (1.97, -0.14) {(c) Adv.\ Recall (\texttt{2612.15100})};
+    \draw[kimiInk, line width=0.75pt] (-0.15, 0) -- (4.09, 0);
+    \node[anchor=north, font=\rmfamily\scriptsize, text=kimiInk] at (1.97, -0.14) {(c) Adv.\ Recall (\texttt{2612.15100})};
   \end{scope}
 
   % ==================== BOTTOM ROW (3 panels) ====================
   % Panel (d): T=32K Fwd+Bwd Speedup vs GQA
   \begin{scope}[xshift=0cm, yshift=0cm]
-    \def\w{0.82}\def\g{0.22}\def\H{2.45}
-    \foreach \idx/\lbl/\val/\disp/\ours in {0/GQA/1.0/1x/0, 1/r64/7.8/7.8x/1, 2/Om-v3/9.6/9.6x/1, 3/Om-v2/18.7/18.7x/1} {
+    \def\w{0.82}\def\g{0.22}\def\H{2.40}
+    \foreach \idx/\lbl/\val/\disp/\ours in {0/GQA/1.0/1$\times$/0, 1/r64/7.8/7.8$\times$/1, 2/Om-v3/9.6/9.6$\times$/1, 3/Om-v2/18.7/18.7$\times$/1} {
       \pgfmathsetmacro{\x}{\idx*(\w+\g)}
       \pgfmathsetmacro{\bh}{max(0.36, \val/19.5*\H)}
       \ifnum\ours=1
-        \shade[top color=manusBlue, bottom color=manusBlueGrad] (\x, 0) rectangle (\x+\w, \bh);
-        \node[anchor=north, font=\sffamily\tiny\bfseries, text=white] at (\x+\w/2, \bh-0.06) {\disp};
-        \node[anchor=south, font=\sffamily\tiny\bfseries, text=manusBlueDeep] at (\x+\w/2, \bh+0.03) {\lbl};
+        \filldraw[fill=acadBlueLight, draw=kimiInk, line width=0.6pt] (\x, 0) rectangle (\x+\w, \bh);
+        \node[anchor=north, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh-0.06) {\disp};
+        \node[anchor=south, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh+0.04) {\lbl};
       \else
-        \shade[top color=peerTop, bottom color=peerBot] (\x, 0) rectangle (\x+\w, \bh);
-        \node[anchor=center, font=\sffamily\tiny\bfseries, text=white] at (\x+\w/2, \bh/2) {\disp};
-        \node[anchor=south, font=\sffamily\tiny, text=manusSlate] at (\x+\w/2, \bh+0.03) {\lbl};
+        \filldraw[fill=acadGrayLight, draw=kimiInk, line width=0.6pt] (\x, 0) rectangle (\x+\w, \bh);
+        \node[anchor=center, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh/2) {\disp};
+        \node[anchor=south, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk!75] at (\x+\w/2, \bh+0.04) {\lbl};
       \fi
     }
-    \draw[manusInk!75, line width=0.8pt] (-0.15, 0) -- (4.09, 0);
-    \node[anchor=north, font=\sffamily\scriptsize\bfseries, text=manusInk] at (1.97, -0.14) {(d) $T{=}32\text{K}$ Speedup vs.\ GQA};
+    \draw[kimiInk, line width=0.75pt] (-0.15, 0) -- (4.09, 0);
+    \node[anchor=north, font=\rmfamily\scriptsize, text=kimiInk] at (1.97, -0.14) {(d) $T{=}32\text{K}$ Speedup vs.\ GQA};
   \end{scope}
 
-  % Panel (e): 8L B=1 FP16-AMP Decode (tok/s)
+  % Panel (e): Wave-4 70M ctx=8192 FP16-AMP FlashDecoding v6 (tok/s)
   \begin{scope}[xshift=5.25cm, yshift=0cm]
-    \def\w{0.82}\def\g{0.22}\def\H{2.45}
-    \foreach \idx/\lbl/\val/\disp/\ours in {0/Base/37.4/37/0, 1/Eager/53.6/54/0, 2/CG v3/352.1/352/1, 3/CG v2/432.5/433/1} {
+    \def\w{0.82}\def\g{0.22}\def\H{2.40}
+    \foreach \idx/\lbl/\val/\disp/\ours in {0/GQA v5/10.8/11/0, 1/GQA v6/130.8/131/1, 2/Hyb v5/37.3/37/0, 3/Hyb v6/161.2/161/1} {
       \pgfmathsetmacro{\x}{\idx*(\w+\g)}
-      \pgfmathsetmacro{\bh}{max(0.38, \val/455*\H)}
+      \pgfmathsetmacro{\bh}{max(0.38, \val/190*\H)}
       \ifnum\ours=1
-        \shade[top color=manusBlue, bottom color=manusBlueGrad] (\x, 0) rectangle (\x+\w, \bh);
-        \node[anchor=north, font=\sffamily\tiny\bfseries, text=white] at (\x+\w/2, \bh-0.06) {\disp};
-        \node[anchor=south, font=\sffamily\tiny\bfseries, text=manusBlueDeep] at (\x+\w/2, \bh+0.03) {\lbl};
+        \filldraw[fill=acadBlueLight, draw=kimiInk, line width=0.6pt] (\x, 0) rectangle (\x+\w, \bh);
+        \node[anchor=north, font=\rmfamily\fontsize{6.2}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh-0.06) {\disp};
+        \node[anchor=south, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh+0.04) {\lbl};
       \else
-        \shade[top color=peerTop, bottom color=peerBot] (\x, 0) rectangle (\x+\w, \bh);
-        \node[anchor=center, font=\sffamily\tiny\bfseries, text=white] at (\x+\w/2, \bh/2) {\disp};
-        \node[anchor=south, font=\sffamily\tiny, text=manusSlate] at (\x+\w/2, \bh+0.03) {\lbl};
+        \filldraw[fill=acadGrayLight, draw=kimiInk, line width=0.6pt] (\x, 0) rectangle (\x+\w, \bh);
+        \node[anchor=center, font=\rmfamily\fontsize{6.2}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh/2) {\disp};
+        \node[anchor=south, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk!75] at (\x+\w/2, \bh+0.04) {\lbl};
       \fi
     }
-    \draw[manusInk!75, line width=0.8pt] (-0.15, 0) -- (4.09, 0);
-    \node[anchor=north, font=\sffamily\scriptsize\bfseries, text=manusInk] at (1.97, -0.14) {(e) GPU $B{=}1$ Decode (tok/s)};
+    \draw[kimiInk, line width=0.75pt] (-0.15, 0) -- (4.09, 0);
+    \node[anchor=north, font=\rmfamily\scriptsize, text=kimiInk] at (1.97, -0.14) {(e) 70M 8K GPU Decode (tok/s)};
   \end{scope}
 
   % Panel (f): Rust Native CPU Decode (8L d=512, tok/s)
   \begin{scope}[xshift=10.50cm, yshift=0cm]
-    \def\w{0.82}\def\g{0.22}\def\H{2.45}
+    \def\w{0.82}\def\g{0.22}\def\H{2.40}
     \foreach \idx/\lbl/\val/\disp/\ours in {0/Hyb F32/143.5/144/0, 1/Hyb Q8/420.9/421/0, 2/Hyb Q4/720.0/720/1, 3/Om2 Q4/1265.2/1265/1} {
       \pgfmathsetmacro{\x}{\idx*(\w+\g)}
       \pgfmathsetmacro{\bh}{max(0.40, \val/1330*\H)}
       \ifnum\ours=1
-        \shade[top color=accentEmerald, bottom color=accentEmerald!35] (\x, 0) rectangle (\x+\w, \bh);
-        \node[anchor=north, font=\sffamily\tiny\bfseries, text=white] at (\x+\w/2, \bh-0.06) {\disp};
-        \node[anchor=south, font=\sffamily\tiny\bfseries, text=accentEmerald] at (\x+\w/2, \bh+0.03) {\lbl};
+        \filldraw[fill=acadTealLight, draw=kimiInk, line width=0.6pt] (\x, 0) rectangle (\x+\w, \bh);
+        \node[anchor=north, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh-0.06) {\disp};
+        \node[anchor=south, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh+0.04) {\lbl};
       \else
-        \shade[top color=peerTop, bottom color=peerBot] (\x, 0) rectangle (\x+\w, \bh);
+        \filldraw[fill=acadGrayLight, draw=kimiInk, line width=0.6pt] (\x, 0) rectangle (\x+\w, \bh);
         \ifnum\idx=0
-          \node[anchor=center, font=\sffamily\tiny\bfseries, text=white] at (\x+\w/2, \bh/2) {\disp};
+          \node[anchor=center, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh/2) {\disp};
         \else
-          \node[anchor=north, font=\sffamily\tiny\bfseries, text=white] at (\x+\w/2, \bh-0.06) {\disp};
+          \node[anchor=north, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk] at (\x+\w/2, \bh-0.06) {\disp};
         \fi
-        \node[anchor=south, font=\sffamily\tiny, text=manusSlate] at (\x+\w/2, \bh+0.03) {\lbl};
+        \node[anchor=south, font=\rmfamily\fontsize{6.1}{6.8}\selectfont, text=kimiInk!75] at (\x+\w/2, \bh+0.04) {\lbl};
       \fi
     }
-    \draw[manusInk!75, line width=0.8pt] (-0.15, 0) -- (4.09, 0);
-    \node[anchor=north, font=\sffamily\scriptsize\bfseries, text=manusInk] at (1.97, -0.14) {(f) Rust CPU Decode (tok/s)};
+    \draw[kimiInk, line width=0.75pt] (-0.15, 0) -- (4.09, 0);
+    \node[anchor=north, font=\rmfamily\scriptsize, text=kimiInk] at (1.97, -0.14) {(f) Rust CPU Decode (tok/s)};
   \end{scope}
 \end{tikzpicture}
 \vspace{-2pt}
-\caption{\textbf{Six-axis empirical overview of SHRF-Omega v3 and the native Rust stack} (pure-white MiniMax M4 style gradient bars, commit \texttt{bdc8aaa}). \textbf{(a)}~Householder updates ($\beta_t \in (0,2]$) solve $2\times$ length-extrapolated Mod-2 parity. \textbf{(b)}~Causal pre-update surprise and \texttt{write\_lag=0} triple Copy-6 rollout accuracy. \textbf{(c)}~Salted 3-round SORF doubles adversarial clustered-key recall. \textbf{(d)}~Direct-product chunkwise WY achieves $7.8\times$--$18.7\times$ speedup over GQA at $T{=}32\text{K}$. \textbf{(e)}~Static-cache pinned-AMP CUDA Graphs accelerate $B{=}1$ decoding $8.06\times$ over eager ($11.6\times$ over the audit baseline). \textbf{(f)}~Zero-dependency Rust \texttt{Q4\_0} AVX2+FMA reaches $720$--$1{,}265$\,tok/s on a consumer 6-core CPU.}
+\caption{\textbf{Six-axis empirical overview of SHRF-Omega v3, Wave-4 FlashDecoding v6, and the native Rust stack} (GTX~1650 \& Intel i5-10400F). \textbf{(a)}~Householder updates ($\beta_t \in (0,2]$) solve $2\times$ length-extrapolated Mod-2 parity. \textbf{(b)}~Causal pre-update surprise and \texttt{write\_lag=0} triple Copy-6 rollout accuracy. \textbf{(c)}~Salted 3-round SORF doubles adversarial clustered-key recall. \textbf{(d)}~Direct-product chunkwise WY achieves $7.8\times$--$18.7\times$ speedup over GQA at $T{=}32\text{K}$. \textbf{(e)}~Wave-4 Split-KV FlashDecoding v6 accelerates 70M $8\text{K}$-context $B{=}1$ FP16-AMP CUDA Graph decode \textbf{12.1$\times$} on GQA ($10.8 \to 130.8$\,tok/s; $134.7$ best) and \textbf{4.33$\times$} on \texttt{hybrid\_v3} ($37.3 \to 161.2$\,tok/s; $175.6$ best; left-padded 8K: \textbf{9.06$\times$}). \textbf{(f)}~Zero-dependency Rust \texttt{Q4\_0} AVX2+FMA reaches $720$--$1{,}265$\,tok/s on a consumer 6-core CPU, with Wave-4 \texttt{shrf-core} v6 protecting all 71 \texttt{extern "C"} exports ($64$ \texttt{ffi\_guard!} + $7$ const ABI getters) and \texttt{Q8\_0}-promoted recurrent projections (20-seed median $\cos = 0.995$).}
 \label{fig:minimax_overview}
 \end{figure}
 
@@ -283,8 +285,9 @@ At \textbf{Manus Labs}, we co-designed \textbf{SHRF} and \textbf{SHRF-Omega v3} 
   \item \textbf{Dual-Mode Householder Delta-Forest (\texttt{SHRFDeltaLayer}, Algorithm~\ref{alg:delta_forest}):} Unifies continuous multi-timescale semantic Householder heads ($\beta_t \in (0, 2]$) with sparse top-$k$ key-routed associative memory banks gated by causal single-pass pre-update surprise (\texttt{prior\_surprise=True}, \texttt{write\_lag=0}) under transactional \texttt{RecurrentCache} rollback.
   \item \textbf{Zero-Decay-Safe Direct-Product Chunkwise WY \& Broadcast Associative WY (Algorithm~\ref{alg:wy_broadcast}):} Eliminates $\log/\exp$ cumulative decay divisions in favor of exact multiplicative prefix/suffix products $(\bD, \bE, \bP)$ (exact at $\alpha_{t,c}{=}0$), fuses pre-update predictions $\hat{\bV}_{\text{prior}}$ into a single forward pass, and skips empty slot chunks via warp-level \texttt{\_\_ballot\_sync} masks ($3.61\times$ VRAM reduction at $r{=}q{=}64$).
   \item \textbf{Per-Stream Salted 3-Round Overlapping-WHT SORF \& 2-Table Routing (Algorithm~\ref{alg:sorf}):} Operationalizes the dynamic-dictionary randomness principle \cite{yingchareonthawornchai2026dynamic} for continuous associative routing via an exact $O(r\log r)$ orthogonal operator shared bit-for-bit across Python, CUDA, and Rust, doubling adversarial recall ($46.9\% \to 94.7\%$) and quadrupling retention ($18.8\% \to 84.6\%$).
-  \item \textbf{End-to-End Packed Document Isolation (\texttt{reset\_mask}), Pinned-AMP CUDA Graphs, and Zero-Dependency Rust Ecosystem (Algorithms~\ref{alg:reset_mask}--\ref{alg:rust_runtime}):} Guarantees zero cross-document logit/gradient leakage ($\le 9.54{\times}10^{-7}$ parity, $0.0$ gradient leak); achieves $432.5$\,tok/s ($B{=}1$) and $1{,}492.9$\,tok/s ($B{=}4$) with $30/30$ exact token match; and delivers pure-\texttt{std} Rust \texttt{Q4\_0}/\texttt{Q8\_0} AVX2+FMA inference, OS-CSPRNG keyed SipHash-1-3 \texttt{EpisodicStore} ($6.44\times$ faster under collisions), native ByteLevel BPE, and an OpenAI-compatible SSE server.
+  \item \textbf{End-to-End Packed Document Isolation (\texttt{reset\_mask}), FlashDecoding v6 CUDA Graphs, and Hardened Rust v6 Ecosystem (Algorithms~\ref{alg:reset_mask}--\ref{alg:rust_runtime}, Figures~\ref{fig:flash_decode_v6}--\ref{fig:rust_hardened_v6}):} Guarantees zero cross-document logit/gradient leakage ($\le 9.54{\times}10^{-7}$ parity, $0.0$ gradient leak); delivers Wave-4 Split-KV FlashDecoding v6 ($12.1$--$12.5\times$ GQA 8K, $9.06\times$ left-padded 8K, $4.33$--$4.71\times$ \texttt{hybrid\_v3} 8K, $4.09\times$ $B{=}4$ early-EOS, $4.78\times$ \texttt{gated\_local} AMP, $0$ strict \texttt{torch.compile} breaks); and hardens pure-\texttt{std} Rust \texttt{shrf-core} v6 across all 71 \texttt{extern "C"} exports ($64$ \texttt{ffi\_guard!} \texttt{catch\_unwind} + $7$ const getters), $695\times$ bulk episodic \texttt{export\_bank}, $O(L\log L)$ BPE ($123$--$1600\times$), \texttt{Q8\_0}-promoted recurrent \texttt{Q4\_0} (median $\cos{=}0.995$), full \texttt{SwiGLUMoE} parity ($2.77{\times}10^{-6}$), and decoupled non-blocking SSE serving.
+  \item \textbf{Wave-4 Mathematical Hardening \& Opt-In \texttt{SHRF-Omega v4} (Section~\ref{sec:omega_v4}, Propositions~\ref{prop:rope_decay_comm}--\ref{prop:fp16_ce}, Theorem~\ref{thm:deltaproduct_so}, Table~\ref{tab:wave4_audit_catalog}):} Formally resolves RoPE$\times$decay commutation ($0.0837 \to 1.86{\times}10^{-8}$), $\Theta(C^2)$ WY conditioning ($527\times$ lower 16K state error via FP64 $T_{\text{inv}}$), FP16 chunked CE/KL subnormal underflow and \texttt{GradScaler} overflow ($\cos\!: 0.691 \to 0.999999$), FP64-phase RoPE ($122{,}000\times$ tighter at $10^6$), and checkpoint-/DDP-safe aux-loss-free routing, while introducing opt-in \texttt{omega\_v4}/\texttt{hybrid\_v4} (log-space decay, rank-2 \texttt{DeltaProduct} $SO(r_k)$, norm surprise, all-projection \texttt{ShortConv}, \texttt{SiLU} output gate) verified under a 545 CUDA / 481 CPU / 50 Rust / 36 adversarial gate.
 \end{itemize}
 
 \paragraph{Report Organization.}
-Section~\ref{sec:prelim} establishes notation, zero-decay-safe multiplicative products, spectral geometry, and the evolution from Classic SHRF to SHRF-Omega. Section~\ref{sec:omega_v3} derives the complete SHRF-Omega v3 mathematics, chunkwise WY kernels, salted SORF routing, and side-by-side algorithmic code comparison. Section~\ref{sec:arch_systems} details the 3:1 \texttt{hybrid\_v3} macro architecture, \texttt{reset\_mask} isolation, static CUDA Graphs, and the native Rust runtime. Section~\ref{sec:experiments} presents our full empirical suite (Benchmarks A--E, long-context scaling, CUDA Graphs, native Rust, Classic SHRF probes, and the Wave 1--3 audit ledger). Section~\ref{sec:discussions} provides unified recurrent/parallel and TTT comparisons, exact FLOPs and 1M-context memory curves, and honest limitations; Sections~\ref{sec:related}--\ref{sec:conclusion} review related work and conclude. Appendices~\ref{app:proofs}--\ref{app:rust_repro} provide complete inductive proofs, non-breaking reference listings, Classic SHRF equations, the 16-item P0 audit catalog, and exact reproduction protocols.
+Section~\ref{sec:prelim} establishes notation, zero-decay-safe multiplicative products, spectral geometry, and the evolution from Classic SHRF to SHRF-Omega. Section~\ref{sec:omega_v3} derives SHRF-Omega v3 mathematics, chunkwise WY kernels, salted SORF routing, side-by-side algorithmic code comparison, and the Wave-4 numerical proofs and \textbf{SHRF-Omega v4} redesign (Subsection~\ref{sec:omega_v4}). Section~\ref{sec:arch_systems} details the 3:1 \texttt{hybrid\_v3} macro architecture, \texttt{reset\_mask} isolation, Wave-4 Split-KV FlashDecoding v6, checkpoint-/DDP-safe aux-loss-free routing, and the hardened Rust v6 runtime. Section~\ref{sec:experiments} presents our full empirical suite (Benchmarks A--E, long-context scaling, Wave-4 BEFORE-vs-AFTER GPU/Rust benchmarks in Subsection~\ref{sec:exp_wave4}, \texttt{SHRF-350M}, Classic SHRF probes, and the Wave 1--4 evolution ledger). Section~\ref{sec:discussions} provides unified recurrent/parallel and TTT comparisons, a flagship SOTA architectural comparison matrix (Table~\ref{tab:sota_comparison}), exact FLOPs and 10M-context memory curves, and honest limitations; Sections~\ref{sec:related}--\ref{sec:conclusion} review related work and conclude. Appendices~\ref{app:proofs}--\ref{app:rust_repro} provide complete inductive proofs, non-breaking reference listings, Classic SHRF equations, the Wave 1--4 P0/P1 audit catalogs (including Table~\ref{tab:wave4_audit_catalog}), and exact reproduction protocols.

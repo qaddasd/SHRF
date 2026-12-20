@@ -157,22 +157,9 @@ def shrf_from_hf_config(
 
         eff_delta = omega_v3_defaults(hidden_size)
     elif is_v2 and not eff_delta:
-        r_k = 64 if hidden_size >= 512 else (12 if hidden_size >= 32 else max(4, hidden_size - (hidden_size % 2)))
-        d_v = 64 if hidden_size >= 512 else (16 if hidden_size >= 32 else max(4, hidden_size))
-        eff_delta = {
-            "sem_heads": max(4, hidden_size // 256) if hidden_size >= 512 else 2,
-            "assoc_heads": 2,
-            "assoc_slots": 16,
-            "assoc_top_k": 2,
-            "r_key": r_k,
-            "d_value": d_v,
-            "use_rope": True,
-            "surprise_gate": True,
-            "use_short_conv": True,
-            "use_output_norm": True,
-            "assoc_decay": False,
-            "decay_bias_range": [-2.0, 5.5],
-        }
+        from .decoder import omega_v2_defaults
+
+        eff_delta = omega_v2_defaults(hidden_size)
 
     bos = cfg.get("bos_token_id")
     eos = cfg.get("eos_token_id")
@@ -208,7 +195,7 @@ def shrf_from_hf_config(
         sandwich_norm=bool(cfg.get("use_sandwich_norm", False)),
         local_lags=conv_lags,
         conv_include_current=bool(is_lfm3 or "conv_L_cache" in cfg),
-        episodic_retrieval=is_v2,
+        episodic_retrieval=False,
         num_experts=num_experts,
         num_experts_per_tok=num_experts_per_tok,
         delta_config=eff_delta,
@@ -457,10 +444,38 @@ def _warmstart_delta_from_attention(
     h_s = c.sem_heads
     r_k = c.r_key
     d_v = c.d_value
-    q_groups = list(q_w.float().chunk(min(h_s, total_q), dim=0))
-    k_groups = list(k_w.float().chunk(min(h_s, k_w.shape[0]), dim=0))
-    v_groups = list(v_w.float().chunk(min(h_s, total_v), dim=0))
-    o_groups = list(o_w.float().chunk(min(h_s, total_q), dim=1))
+    # Group whole attention heads when head geometry is known so SVD never slices mid-head.
+    inferred_hd: int | None = None
+    if head_dim is not None and head_dim > 0 and total_q % head_dim == 0:
+        inferred_hd = head_dim
+    elif num_heads is not None and num_heads > 0 and total_q % num_heads == 0:
+        inferred_hd = total_q // num_heads
+    elif q_norm is not None and q_norm.ndim == 1 and q_norm.shape[0] > 0 and total_q % int(q_norm.shape[0]) == 0:
+        inferred_hd = int(q_norm.shape[0])
+
+    if (
+        inferred_hd is not None
+        and total_q == k_w.shape[0]
+        and total_q // inferred_hd >= 2
+        and total_v % (total_q // inferred_hd) == 0
+    ):
+        n_q_heads = total_q // inferred_hd
+        v_hd = total_v // n_q_heads
+        n_groups = min(h_s, n_q_heads)
+        base_h = n_q_heads // n_groups
+        rem_h = n_q_heads % n_groups
+        head_counts = [base_h + (1 if g < rem_h else 0) for g in range(n_groups)]
+        q_sizes = [cnt * inferred_hd for cnt in head_counts]
+        v_sizes = [cnt * v_hd for cnt in head_counts]
+        q_groups = list(torch.split(q_w.float(), q_sizes, dim=0))
+        k_groups = list(torch.split(k_w.float(), q_sizes, dim=0))
+        v_groups = list(torch.split(v_w.float(), v_sizes, dim=0))
+        o_groups = list(torch.split(o_w.float(), q_sizes, dim=1))
+    else:
+        q_groups = list(q_w.float().chunk(min(h_s, total_q), dim=0))
+        k_groups = list(k_w.float().chunk(min(h_s, k_w.shape[0]), dim=0))
+        v_groups = list(v_w.float().chunk(min(h_s, total_v), dim=0))
+        o_groups = list(o_w.float().chunk(min(h_s, total_q), dim=1))
 
     absorb_s_in_wo = bool(c.use_output_norm)
     sq_list, sk_list, sv_list, wo_list = [], [], [], []
@@ -526,15 +541,16 @@ def _warmstart_delta_from_conv(
     o_mat = out_w.float()
     h_s, r_k, d_v = c.sem_heads, c.r_key, c.d_value
 
-    k_chunks = b_gate.chunk(h_s, dim=0)
-    v_chunks = x_proj.chunk(h_s, dim=0)
-    o_chunks = o_mat.chunk(h_s, dim=1)
+    n_chunks = min(h_s, d_model)
+    k_chunks = b_gate.chunk(n_chunks, dim=0)
+    v_chunks = x_proj.chunk(n_chunks, dim=0)
+    o_chunks = o_mat.chunk(n_chunks, dim=1)
     absorb_s_in_wo = bool(c.use_output_norm)
     sq_list, sk_list, sv_list, wo_list = [], [], [], []
     for i in range(h_s):
-        kg = k_chunks[i]
-        vg = v_chunks[i]
-        og = o_chunks[i]
+        kg = k_chunks[i % len(k_chunks)]
+        vg = v_chunks[i % len(v_chunks)]
+        og = o_chunks[i % len(o_chunks)]
         k_sub = _project_rows_top_k(kg, r_k)
         sq_list.append(k_sub)
         sk_list.append(k_sub)

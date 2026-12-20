@@ -2,13 +2,14 @@
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](pyproject.toml)
 [![PyTorch 2.6+](https://img.shields.io/badge/PyTorch-2.6%2B-ee4c2c.svg)](pyproject.toml)
-[![CUDA Custom Ops](https://img.shields.io/badge/CUDA-WY%20%26%20Graph%20Ops-76b900.svg)](shrf/_cuda_ops.py)
-[![Rust Zero-Dep](https://img.shields.io/badge/Rust-shrf--core%20(0%20deps)-dea584.svg)](rust/shrf-core/Cargo.toml)
-[![Technical Report](https://img.shields.io/badge/Paper-PDF%20(32%20pp.)-b31b1b.svg)](paper/SHRF_Technical_Report.pdf)
+[![CUDA Custom Ops](https://img.shields.io/badge/CUDA-WY%20%26%20FlashDecode%20v6-76b900.svg)](shrf/_cuda_ops.py)
+[![Rust Zero-Dep](https://img.shields.io/badge/Rust-shrf--core%20v6%20(0%20deps)-dea584.svg)](rust/shrf-core/Cargo.toml)
+[![Verified Gate](https://img.shields.io/badge/Tests-545%20CUDA%20%7C%20481%20CPU%20%7C%2050%20Rust-2ea44f.svg)](RESULTS.md)
+[![Technical Report](https://img.shields.io/badge/Paper-PDF%20(46%20pp.)-b31b1b.svg)](paper/SHRF_Technical_Report.pdf)
 [![Manus Labs Telegram](https://img.shields.io/badge/Telegram-manus__labs-26A5E4.svg)](https://t.me/manus_labs)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-> **Abstract.** **SHRF** (*Shrinkage Heap Regression Forest*) and **SHRF-Omega** (`SHRFDeltaLayer`, presets `omega_v2`, `omega_v3`, and `hybrid_v3`) implement a modular sequence-memory architecture for causal language models developed by **Manus Labs** ([Telegram](https://t.me/manus_labs)), combining strictly $`O(1)`$ recurrent state per token, exact zero-decay-safe chunkwise WY parallel training, Householder-generalized Delta-Rule updates ($`\beta_t \in (0, 2]`$) for cyclic state tracking, per-stream salted randomized associative routing motivated by dynamic dictionary lower bounds (Yingchareonthawornchai & Zuzic, 2026), end-to-end packed document isolation (`reset_mask`), zero-break full-block `torch.compile` + `FlexAttention` + Triton-compiled chunked cross-entropy training (scaling to **38,389 tok/s** on NVIDIA H100-80GB), static-cache CUDA Graph decoding, and a zero-external-dependency native Rust inference ecosystem (`shrf-core`: FP32/Q8_0/Q4_0 AVX2+FMA engine, keyed SipHash-1-3 `EpisodicStore`, native ByteLevel BPE tokenizer, `shrf-cli`, `shrf-serve`, and `shrf-bench`). End-to-end validation includes **SHRF-350M**, a randomly initialized `362.64M`-parameter bilingual (`RU + EN + Code + Math`) `hybrid_v3` foundation and chat model trained over `1.887B` unique pretraining tokens and `98.3M` assistant-only SFT tokens across NVIDIA L4, A100-40GB/80GB, and H100-80GB GPUs and exported as a `368 MiB` `Q8_0` GGUF v3 artifact.
+> **Abstract.** **SHRF** (*Shrinkage Heap Regression Forest*) and **SHRF-Omega** (`SHRFDeltaLayer`, presets `omega_v2`, `omega_v3`, `hybrid_v3`, and Wave-4 opt-in **`omega_v4` / `hybrid_v4`**) implement a modular sequence-memory architecture for causal language models developed by **Manus Labs** ([Telegram](https://t.me/manus_labs)), combining strictly $`O(1)`$ recurrent state per token, exact zero-decay-safe chunkwise WY parallel training with FP64 $`T_{\text{inv}}`$ conditioning (**527×** lower 16K state error), complex-pair-tied RoPE decay (`spread` $`0.0837 \to 1.86{\times}10^{-8}`$), Householder-generalized Delta-Rule updates ($`\beta_t \in (0, 2]`$) and rank-2 `DeltaProduct` $`SO(r_k)`$ transitions (`omega_v4`), per-stream salted randomized associative routing motivated by dynamic dictionary lower bounds (Yingchareonthawornchai & Zuzic, 2026), end-to-end packed document isolation (`reset_mask`), checkpoint-/DDP-safe auxiliary-loss-free balancing, factored-scale FP16 chunked cross-entropy/KL ($`\cos: 0.691 \to 0.999999`$), zero-break full-block `torch.compile` (`0` graph breaks) + `FlexAttention` + Triton-compiled chunked cross-entropy training (scaling to **38,389 tok/s** on NVIDIA H100-80GB), **Wave-4 Split-KV FlashDecoding v6** static-cache CUDA Graphs (**12.1–12.5×** GQA 8K, **9.06×** left-padded 8K, **4.33–4.71×** `hybrid_v3` 8K, **4.09×** `B=4` early-EOS, **4.78×** `gated_local` AMP), and a panic-safe zero-dependency native Rust inference ecosystem (`shrf-core` v6: **71** `extern "C"` exports with `64` `ffi_guard!` `catch_unwind` + `7` const ABI getters, **695×** bulk episodic `export_bank`, $`O(L\log L)`$ BPE **123–1600×** faster, `Q8_0`-promoted recurrent `Q4_0` at **0.995** median cosine, `SwiGLUMoE` parity `2.77e-6`, and decoupled non-blocking SSE serving). End-to-end validation includes **SHRF-350M** (`362.64M` bilingual parameters, `1.887B` pretrain + `98.3M` SFT tokens, `368 MiB` `Q8_0` GGUF) and a full Wave-4 verification gate (**545 CUDA / 481 CPU / 50 Rust / 36 adversarial checks**, `0` ruff/clippy warnings).
 
 [Technical Report (PDF)](paper/SHRF_Technical_Report.pdf) · [LaTeX Source](paper/shrf_technical_report.tex) · [Mathematical Formalization](docs/FORMALIZATION.md) · [Rust Ecosystem Spec](docs/RUST_ECOSYSTEM.md) · [Complexity Model](docs/COMPLEXITY.md) · [Benchmark Ledger](RESULTS.md) · [Streaming & Snapshots](docs/STREAMING.md) · [Reproducing Experiments](docs/REPRODUCING.md) · [Critical Audit & Roadmap](SHRF_CRITICAL_AUDIT_AND_ROADMAP.md)
 
@@ -239,7 +240,78 @@ Profiling packed multi-document training exposed four systems bottlenecks: (i) D
 #### Honest Zero-Shot Qualitative Assessment & Token-Budget Analysis
 Probed unedited immediately after SFT (`temp=0.6, top_p=0.9, rep_penalty=1.12, max_new=160`), **SHRF-350M-Chat** cleanly handles fluent bilingual (`RU`/`EN`) assistant turn-taking, markdown sections/lists, fenced Python blocks, and `<|end|>` termination. However, factual recall (e.g., Earth–Sun distance), algorithmic synthesis (`binary_search`), data-structure distinctions (`stack` vs. `queue`), and multi-digit arithmetic (`17 × 24`) exhibit hallucinations. This matches scaling-law expectations: **`1.887B` tokens across `362.64M` parameters equals only `5.2` tokens/parameter** — roughly **`3.8×` below the Chinchilla-optimal ratio** (`20` tok/param ≈ `7.25B` tokens) and far below modern overtrained compact LLMs (`1,000–3,000+` tok/param).
 
-Historical benchmarks, classic SHRF synthetic recall suites, and full Wave 1–3 provenance logs are archived in [RESULTS.md](RESULTS.md).
+Historical benchmarks, classic SHRF synthetic recall suites, and full Wave 1–4 provenance logs are archived in [RESULTS.md](RESULTS.md).
+
+### 4.7 Wave-4 Technical Audit (`v6`), FlashDecoding, Numerical Hardening, Rust v6 & `SHRF-Omega v4`
+
+Following the `bf747bd` baseline, we executed an exhaustive five-axis technical audit covering mathematical numerics, CUDA/PyTorch performance, architectural ceilings, data/training/export production readiness, and all Rust `extern "C"` FFI exports (hardened to 71 total v6 exports). Every BEFORE-vs-AFTER measurement below was verified on the hardened **`shrf_delta_cuda_v6_audit`** extension and Rust `shrf-core` v6 (`545` CUDA + `481` CPU + `50` Rust + `36/36` adversarial checks, `0` ruff/clippy warnings).
+
+#### 4.7.1 Split-KV FlashDecoding v6, Left-Pad/Early-EOS CUDA Graphs & AMP Training (`GTX 1650`, 3.80 GiB Cap)
+
+![Wave-4 FlashDecoding v6 & CUDA Graph Speedups](docs/assets/wave4-decode-speedups.png)
+
+![Wave-4 Layer AMP & Full-Decoder Training Scaling](docs/assets/wave4-layer-training-scaling.png)
+
+| Workload (`FP16-AMP`, GTX 1650, `max_new=64` / `ckpt=True`) | BEFORE (`v5`) | AFTER (`v6`) | **Verified Gain** | Root Engineering Fix |
+|---|---:|---:|---:|---|
+| **`70m_gqa` `B=1, ctx=8192` CG Decode** | `92.56 ms` (`10.8` tok/s) | **`7.64 ms`** (`130.8`; best `134.7` tok/s) | **12.11–12.47×** (`-48.4%` KV buf) | Split-KV FlashDecoding v6 + tightened `kv_cap` (`16384→8448`, `96.0→49.5 MB`); prefill `1.73×` |
+| **`70m_hybrid_v3` `B=1, ctx=8192` Left-Padded CG** | `48.58 ms` (`20.6` tok/s, CG=No) | **`5.36 ms`** (`186.5` tok/s, CG=Yes) | **9.06×** (prefill **2.50×**) | Static left-pad CUDA Graph support + hoisted `MaskPlan` |
+| **`70m_hybrid_v3` `B=1, ctx=8192` CG Decode** | `26.84 ms` (`37.3` tok/s) | **`6.21 ms`** (`161.2`; best `175.6` tok/s) | **4.33–4.71×** | Split-KV FlashDecoding on 3 GQA layers + register-cached `s_reg` |
+| **`70m_hybrid_v3` `B=4, ctx=512` Early-EOS (row 0 @ step 8)** | `~41.8 ms` (`~95.8` tok/s, CG torn down) | **`10.22 ms`** (`391.6` tok/s, CG=Yes) | **~4.09×** (`13.4×` fewer syncs) | Device-only EOS mask keeps CUDA Graph alive (`_local_scalar_dense`: `67 → 5`) |
+| **`70m_hybrid_v3` `B=1` Manual Eager (`fp16_amp`)** | `61.74 ms` (`16.2` tok/s) | **`28.13 ms`** (`35.6` tok/s) | **2.20×** (`cat` **9.88×**) | `_w_cat_cache` populated under `@inference_mode` (`cat`: `342→34.6 ms`) |
+| **`gated_local` `1L d=512` AMP Fwd+Bwd (`T=512 / 8192`)** | `10.87 / 163.78 ms` | **`2.67 / 34.23 ms`** | **4.07× / 4.78×** | Eliminated `4.4×` AMP regression (`gqa` AMP `1.43×`, `nat16` `2.10×`) |
+| **`omega_v2` `1L d=512` FP32/Nat16 Fwd+Bwd (`T=2048/8192`)** | `26.77 / 111.12 ms` | **`19.38 / 79.90 ms`** | **1.38× / 1.39×** | SM-aware `_should_use_wy_scan` (`BH < sm_count`) |
+| **`70m_hybrid_v3` Full Training (`fp16_amp, T=8192`)** | `7,736 ms` (`1,059` tok/s, MFU `18.25%`) | **`6,885 ms`** (`1,190` tok/s, MFU `20.50%`) | **1.12×** (AMP gap `29.4%→4.4%`) | `100m_hybrid_v3` (`155.7M`) `T=2048` AMP **1.06×** faster |
+| **Strict `SHRFDeltaLayer` `torch._dynamo.explain`** | `3` graph breaks (`4` graphs) | **`0` graph breaks (`1` graph)** | **3 → 0 breaks** | Precomputed `_cfg_stamp` + compile-clean guards |
+
+#### 4.7.2 Numerical Stability, Checkpoint-/DDP-Safe Routing & System Architecture
+
+![Wave-4 Numerical Stability & Precision Hardening](docs/assets/wave4-numerical-hardening.png)
+
+![Wave-4 System Schemas: FlashDecoding v6, Aux-Free Routing & Rust v6](docs/assets/wave4-system-schemas.png)
+
+```mermaid
+flowchart LR
+    subgraph FLASH["Split-KV FlashDecoding v6 (GQA Decode)"]
+        Q["Query q_t + Static KV Cache<br/>(kv_cap tightened -48.4%)"]
+        P1["Pass 1: S Parallel Splits<br/>per-split (m_s, l_s, o_s)"]
+        P2["Pass 2: Online LogSumExp Merge<br/>CUDA-Graph Safe (Left-Pad + Early-EOS)"]
+        Q --> P1 --> P2
+    end
+    subgraph AUX["Checkpoint- & DDP-Safe Aux-Loss-Free Routing"]
+        FWD["Forward (checkpoint_phase)<br/>Frozen Selection Bias (0 In-Place Mutation)"]
+        CB["Post-Backward Callback<br/>_execution_engine.queue_callback"]
+        SYNC["DDP sync_aux_free_load (all_reduce)<br/>+ Zero-Centered Sign Update (ddp_diff=0.0)"]
+        FWD --> CB --> SYNC
+    end
+```
+
+- **RoPE × Per-Channel Decay Commutation (`P0-3`):** Complex-pair tying $`\alpha_i = \alpha_{i+r/2} = \sigma(\tfrac{1}{2}(z_i + z_{i+r/2}))`$ across Python, CUDA `delta_t1_prep_kernel`, and Rust `omega.rs` restores exact shift invariance (lag-10 spread **`0.0837 → 1.86e-8`**, lag-20 **`0.0391 → 7.45e-9`**).
+- **WY Conditioning (`P1-1`) & FP64-Phase RoPE:** Promoting the $`32{\times}32`$ `T_inv` solve to FP64 cuts $`T=16{,}384`$ rotating-key state drift **527×** (`0.881 → 1.67e-3`), and FP64-phase RoPE cuts position $`10^6`$ drift **122,000×** (`2.92e-2 → 2.38e-7`).
+- **FP16 Chunked Cross-Entropy & KL (`P0-1`):** Factoring `g_scale` and per-chunk weight scale outside the FP16 backward GEMM restores `V=32k, N=2048` CE (`cos: 0.691 → 0.999999`, `rel_err: 1.028 → 2e-4`) and KL (`T=2, N=1024`: `cos: 0.496 → 0.999999`), eliminating `GradScaler=65536` `Inf/NaN` overflow at `N=1`.
+- **Checkpoint-/DDP-Safe Aux-Loss-Free Routing (`P0-2`):** Eliminates `a_route.grad` corruption (`cos=0.0108, rel_L2_err=1.4901`), `SwiGLUMoE` `CheckpointError`, and DDP rank divergence (`0.200 → 0.00e+00`) via deferred post-backward callbacks, `dist.all_reduce`, and zero-centering.
+- **Episodic, Tokenizer, Data, Export & DDP Hardening:** Fixed `EpisodicBridge` chunked FIFO eviction (`1.851 → 0.0`), duplicate-key parity, STE write-gate deadlock, and `use_cache=True` `row_episodic` preservation; fixed `UniversalTokenizer(allow_special=False)` and `_ByteLevelBPEBackend` Metaspace/OOV/`\p{C}`/contractions; added worker-independent `BinaryMmapIterableDataset` `state_dict()`, full RNG+stream resume and lossless SFT packing in `train_shrf_350m_own.py`; hardened GGUF v3 (F32 overflow/norm/router exclusions, `tokenizer.ggml.merges`, bounds checks), bidirectional HF `"model."` weight loading, and auto `find_unused_parameters` DDP for vision/MoE.
+
+#### 4.7.3 Hardened Native Rust `shrf-core` v6 & FFI Speedups
+
+![Wave-4 Rust shrf-core v6 FFI, BPE & Quantization Speedups](docs/assets/wave4-rust-ecosystem.png)
+
+- **Zero-Panic C ABI (`rust/shrf-core/src/ffi.rs`):** All **71** `extern "C"` exports (`64` `ffi_guard!` `std::panic::catch_unwind` entry points + `7` const ABI getters) hardened with unified `valid_span`, `disjoint`, alignment, and fallible `try_reserve_exact` checks.
+- **Bulk FFI & $`O(L\log L)`$ BPE:** `RustEpisodicTier(256×64).export_bank` **`34.33 ms → 0.0494 ms` (695× faster)**; `nearest(k=5)` **`601.9 → 266.9 µs` (2.26×)**; `RustBpeTokenizer` 512-char merge chain **`0.196 ms` cold / `0.0146 ms` warm (~123–1600× faster)** via doubly-linked list + min-heap + bounded cache; zero-alloc `step_into` accelerates `RustOmega` **1.38×** (`omega_v2`) / **2.32×** (`omega_v3`).
+- **Quantization, MoE & Serving Parity:** Promoting sensitive recurrent projections to `Q8_0` under `Q4_0` lifts 20-seed logit cosine from legacy `0.939` to **median `0.995` (min `0.986`, `20/20 > 0.985`)**; `SwiGLUMoE` (`router_bias` + `shared_expert`) achieves **`2.77e-6` max diff (`cos=1.0`)**; `shrf-serve` decouples slow SSE TCP writes via bounded `mpsc::sync_channel` and hardens incremental HTTP body parsing against pre-alloc DoS and duplicate `Content-Length` smuggling.
+
+#### 4.7.4 SOTA Architectural Comparison Matrix & Opt-In `SHRF-Omega v4` (`omega_v4` / `hybrid_v4`)
+
+To address the fundamental architectural ceilings identified in our audit of `omega_v3` (170-token max sigmoid initial half-life with `4.23e-5` gradient vanishing at 16K, rank-1 real Householder $`\mathbb{Z}_2`$ Mod-4 ceiling at `25.5%`, signed linear `a_surprise` suppressing `49.1%` of isotropic residuals, `short_conv` limited to semantic `sq, sk`, and attenuating sigmoid output gating), Wave 4 introduces the opt-in **`omega_v4` / `hybrid_v4`** presets (`omega_v4_defaults`), preserving 100% backward compatibility with `omega_v3` checkpoints:
+
+| Architecture | Core Transition & Decay | Init Horizon & RoPE | Causal `ShortConv` | State-Tracking Group | Output Gate & Surprise | Per-Layer State (`d=1024`) & Ratio |
+|---|---|---|---|---|---|---|
+| **Transformer (GQA)** | Exact softmax KV cache ($`O(T^2)`$ / $`O(T)`$) | Exact within RoPE context | None needed | $`TC^0`$ (needs depth/CoT) | Optional head sigmoid | $`2 H_{kv} d_h T`$; 100% GQA |
+| **Gated DeltaNet** (Yang et al., 2025) | Scalar log-space $`\alpha_t`$, rank-1 Householder $`\beta_t \in (0,2)`$ | Log-uniform $`[10^0, 10^5]`$; No RoPE | $`k=4`$ + `SiLU` on `Q, K, V` | $`\mathbb{Z}_2`$ parity (rank-1) | Fused `RMSNorm * SiLU(g)`; none | `131K–262K` floats (`1–2×d`); 3:1 GQA |
+| **Mamba-2 (SSD)** (Dao & Gu, 2024) | Scalar-identity $`a_t I`$, log-space $`\exp(-\exp(A_{\log})\Delta_t)`$ | Log-uniform $`[10^0, 10^5]`$; No RoPE | $`k=4`$ + `SiLU` on `X, B, C` | Positive real only (fails $`\mathbb{Z}_2`$) | `RMSNorm(y * SiLU(z))`; none | `262K` floats (`2×d`); 7:1 or 3:1 |
+| **Hybrid SOTA** (LFM2 / Jamba / Kimi Linear) | Gated conv / SSM / channel KDA | RoPE on GQA/SWA (Kimi: NoPE GQA) | Full-channel (LFM2) / `Q,K,V` (KDA) | KDA $`\beta\in(0,1]`$; GQA fallback | `SiLU` / sigmoid gates; none | `131K–262K` + KV; 10:6 / 7:1 / 3:1 |
+| **`SHRF-Omega v3`** (`hybrid_v3`, default) | Per-channel $`\sigma(W_\alpha x+b)`$, $`\beta\in(0,2]`$ + $`J`$ routed slots | Max init half-life **170 tok**; **pair-tied RoPE** | Sem `sq, sk` only | Sem $`\mathbb{Z}_2`$ (Mod-4 `25.5%`); assoc $`\beta_{\text{eff}}\le 1`$ | `RMSNorm * sigmoid(g)`; signed linear `a_surprise` | `65.5K–98.3K` (`0.625–0.75×d`); 3:1 GQA + `reset_mask` |
+| **`SHRF-Omega v4`** (`hybrid_v4`, Wave-4 opt-in) | **Log-space** $`\exp(-\exp(A_{\log})\,\mathrm{sp}(\cdot))`$ + **rank-2 `DeltaProduct`** | Init half-life **`[4, 16,384]`**; **pair-tied RoPE** | Causal identity-init on **all `Q, K, V`** (sem + assoc) | **$`SO(r_k)`$** ($`\det=+1`$, complex $`e^{\pm i\phi}`$) | **`RMSNorm * SiLU(g)`**; **norm surprise** $`\|v_t - \hat{v}_t\|_2`$ | `98.3K` (`0.75×d`); 3:1 GQA + FlashDec v6 + Rust v6 |
 
 ---
 
@@ -294,7 +366,7 @@ cfg = SHRFUniversalConfig(
     hidden_size=512,
     num_hidden_layers=8,
     intermediate_size=1408,
-    layer_types="hybrid_v3",  # 3:1 omega_v3 + gqa (or "omega_v3")
+    layer_types="hybrid_v3",  # 3:1 omega_v3 + gqa (or Wave-4 opt-in "hybrid_v4" / "omega_v4")
     delta_config={"randomized_routing": True, "dual_hash_routing": True},
 )
 model = SHRFForCausalLM(cfg).cuda()
@@ -363,19 +435,22 @@ Run the full verification and benchmark suite from the repository root:
 # 1. Static lint check (0 errors repo-wide)
 python -m ruff check .
 
-# 2. Native Rust formatting, clippy lints, unit tests, and release build
+# 2. Native Rust formatting, clippy lints, unit tests (50/50 passed), and release build
 cargo fmt --manifest-path rust/shrf-core/Cargo.toml -- --check
 cargo clippy --locked --manifest-path rust/shrf-core/Cargo.toml --all-targets -- -D warnings
 cargo test --release --locked --manifest-path rust/shrf-core/Cargo.toml
 cargo build --release --locked --manifest-path rust/shrf-core/Cargo.toml
 
-# 3. Full Python + CUDA + Native Rust test suite (479 passed, 161 subtests passed, 0 failed, 0 skipped)
+# 3. Full Python + CUDA + Native Rust test suite (Wave-4 verified: 545 CUDA / 481 CPU passed, 0 failed)
 SHRF_NATIVE_CI=1 python -m pytest -q --tb=short
 
-# 4. Parameter-matched GPU ablation suite (Benchmarks A–E incl. Adversarial Key-Collision)
+# 4. Regenerate all 5 publication-grade Wave-4 benchmark & schema figures (300 DPI)
+python experiments/plot_audit_figures.py
+
+# 5. Parameter-matched GPU ablation suite (Benchmarks A–E incl. Adversarial Key-Collision)
 python -m experiments.ablation_v3 --device cuda --output results/ablation_v3_run.json
 
-# 5. Native Rust CPU throughput & keyed SipHash-1-3 collision benchmark
+# 6. Native Rust CPU throughput & keyed SipHash-1-3 collision benchmark
 ./rust/shrf-core/target/release/shrf-bench --layers 8 --d-model 512 --vocab 4096 --steps 48 --prefill 64
 ```
 
@@ -387,10 +462,10 @@ Additional legacy and diagnostic scripts are documented in [docs/REPRODUCING.md]
 
 To maintain strict scientific transparency (see also [SHRF_CRITICAL_AUDIT_AND_ROADMAP.md](SHRF_CRITICAL_AUDIT_AND_ROADMAP.md)):
 
-1. **Compute & Token-Budget Scope:** Core synthetic ablations and CUDA Graph measurements ran on a single consumer NVIDIA GeForce GTX 1650 (4 GiB, Turing SM 7.5). End-to-end **SHRF-350M** (`362.64M` params, Section 4.6) scaled across single-GPU NVIDIA L4, A100-40GB/80GB, and H100-80GB HBM3 runs over `1.887B` pretraining tokens (`5.2` tokens/param) plus `98.3M` SFT tokens. Because this token budget is `~3.8×` below Chinchilla-optimal (`20` tok/param), factual recall, algorithmic code synthesis, and multi-digit arithmetic remain under-trained; multi-node FSDP2/TP pretraining at `1B–7B+` scale (`100B–1T` tokens) and formal downstream suites (`lm-eval-harness`, MMLU-Pro, GSM8K, LiveCodeBench, RULER-128K) remain future work.
-2. **Short-Context GQA Prefill & Peak VRAM Advantage:** At short sequence lengths ($`T \le 512`$), optimized Memory-Efficient SDPA GQA layers remain faster in raw forward/backward tokens per second and use less activation memory than dual-branch Delta-Forest layers; SHRF-Omega's wall-clock and memory crossover advantages materialize at longer contexts ($`T \ge 4096`$) and constant-memory streaming decode.
-3. **Finite-Capacity Recurrent State Tradeoffs:** Fixed-dimension matrix states ($`r \times q`$ per head/slot) cannot store an unbounded number of arbitrary independent facts without interference; higher-order cyclic state tracking (e.g., Mod-4) and multi-needle recall depend directly on head capacity $`(r, q)`$ and training budget, which is why `hybrid_v3` (periodic GQA) and exact `EpisodicStore` tiers are provided as complementary mechanisms.
-4. **Future Engineering Roadmap:** Multi-GPU FSDP2 / Tensor Parallelism integration, FP8/BF16 Tensor-Core `wy_stage2` kernels (replacing scalar FP32 FMA inner loops) on Hopper/Blackwell GPUs, PagedAttention integration for hybrid GQA layers under high-concurrency batched serving, and Chinchilla-to-overtrained (`10B–100B+` token) checkpoints evaluated on standard downstream benchmarks (`lm-eval-harness`).
+1. **Compute Budget, Internal Ablation Asymmetry & Missing SOTA Baselines:** Core synthetic ablations and CUDA Graph measurements ran on a single consumer NVIDIA GeForce GTX 1650 (4 GiB, Turing SM 7.5). End-to-end **SHRF-350M** (`362.64M` params, Section 4.6) scaled across single-GPU L4, A100-40GB/80GB, and H100-80GB runs over `1.887B` pretraining tokens (`5.2` tokens/param, `~3.8×` below Chinchilla-optimal) plus `98.3M` SFT tokens, leaving factual recall, algorithmic synthesis, and multi-digit arithmetic under-trained. Additionally, `experiments/ablation_v3.py` evaluates compact `4L d=128` models where `CausalLocalMixer` is enabled on `omega` blocks (`local_blocks=4`) and omitted on `gqa` (`local_blocks=0`), and lacks direct iso-FLOP head-to-head baselines against Gated DeltaNet, Mamba-2, and LFM2. Controlled multi-seed natural-corpus ablations of **`SHRF-Omega v4`** against those SOTA baselines (FineWeb-Edu, RULER-128K, BABILong, MMLU-Pro, GSM8K, LiveCodeBench) remain our primary next scientific gate.
+2. **Short-Context GQA Throughput & Consumer-GPU FP64 / 4 GB VRAM Tradeoffs:** At short sequence lengths ($`T \le 512`$), SDPA GQA remains faster than dual-branch Delta-Forest layers; SHRF-Omega's wall-clock crossover emerges cleanly at $`T \ge 2{,}048`$ and constant-memory streaming decode. On consumer TU117 GPUs (`1/32`-rate FP64), FP64 $`32{\times}32`$ WY `T_inv` inversion adds `~8–10%` overhead in pure FP32 training (negligible on `1/2`-rate FP64 A100/H100), and `100m_hybrid_v3` (`155.71M` params) at `T=8192` still exceeds a 3.80 GiB cap by `68 MiB` pending custom `_span` backward activation recomputation.
+3. **Finite-Capacity State & Empirical `SHRF-Omega v4` Validation:** Fixed-dimension $`r \times q`$ states cannot store unbounded independent facts without interference; while Wave-4 opt-in **`omega_v4` / `hybrid_v4`** analytically closes `omega_v3`'s decay-horizon (`170 → 16,384`), rank-1 $`\mathbb{Z}_2`$ (`n_householder=2` $`SO(r_k)`$), signed-surprise, and partial-`ShortConv` ceilings (verified on unit/gradient checks), its large-scale empirical pretraining and $`C_4/S_5`$/RULER validation remains open.
+4. **Production Cluster & Serving Roadmap:** Multi-node PyTorch FSDP2 / Tensor & Context Parallelism (beyond current single-node DDP with auto `find_unused_parameters` and DDP aux-free sync), FP8/BF16 Tensor-Core `wy_stage2` kernels on Hopper/Blackwell GPUs, continuous batching + PagedAttention serving (replacing serialized `Mutex` execution in `shrf-serve`), and standardized `llama.cpp` GGUF / vLLM integration.
 
 ---
 
@@ -408,9 +483,14 @@ If you use SHRF or SHRF-Omega in your research, please cite this repository:
 
 ### Key Theoretical & Architectural References
 - **Yingchareonthawornchai, S., & Zuzic, G. (2026).** *Constant-Time Dynamic Dictionaries Need Randomness.* `arXiv:2612.15100`.
+- **Siems, J., et al. (2025).** *DeltaProduct: Improving State-Tracking in Linear RNNs via Householder Products.* `arXiv:2502.10297`.
+- **Yang, S., Kautz, J., & Hatamizadeh, A. (2025).** *Gated Delta Networks: Improving Mamba2 with Delta Rule.* ICLR 2025 (`arXiv:2412.06464`).
+- **Behrouz, A., Zhong, P., & Mirrokni, V. (2024).** *Titans: Learning to Memorize at Test Time.* `arXiv:2501.00663`.
+- **Liquid AI (2025).** *LFM2 Technical Report.* `arXiv:2511.23404`.
+- **Wang, L., et al. (2024).** *Auxiliary-Loss-Free Load Balancing Strategy for Mixture-of-Experts.* `arXiv:2408.15664`.
+- **Dao, T., et al. (2023).** *Flash-Decoding for Long-Context Inference.* Stanford CRFM / PyTorch Blog.
+- **Grazzi, R., et al. (2025).** *Unlocking State-Tracking in Linear RNNs Through Negative Eigenvalues.* ICLR 2025 (`arXiv:2411.12537`).
 - **Yu, F. X., et al. (2016).** *Orthogonal Random Features.* NeurIPS 2016.
-- **Yang, S., Kautz, J., & Hatamizadeh, A. (2024).** *Gated Delta Networks: Improving Mamba2 with Delta Rule.* `arXiv:2412.06464`.
-- **Grazzi, R., et al. (2024).** *Unlocking State-Tracking in Linear RNNs Through Negative Eigenvalues.* `arXiv:2411.12537`.
 - **Ainslie, J., et al. (2023).** *GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints.* EMNLP 2023.
 - **Arora, S., et al. (2024).** *Zoology: Measuring and Improving Recall in Efficient Language Models.* ICLR 2024.
 
@@ -420,16 +500,16 @@ If you use SHRF or SHRF-Omega in your research, please cite this repository:
 
 | Path | Description |
 |---|---|
-| [shrf/delta.py](shrf/delta.py) & [shrf/_cuda_ops.py](shrf/_cuda_ops.py) | `SHRFDeltaLayer` (`omega_v2`/`omega_v3`), salted 1/2-table randomized routing, zero-decay-safe chunkwise WY, `shrf_delta::*` CUDA custom ops |
-| [shrf/decoder.py](shrf/decoder.py) & [shrf/integration.py](shrf/integration.py) | Modular `SHRFDecoder`, `omega_v3_defaults`, `hybrid_v3`, `chunked_cross_entropy`, `SwiGLUMoE`, `reset_mask` isolation |
-| [shrf/attention.py](shrf/attention.py) & [shrf/layer.py](shrf/layer.py) | `AttentionLayer` (GQA/SWA, RoPE, QK-Norm, `reset_mask` doc-ID masking), `LocalLayer`, Classic `SHRFLayer` |
-| [shrf/hf.py](shrf/hf.py), [shrf/hf_adapter.py](shrf/hf_adapter.py), [shrf/convert.py](shrf/convert.py) | `SHRFUniversalConfig`, `SHRFForCausalLM` (CUDA Graph decode), optional HF `SHRFHFForCausalLM`, weight transplant |
-| [shrf/export.py](shrf/export.py) & [shrf/data.py](shrf/data.py) | Stateful & stateless TorchScript/ONNX export, GGUF v3 Q8_0/F16/F32, `BinaryMmapCorpus` & `BinaryMmapShardWriter` |
-| [shrf/rust_backend.py](shrf/rust_backend.py) & [shrf/episodic.py](shrf/episodic.py) | Python FFI (`RustDecoderEngine`, `RustOmegaEngine`, `RustEpisodicTier`), versioned `EpisodicTier` |
-| [rust/shrf-core/](rust/shrf-core/) | Zero-dep Rust runtime (FP32/Q8_0/Q4_0 AVX2+FMA, keyed SipHash-1-3 `EpisodicStore`, BPE tokenizer, `shrf-cli`, `shrf-serve`, `shrf-bench`) |
-| [experiments/](experiments/) | Parameter-matched GPU ablation suite (`ablation_v3.py`), associative/memory benchmarks, DDP trainer, HF importer |
+| [shrf/delta.py](shrf/delta.py) & [shrf/_cuda_ops.py](shrf/_cuda_ops.py) | `SHRFDeltaLayer` (`omega_v2`/`v3`/`v4`), pair-tied RoPE decay, FP64 `T_inv` WY, `shrf_delta_cuda_v6_audit` + Split-KV FlashDecoding v6 |
+| [shrf/decoder.py](shrf/decoder.py) & [shrf/integration.py](shrf/integration.py) | Modular `SHRFDecoder`, `omega_v3_defaults`/`omega_v4_defaults`, `hybrid_v3`/`hybrid_v4`, factored-scale FP16 CE/KL, checkpoint-/DDP-safe `SwiGLUMoE`, `reset_mask` |
+| [shrf/attention.py](shrf/attention.py) & [shrf/layer.py](shrf/layer.py) | `AttentionLayer` (GQA/SWA, FP64-phase RoPE, QK-Norm, FlashDecoding v6, `reset_mask`), `LocalLayer`, Classic `SHRFLayer` |
+| [shrf/hf.py](shrf/hf.py), [shrf/hf_adapter.py](shrf/hf_adapter.py), [shrf/convert.py](shrf/convert.py) | `SHRFUniversalConfig`, `SHRFForCausalLM` (left-pad/early-EOS CUDA Graph decode), optional HF `SHRFHFForCausalLM`, weight transplant |
+| [shrf/export.py](shrf/export.py) & [shrf/data.py](shrf/data.py) | Hardened TorchScript/ONNX export, GGUF v3 Q8_0/F16/F32 (`merges` + F32 norm/router rules), worker-independent `BinaryMmapIterableDataset` |
+| [shrf/rust_backend.py](shrf/rust_backend.py) & [shrf/episodic.py](shrf/episodic.py) | Python FFI (`RustDecoderEngine` `step_into`, `RustOmegaEngine`, `RustEpisodicTier` bulk `export_bank`), versioned `EpisodicTier` |
+| [rust/shrf-core/](rust/shrf-core/) ([ffi.rs](rust/shrf-core/src/ffi.rs)) | Zero-dep Rust v6 runtime (`71` `extern "C"` exports = `64` `ffi_guard!` + `7` const getters, Q8_0-promoted Q4_0 AVX2+FMA, keyed SipHash-1-3 `EpisodicStore`, $`O(L\log L)`$ BPE, `shrf-cli`, decoupled SSE `shrf-serve`, `shrf-bench`) |
+| [experiments/](experiments/) ([plot_audit_figures.py](experiments/plot_audit_figures.py)) | GPU ablation suite (`ablation_v3.py`), Wave-4 figure generator (`plot_audit_figures.py`), `train_shrf_350m_own.py`, DDP trainers, HF importer |
 | [docs/](docs/) | [Formalization](docs/FORMALIZATION.md), [Rust Ecosystem](docs/RUST_ECOSYSTEM.md), [Complexity](docs/COMPLEXITY.md), [Streaming](docs/STREAMING.md), [Reproducing](docs/REPRODUCING.md), [Hardening](docs/HARDENING.md), [Curriculum](docs/CURRICULUM.md), [Reasoning](docs/REASONING.md), [100M Pilot](docs/SHRF_100M.md), [Distillation](docs/DISTILLATION.md), [Revision](docs/REVISION.md) |
-| [tests/](tests/) | Comprehensive unit, gradient, CUDA `custom_op`/Graph, parity, `reset_mask`, ablation, and Rust native CI suites |
+| [tests/](tests/) ([test_audit_comprehensive_fixes.py](tests/test_audit_comprehensive_fixes.py)) | Full Wave-4 verification gate (`545` CUDA / `481` CPU / `50` Rust / `36/36` adversarial checks) |
 
 ## License
 

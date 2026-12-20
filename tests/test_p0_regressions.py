@@ -218,6 +218,19 @@ def test_p0_cuda_fp16_amp_delta_and_gqa_finite():
         out = model(ids, labels=ids)
     assert torch.isfinite(out.loss)
     out.loss.backward()
+    checked = 0
+    nonzero = 0
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        assert p.grad is not None, f"Missing gradient for {name} under FP16 AMP"
+        assert torch.isfinite(p.grad).all(), f"Non-finite gradient for {name} under FP16 AMP"
+        if float(p.grad.abs().max()) > 0.0:
+            nonzero += 1
+        checked += 1
+    assert checked > 10
+    assert nonzero >= checked - 2, f"Expected active grads under FP16 AMP, got {nonzero}/{checked}"
+    assert float(model.model.embed.weight.grad.abs().max()) > 0.0
 
 
 def test_p0_gqa_masked_prefill_fork_restore_and_decode_parity():
@@ -407,9 +420,13 @@ def test_p1_distill_gguf_tokenizer_and_cli_episodic_guard(tmp_path):
     bad_tok.write_text(json.dumps({"model": {"type": "Unigram", "vocab": [["a", 0.0]]}, "added_tokens": []}), encoding="utf-8")
     with pytest.raises(RuntimeError, match="Unigram"):
         _ByteLevelBPEBackend(bad_tok)
+    with warnings.catch_warnings(record=True) as rec_c:
+        warnings.simplefilter("always")
+        assert _ByteLevelBPEBackend._compile_hf_regex(r"\p{C}+") is not None
+        assert len(rec_c) == 0
     with warnings.catch_warnings(record=True) as rec:
         warnings.simplefilter("always")
-        _ByteLevelBPEBackend._compile_hf_regex(r"\p{C}+")
+        _ByteLevelBPEBackend._compile_hf_regex(r"\p{UnknownProp}+")
         assert len(rec) >= 1
 
     cli = _default_library_path().with_name("shrf-cli" + (".exe" if _default_library_path().suffix == ".exe" else ""))
@@ -516,6 +533,10 @@ def test_p1_cuda_episodic_amp_and_delta_v4_zero_decay_parity():
         out = emodel(ids, labels=ids)
     assert torch.isfinite(out.loss)
     out.loss.backward()
+    for name, p in emodel.named_parameters():
+        if p.requires_grad and p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"Non-finite gradient for {name} under episodic FP16 AMP"
+    assert emodel.model.embed.weight.grad is not None and float(emodel.model.embed.weight.grad.abs().max()) > 0.0
 
     # CUDA delta_scan v4 zero-decay + gradient parity across chunk boundary (T=70 > 32)
     k = torch.nn.functional.normalize(torch.randn(1, 2, 70, 64, device="cuda"), dim=-1).requires_grad_(True)

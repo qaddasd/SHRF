@@ -12,7 +12,7 @@ from collections import OrderedDict
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
-_UNICODE_MAJOR_SUPPORTED = frozenset({"L", "N", "P", "S", "Z", "M"})
+_UNICODE_MAJOR_SUPPORTED = frozenset({"L", "N", "P", "S", "Z", "M", "C"})
 _UNICODE_PROP_ALIASES = {
     "Letter": "L",
     "Uppercase_Letter": "Lu",
@@ -28,6 +28,11 @@ _UNICODE_PROP_ALIASES = {
     "Symbol": "S",
     "Separator": "Z",
     "Mark": "M",
+    "Other": "C",
+    "Control": "Cc",
+    "Format": "Cf",
+    "Private_Use": "Co",
+    "Unassigned": "Cn",
 }
 
 
@@ -247,7 +252,7 @@ class _ByteLevelBPEBackend:
     """Zero-dependency HuggingFace tokenizer.json (ByteLevel BPE) reader."""
 
     _SPLIT_RE = re.compile(
-        r"'[sStTrRmMdD]|'ve|'ll|'re| ?[^\W\d_]+| ?\d{1,3}| ?(?:[^\s\w]|_)+|\s+(?!\S)|\s+"
+        r"'(?:[sStTmMdD]|ve|VE|ll|LL|re|RE)| ?[^\W\d_]+| ?\d{1,3}| ?(?:[^\s\w]|_)+|\s+(?!\S)|\s+"
     )
 
     def __init__(self, tok_json: Path, tok_config: Path | None = None):
@@ -654,22 +659,23 @@ class _ByteLevelBPEBackend:
         return word
 
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
-        del add_special_tokens
         ids: list[int] = []
+        if add_special_tokens and self.bos_token_id is not None:
+            ids.append(int(self.bos_token_id))
         pos = 0
         for match in (self._added_re.finditer(text) if self._added_re is not None else ()):
             if match.start() > pos:
-                ids.extend(self._encode_plain(text[pos : match.start()]))
+                ids.extend(self._encode_plain(text[pos : match.start()], is_first=(pos == 0)))
             ids.append(self.added[match.group(0)])
             pos = match.end()
         if pos < len(text):
-            ids.extend(self._encode_plain(text[pos:]))
+            ids.extend(self._encode_plain(text[pos:], is_first=(pos == 0)))
         return ids
 
-    def _encode_plain(self, chunk: str) -> list[int]:
+    def _encode_plain(self, chunk: str, *, is_first: bool = True) -> list[int]:
         out: list[int] = []
         chunk = self._apply_normalizer(chunk, self._normalizer_cfg)
-        for piece in self._apply_pretokenizer(chunk, self._pretok_cfg):
+        for piece in self._apply_pretokenizer(chunk, self._pretok_cfg, is_first=is_first):
             encoded = (
                 "".join(self.b2u[b] for b in piece.encode("utf-8"))
                 if self._use_byte_level
@@ -688,8 +694,27 @@ class _ByteLevelBPEBackend:
                                 btok = f"<0x{b:02X}>"
                                 if btok in self.vocab:
                                     out.append(self.vocab[btok])
+                                elif self.unk_token_id is not None:
+                                    out.append(self.unk_token_id)
                         elif self.unk_token_id is not None:
                             out.append(self.unk_token_id)
+                        else:
+                            emitted = False
+                            for b in ch.encode("utf-8"):
+                                btok = f"<0x{b:02X}>"
+                                utok = self.b2u[b]
+                                if btok in self.vocab:
+                                    out.append(self.vocab[btok])
+                                    emitted = True
+                                elif utok in self.vocab:
+                                    out.append(self.vocab[utok])
+                                    emitted = True
+                            if not emitted:
+                                warnings.warn(
+                                    f"Character {ch!r} could not be encoded (no unk_token or byte fallback in vocab)",
+                                    RuntimeWarning,
+                                    stacklevel=2,
+                                )
         return out
 
     def decode(self, ids: Sequence[int], skip_special_tokens: bool = True) -> str:
@@ -788,6 +813,8 @@ class UniversalTokenizer:
             self.bos_token_id = getattr(backend, "bos_token_id", None)
             self.eos_token_id = getattr(backend, "eos_token_id", None)
             self.pad_token_id = getattr(backend, "pad_token_id", None)
+            if hasattr(backend, "token_to_id"):
+                self._fill_missing_backend_specials(backend, tok_config=None)
             self._tokens = []
             self._str_to_id = {}
             self._added = getattr(backend, "added", {})
@@ -840,14 +867,50 @@ class UniversalTokenizer:
             self.pad_token_id = self._special[pad_token]
             self._build_index()
 
+    def _fill_missing_backend_specials(self, backend, tok_config: Path | None) -> None:
+        cfg_data: dict = {}
+        if tok_config is not None and tok_config.is_file():
+            try:
+                cfg_data = json.loads(tok_config.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                cfg_data = {}
+        defaults = (
+            ("bos_token_id", "bos_token", ("<|startoftext|>", "<bos>", "<s>")),
+            ("eos_token_id", "eos_token", ("<|im_end|>", "<|endoftext|>", "<eos>", "</s>")),
+            ("pad_token_id", "pad_token", ("<|pad|>", "<pad>")),
+        )
+        for id_attr, cfg_key, cands in defaults:
+            if getattr(self, id_attr, None) is not None:
+                continue
+            cand_list: list[str] = []
+            cfg_tok = cfg_data.get(cfg_key)
+            if isinstance(cfg_tok, dict):
+                cfg_tok = cfg_tok.get("content")
+            if isinstance(cfg_tok, str) and cfg_tok:
+                cand_list.append(cfg_tok)
+            cand_list.extend(cands)
+            for cand in cand_list:
+                tid = backend.token_to_id(cand)
+                if tid is not None:
+                    setattr(self, id_attr, int(tid))
+                    break
+
     def _build_index(self) -> None:
         self._bytes_to_id = {}
+        self._plain_bytes_to_id = {}
         self._max_len = 1
+        self._plain_max_len = 1
+        special_ids = set(self._special.values())
         for idx, raw in enumerate(self._tokens):
             if raw not in self._bytes_to_id:
                 self._bytes_to_id[raw] = idx
             if len(raw) > self._max_len:
                 self._max_len = len(raw)
+            if idx not in special_ids or len(raw) == 1:
+                if raw not in self._plain_bytes_to_id:
+                    self._plain_bytes_to_id[raw] = idx
+                if len(raw) > self._plain_max_len:
+                    self._plain_max_len = len(raw)
 
     @property
     def vocab_size(self) -> int:
@@ -870,10 +933,21 @@ class UniversalTokenizer:
                 self._bytes_to_id[raw] = idx
                 if len(raw) > self._max_len:
                     self._max_len = len(raw)
+                if raw not in self._plain_bytes_to_id:
+                    self._plain_bytes_to_id[raw] = idx
+                if len(raw) > self._plain_max_len:
+                    self._plain_max_len = len(raw)
                 added += 1
         return added
 
-    def encode(self, text: str, *, add_bos: bool = False, add_eos: bool = False) -> list[int]:
+    def encode(
+        self,
+        text: str,
+        *,
+        add_bos: bool = False,
+        add_eos: bool = False,
+        allow_special: bool = False,
+    ) -> list[int]:
         if self._hf is not None:
             if hasattr(self._hf, "get_vocab_size") and not hasattr(self._hf, "apply_chat_template"):
                 ids = list(self._hf.encode(text, add_special_tokens=False).ids)
@@ -885,6 +959,8 @@ class UniversalTokenizer:
                 ids.append(int(self.eos_token_id))
             return ids
 
+        table = self._bytes_to_id if allow_special else self._plain_bytes_to_id
+        max_len = self._max_len if allow_special else self._plain_max_len
         data = text.encode("utf-8")
         out: list[int] = [int(self.bos_token_id)] if (add_bos and self.bos_token_id is not None) else []
         pos = 0
@@ -892,17 +968,17 @@ class UniversalTokenizer:
         while pos < n:
             matched_id = None
             matched_len = 1
-            if self._max_len > 1:
-                upper = min(self._max_len, n - pos)
+            if max_len > 1:
+                upper = min(max_len, n - pos)
                 for width in range(upper, 1, -1):
                     cand = data[pos : pos + width]
-                    hit = self._bytes_to_id.get(cand)
+                    hit = table.get(cand)
                     if hit is not None:
                         matched_id = hit
                         matched_len = width
                         break
             if matched_id is None:
-                matched_id = self._bytes_to_id[data[pos : pos + 1]]
+                matched_id = table[data[pos : pos + 1]]
             out.append(matched_id)
             pos += matched_len
         if add_eos and self.eos_token_id is not None:
@@ -938,13 +1014,25 @@ class UniversalTokenizer:
             parts = [f"<{m['role']}>\n{m['content']}\n</{m['role']}>\n" for m in messages]
             if add_generation_prompt:
                 parts.append("<assistant>\n")
-        else:
-            # Standard ChatML / LFM-compatible format
+            if not tokenize:
+                return "".join(parts)
+            return self.encode("".join(parts), allow_special=False)
+        # Standard ChatML / LFM-compatible format
+        if not tokenize:
             parts = [f"<|im_start|>{m['role']}\n{m['content']}<|im_end|>\n" for m in messages]
             if add_generation_prompt:
                 parts.append("<|im_start|>assistant\n")
-        text = "".join(parts)
-        return self.encode(text) if tokenize else text
+            return "".join(parts)
+        tok_ids: list[int] = []
+        for m in messages:
+            tok_ids.extend(self.encode("<|im_start|>", allow_special=True))
+            tok_ids.extend(self.encode(f"{m['role']}\n{m['content']}", allow_special=False))
+            tok_ids.extend(self.encode("<|im_end|>", allow_special=True))
+            tok_ids.extend(self.encode("\n", allow_special=False))
+        if add_generation_prompt:
+            tok_ids.extend(self.encode("<|im_start|>", allow_special=True))
+            tok_ids.extend(self.encode("assistant\n", allow_special=False))
+        return tok_ids
 
     def save_pretrained(self, save_directory: str | Path) -> Path:
         out = Path(save_directory)
@@ -1038,11 +1126,15 @@ class UniversalTokenizer:
 
         tok_json = path / "tokenizer.json"
         if tok_json.is_file():
+            tok_cfg = path / "tokenizer_config.json"
+            cfg_path = tok_cfg if tok_cfg.is_file() else None
             try:
                 from tokenizers import Tokenizer
 
-                return cls(backend=Tokenizer.from_file(str(tok_json)))
+                raw_tok = Tokenizer.from_file(str(tok_json))
+                inst = cls(backend=raw_tok)
+                inst._fill_missing_backend_specials(raw_tok, tok_config=cfg_path)
+                return inst
             except ImportError:
-                tok_cfg = path / "tokenizer_config.json"
-                return cls(backend=_ByteLevelBPEBackend(tok_json, tok_cfg if tok_cfg.is_file() else None))
+                return cls(backend=_ByteLevelBPEBackend(tok_json, cfg_path))
         raise FileNotFoundError(f"No compatible tokenizer found at {source!r}")

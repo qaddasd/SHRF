@@ -113,11 +113,17 @@ def test_llama3_and_qwen2_pretokenizer_regex_lossless_roundtrip(tmp_path):
         assert len(ids) > 0
         assert tok.decode(ids) == sample
 
-    # Unknown Unicode property must still warn on every call despite caching
+    # Supported Unicode major class \p{C} compiles cleanly without warning;
+    # truly unknown Unicode property must still warn on every call despite caching.
+    with warnings.catch_warnings(record=True) as wrec_c:
+        warnings.simplefilter("always")
+        assert _ByteLevelBPEBackend._compile_hf_regex(r"\p{C}+") is not None
+        assert len(wrec_c) == 0
+
     for _ in range(2):
         with warnings.catch_warnings(record=True) as wrec:
             warnings.simplefilter("always")
-            _ByteLevelBPEBackend._compile_hf_regex(r"\p{C}+")
+            _ByteLevelBPEBackend._compile_hf_regex(r"\p{UnknownProp}+")
             assert len(wrec) == 1
 
 

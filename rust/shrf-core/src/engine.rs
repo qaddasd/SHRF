@@ -3,10 +3,15 @@
 use std::alloc::{alloc, dealloc, Layout as AllocLayout};
 use std::slice;
 
-use crate::omega::{
-    buffers_disjoint, compute_effective_routes, normalize_routes_inplace, sigmoid_f32, OmegaConfig,
-    OmegaConfigV2, OmegaLayout, OmegaScratch, OmegaState,
+use crate::ffi::{
+    disjoint_slices, ffi_guard, slice_from_raw, slice_from_raw_mut, try_vec_filled,
+    try_vec_with_capacity, valid_ptr, valid_span,
 };
+use crate::omega::{
+    compute_effective_routes, normalize_routes_inplace, sigmoid_f32, OmegaConfig, OmegaConfigV2,
+    OmegaLayout, OmegaScratch, OmegaState,
+};
+use crate::pool::MatvecPool;
 use crate::quant::{QuantMode, WeightMatrix};
 use crate::search::dot_f32;
 
@@ -113,6 +118,20 @@ fn ensure_buf(buf: &mut Vec<f32>, len: usize) -> &mut [f32] {
 }
 
 #[inline]
+fn shrink_if_oversized(buf: &mut Vec<f32>) {
+    const MAX_RETAIN_ELEMS: usize = 65_536;
+    if buf.capacity() > MAX_RETAIN_ELEMS {
+        buf.clear();
+        buf.shrink_to_fit();
+    }
+}
+
+#[inline]
+fn all_finite(s: &[f32]) -> bool {
+    s.iter().all(|v| v.is_finite())
+}
+
+#[inline]
 fn silu_f32(x: f32) -> f32 {
     x / (1.0 + (-x).exp())
 }
@@ -189,7 +208,9 @@ enum MlpEngine {
     Dense(SwiGluEngine),
     Moe {
         router: WeightMatrix,
+        router_bias: Option<Vec<f32>>,
         experts: Vec<SwiGluEngine>,
+        shared_expert: Option<SwiGluEngine>,
         top_k: usize,
         logits: Vec<f32>,
         chosen: Vec<(usize, f32)>,
@@ -201,13 +222,44 @@ impl MlpEngine {
         match self {
             Self::Dense(s) => s.weight_bytes(),
             Self::Moe {
-                router, experts, ..
+                router,
+                router_bias,
+                experts,
+                shared_expert,
+                ..
             } => {
                 router.memory_bytes()
+                    + router_bias
+                        .as_ref()
+                        .map_or(0, |b| b.len() * std::mem::size_of::<f32>())
                     + experts
                         .iter()
                         .map(SwiGluEngine::weight_bytes)
                         .sum::<usize>()
+                    + shared_expert.as_ref().map_or(0, SwiGluEngine::weight_bytes)
+            }
+        }
+    }
+
+    fn shrink_scratch(&mut self) {
+        match self {
+            Self::Dense(s) => {
+                shrink_if_oversized(&mut s.prefill_h1);
+                shrink_if_oversized(&mut s.prefill_h3);
+            }
+            Self::Moe {
+                experts,
+                shared_expert,
+                ..
+            } => {
+                for e in experts {
+                    shrink_if_oversized(&mut e.prefill_h1);
+                    shrink_if_oversized(&mut e.prefill_h3);
+                }
+                if let Some(sh) = shared_expert {
+                    shrink_if_oversized(&mut sh.prefill_h1);
+                    shrink_if_oversized(&mut sh.prefill_h3);
+                }
             }
         }
     }
@@ -218,7 +270,9 @@ impl MlpEngine {
             Self::Dense(s) => s.forward_add(x, 1.0, out, tmp),
             Self::Moe {
                 router,
+                router_bias,
                 experts,
+                shared_expert,
                 top_k,
                 logits,
                 chosen,
@@ -235,13 +289,24 @@ impl MlpEngine {
                 let inv_p = 1.0 / sum_p.max(1e-12);
                 for (i, p) in logits.iter_mut().enumerate() {
                     *p *= inv_p;
-                    chosen[i] = (i, *p);
+                    let sel = match router_bias.as_deref() {
+                        Some(rb) => *p + rb[i],
+                        None => *p,
+                    };
+                    chosen[i] = (i, sel);
                 }
                 chosen.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
                 let k = (*top_k).min(n);
-                let w_sum: f32 = chosen[..k].iter().map(|c| c.1).sum::<f32>().max(1e-8);
-                for &(idx, w) in &chosen[..k] {
-                    experts[idx].forward_add(x, w / w_sum, out, tmp);
+                let w_sum: f32 = chosen[..k]
+                    .iter()
+                    .map(|&(idx, _)| logits[idx])
+                    .sum::<f32>()
+                    .max(1e-8);
+                for &(idx, _) in &chosen[..k] {
+                    experts[idx].forward_add(x, logits[idx] / w_sum, out, tmp);
+                }
+                if let Some(shared) = shared_expert {
+                    shared.forward_add(x, 1.0, out, tmp);
                 }
             }
         }
@@ -323,6 +388,9 @@ impl CausalLocalMixerEngine {
 
     fn reset(&mut self) {
         self.history.fill(0.0);
+        shrink_if_oversized(&mut self.prefill_cur);
+        shrink_if_oversized(&mut self.prefill_mix);
+        shrink_if_oversized(&mut self.prefill_tmp);
     }
 
     fn mix_step(&mut self) {
@@ -490,17 +558,47 @@ impl OmegaBlockMem {
         Some(Self {
             cfg,
             layout,
-            sq: WeightMatrix::from_slice(hs * r, d, &packed[layout.sq_off..layout.sk_off], quant),
-            sk: WeightMatrix::from_slice(hs * r, d, &packed[layout.sk_off..layout.sv_off], quant),
-            sv: WeightMatrix::from_slice(hs * q, d, &packed[layout.sv_off..layout.ak_off], quant),
-            ak: WeightMatrix::from_slice(ah * r, d, &packed[layout.ak_off..layout.aqd_off], quant),
-            aqd: WeightMatrix::from_slice(ah * r, d, &packed[layout.aqd_off..layout.av_off], quant),
-            av: WeightMatrix::from_slice(ah * q, d, &packed[layout.av_off..layout.sa_w_off], quant),
+            sq: WeightMatrix::from_slice(
+                hs * r,
+                d,
+                &packed[layout.sq_off..layout.sk_off],
+                gate_quant,
+            ),
+            sk: WeightMatrix::from_slice(
+                hs * r,
+                d,
+                &packed[layout.sk_off..layout.sv_off],
+                gate_quant,
+            ),
+            sv: WeightMatrix::from_slice(
+                hs * q,
+                d,
+                &packed[layout.sv_off..layout.ak_off],
+                gate_quant,
+            ),
+            ak: WeightMatrix::from_slice(
+                ah * r,
+                d,
+                &packed[layout.ak_off..layout.aqd_off],
+                gate_quant,
+            ),
+            aqd: WeightMatrix::from_slice(
+                ah * r,
+                d,
+                &packed[layout.aqd_off..layout.av_off],
+                gate_quant,
+            ),
+            av: WeightMatrix::from_slice(
+                ah * q,
+                d,
+                &packed[layout.av_off..layout.sa_w_off],
+                gate_quant,
+            ),
             sa_w: WeightMatrix::from_slice(
                 hs * r,
                 d,
                 &packed[layout.sa_w_off..layout.sa_b_off],
-                quant,
+                gate_quant,
             ),
             sa_b: packed[layout.sa_b_off..layout.sb_w_off].to_vec(),
             sb_w: WeightMatrix::from_slice(
@@ -541,7 +639,7 @@ impl OmegaBlockMem {
                     ah * r,
                     d,
                     &packed[layout.aa_w_off..layout.aa_b_off],
-                    quant,
+                    gate_quant,
                 ))
             } else {
                 None
@@ -866,69 +964,79 @@ impl AttnBlockMem {
         let q_len = nh.checked_mul(hd)?;
         let kv_len = nkv.checked_mul(hd)?;
         let has_bias = spec.has_bias == 1;
-        let q_w = unsafe { slice::from_raw_parts(spec.q_w, q_len.checked_mul(d)?) };
-        let k_w = unsafe { slice::from_raw_parts(spec.k_w, kv_len.checked_mul(d)?) };
-        let v_w = unsafe { slice::from_raw_parts(spec.v_w, kv_len.checked_mul(d)?) };
-        let o_w = unsafe { slice::from_raw_parts(spec.o_w, d.checked_mul(q_len)?) };
+        let q_w = unsafe { slice_from_raw(spec.q_w, q_len.checked_mul(d)?)? };
+        let k_w = unsafe { slice_from_raw(spec.k_w, kv_len.checked_mul(d)?)? };
+        let v_w = unsafe { slice_from_raw(spec.v_w, kv_len.checked_mul(d)?)? };
+        let o_w = unsafe { slice_from_raw(spec.o_w, d.checked_mul(q_len)?)? };
+        if !all_finite(q_w) || !all_finite(k_w) || !all_finite(v_w) || !all_finite(o_w) {
+            return None;
+        }
 
         let q_bias = if has_bias && !spec.q_b.is_null() {
-            if !spec.q_b.is_aligned() {
+            let s = unsafe { slice_from_raw(spec.q_b, q_len)? };
+            if !all_finite(s) {
                 return None;
             }
-            Some(unsafe { slice::from_raw_parts(spec.q_b, q_len) }.to_vec())
+            Some(s.to_vec())
         } else {
             None
         };
         let k_bias = if has_bias && !spec.k_b.is_null() {
-            if !spec.k_b.is_aligned() {
+            let s = unsafe { slice_from_raw(spec.k_b, kv_len)? };
+            if !all_finite(s) {
                 return None;
             }
-            Some(unsafe { slice::from_raw_parts(spec.k_b, kv_len) }.to_vec())
+            Some(s.to_vec())
         } else {
             None
         };
         let v_bias = if has_bias && !spec.v_b.is_null() {
-            if !spec.v_b.is_aligned() {
+            let s = unsafe { slice_from_raw(spec.v_b, kv_len)? };
+            if !all_finite(s) {
                 return None;
             }
-            Some(unsafe { slice::from_raw_parts(spec.v_b, kv_len) }.to_vec())
+            Some(s.to_vec())
         } else {
             None
         };
         let o_bias = if has_bias && !spec.o_b.is_null() {
-            if !spec.o_b.is_aligned() {
+            let s = unsafe { slice_from_raw(spec.o_b, d)? };
+            if !all_finite(s) {
                 return None;
             }
-            Some(unsafe { slice::from_raw_parts(spec.o_b, d) }.to_vec())
+            Some(s.to_vec())
         } else {
             None
         };
         let q_norm = if spec.has_qk_norm == 1 && !spec.q_norm.is_null() {
-            if !spec.q_norm.is_aligned() {
+            let s = unsafe { slice_from_raw(spec.q_norm, hd)? };
+            if !all_finite(s) {
                 return None;
             }
-            Some(unsafe { slice::from_raw_parts(spec.q_norm, hd) }.to_vec())
+            Some(s.to_vec())
         } else {
             None
         };
         let k_norm = if spec.has_qk_norm == 1 && !spec.k_norm.is_null() {
-            if !spec.k_norm.is_aligned() {
+            let s = unsafe { slice_from_raw(spec.k_norm, hd)? };
+            if !all_finite(s) {
                 return None;
             }
-            Some(unsafe { slice::from_raw_parts(spec.k_norm, hd) }.to_vec())
+            Some(s.to_vec())
         } else {
             None
         };
         let gate_proj = if spec.has_gate == 1 && !spec.gate_w.is_null() {
-            if !spec.gate_w.is_aligned() {
+            let gw = unsafe { slice_from_raw(spec.gate_w, nh.checked_mul(d)?)? };
+            if !all_finite(gw) {
                 return None;
             }
-            let gw = unsafe { slice::from_raw_parts(spec.gate_w, nh.checked_mul(d)?) };
             let gb = if has_bias && !spec.gate_b.is_null() {
-                if !spec.gate_b.is_aligned() {
+                let s = unsafe { slice_from_raw(spec.gate_b, nh)? };
+                if !all_finite(s) {
                     return None;
                 }
-                Some(unsafe { slice::from_raw_parts(spec.gate_b, nh) }.to_vec())
+                Some(s.to_vec())
             } else {
                 None
             };
@@ -971,15 +1079,16 @@ impl AttnBlockMem {
             Some(w) => w.saturating_sub(1),
             None => 256,
         };
+        let cache_elems = init_cap.checked_mul(kv_len)?;
         let k_cache = if window_size.is_some() {
-            vec![0.0; init_cap * kv_len]
+            try_vec_filled(cache_elems, 0.0)?
         } else {
-            Vec::with_capacity(init_cap * kv_len)
+            try_vec_with_capacity(cache_elems)?
         };
         let v_cache = if window_size.is_some() {
-            vec![0.0; init_cap * kv_len]
+            try_vec_filled(cache_elems, 0.0)?
         } else {
-            Vec::with_capacity(init_cap * kv_len)
+            try_vec_with_capacity(cache_elems)?
         };
 
         Some(Self {
@@ -1042,19 +1151,28 @@ impl AttnBlockMem {
             self.k_cache.clear();
             self.v_cache.clear();
         }
+        shrink_if_oversized(&mut self.pf.q);
+        shrink_if_oversized(&mut self.pf.k);
+        shrink_if_oversized(&mut self.pf.v);
+        shrink_if_oversized(&mut self.pf.gate);
+        shrink_if_oversized(&mut self.pf.attn);
     }
 
     fn apply_rms_heads(buf: &mut [f32], heads: usize, hd: usize, w: &[f32], eps: f64) {
-        let eps_f = eps as f32;
+        let floor = (eps as f32).sqrt();
         for h in 0..heads {
             let sl = &mut buf[h * hd..(h + 1) * hd];
+            let max_abs = sl.iter().fold(floor, |m, &v| m.max(v.abs()));
+            let inv_scale = 1.0 / max_abs;
             let mut sq = 0.0f32;
             for &v in sl.iter() {
-                sq += v * v;
+                let s = v * inv_scale;
+                sq += s * s;
             }
-            let inv_rms = 1.0 / (sq / (hd as f32) + eps_f).sqrt();
+            let ratio = floor * inv_scale;
+            let inv_rms = 1.0 / (sq / (hd as f32) + ratio * ratio).sqrt();
             for (d, &wi) in sl.iter_mut().zip(w.iter()) {
-                *d = *d * inv_rms * wi;
+                *d = wi * ((*d * inv_scale) * inv_rms);
             }
         }
     }
@@ -1170,22 +1288,28 @@ impl AttnBlockMem {
             0
         };
 
-        for h in 0..nh {
+        let has_win = self.window_size.is_some();
+        let attend_one_head = |h: usize,
+                               acc_h: &mut [f32],
+                               q_buf: &[f32],
+                               k_buf: &[f32],
+                               v_buf: &[f32],
+                               k_cache: &[f32],
+                               v_cache: &[f32]| {
             let kvh = h / groups;
-            let q_h = &self.q_buf[h * hd..(h + 1) * hd];
-            let acc_h = &mut self.attn_out[h * hd..(h + 1) * hd];
+            let q_h = &q_buf[h * hd..(h + 1) * hd];
             let mut max_s = f32::NEG_INFINITY;
             let mut sum_exp = 0.0f32;
 
             for step_idx in 0..past_len {
-                let slot = if self.window_size.is_some() {
+                let slot = if has_win {
                     (ring_start + step_idx) % cap
                 } else {
                     step_idx
                 };
                 let k_off = slot * kv_len + kvh * hd;
-                let k_p = &self.k_cache[k_off..k_off + hd];
-                let v_p = &self.v_cache[k_off..k_off + hd];
+                let k_p = &k_cache[k_off..k_off + hd];
+                let v_p = &v_cache[k_off..k_off + hd];
                 let s = dot_f32(q_h, k_p) * scale;
                 if s > max_s {
                     let alpha = if max_s.is_finite() {
@@ -1210,8 +1334,8 @@ impl AttnBlockMem {
                 }
             }
 
-            let k_c = &self.k_buf[kvh * hd..(kvh + 1) * hd];
-            let v_c = &self.v_buf[kvh * hd..(kvh + 1) * hd];
+            let k_c = &k_buf[kvh * hd..(kvh + 1) * hd];
+            let v_c = &v_buf[kvh * hd..(kvh + 1) * hd];
             let s = dot_f32(q_h, k_c) * scale;
             if s > max_s {
                 let alpha = if max_s.is_finite() {
@@ -1237,6 +1361,39 @@ impl AttnBlockMem {
             let inv_sum = 1.0 / sum_exp.max(1e-12);
             for a in acc_h.iter_mut() {
                 *a *= inv_sum;
+            }
+        };
+
+        if past_len >= 128 && nh >= 2 {
+            let pool = MatvecPool::global();
+            let threads = pool.max_threads.min(nh).max(1);
+            let out_ptr = self.attn_out.as_mut_ptr() as usize;
+            let q_ref = &self.q_buf;
+            let k_ref = &self.k_buf;
+            let v_ref = &self.v_buf;
+            let kc_ref = &self.k_cache;
+            let vc_ref = &self.v_cache;
+            pool.parallel_for(threads, |tid, n_threads| {
+                let h_start = (nh * tid) / n_threads;
+                let h_end = (nh * (tid + 1)) / n_threads;
+                for h in h_start..h_end {
+                    let acc_h =
+                        unsafe { slice::from_raw_parts_mut((out_ptr as *mut f32).add(h * hd), hd) };
+                    attend_one_head(h, acc_h, q_ref, k_ref, v_ref, kc_ref, vc_ref);
+                }
+            });
+        } else {
+            for h in 0..nh {
+                let acc_h = &mut self.attn_out[h * hd..(h + 1) * hd];
+                attend_one_head(
+                    h,
+                    acc_h,
+                    &self.q_buf,
+                    &self.k_buf,
+                    &self.v_buf,
+                    &self.k_cache,
+                    &self.v_cache,
+                );
             }
         }
 
@@ -1379,22 +1536,28 @@ impl LocalBlockMem {
             return None;
         }
         let has_bias = spec.has_bias == 1;
-        let in_w = unsafe { slice::from_raw_parts(spec.in_or_reduce_w, in_rows.checked_mul(d)?) };
-        let taps = unsafe { slice::from_raw_parts(spec.taps, spec.lags.checked_mul(w)?) }.to_vec();
-        let out_w = unsafe { slice::from_raw_parts(spec.out_or_expand_w, d.checked_mul(w)?) };
+        let in_w = unsafe { slice_from_raw(spec.in_or_reduce_w, in_rows.checked_mul(d)?)? };
+        let taps_s = unsafe { slice_from_raw(spec.taps, spec.lags.checked_mul(w)?)? };
+        let out_w = unsafe { slice_from_raw(spec.out_or_expand_w, d.checked_mul(w)?)? };
+        if !all_finite(in_w) || !all_finite(taps_s) || !all_finite(out_w) {
+            return None;
+        }
+        let taps = taps_s.to_vec();
         let in_b = if has_bias && !spec.in_or_reduce_b.is_null() {
-            if !spec.in_or_reduce_b.is_aligned() {
+            let s = unsafe { slice_from_raw(spec.in_or_reduce_b, in_rows)? };
+            if !all_finite(s) {
                 return None;
             }
-            Some(unsafe { slice::from_raw_parts(spec.in_or_reduce_b, in_rows) }.to_vec())
+            Some(s.to_vec())
         } else {
             None
         };
         let out_b = if has_bias && !spec.out_or_expand_b.is_null() {
-            if !spec.out_or_expand_b.is_aligned() {
+            let s = unsafe { slice_from_raw(spec.out_or_expand_b, d)? };
+            if !all_finite(s) {
                 return None;
             }
-            Some(unsafe { slice::from_raw_parts(spec.out_or_expand_b, d) }.to_vec())
+            Some(s.to_vec())
         } else {
             None
         };
@@ -1404,6 +1567,7 @@ impl LocalBlockMem {
         } else {
             spec.lags
         };
+        let history = try_vec_filled(hlen.checked_mul(w)?, 0.0)?;
         Some(Self {
             gated,
             include_current,
@@ -1414,9 +1578,9 @@ impl LocalBlockMem {
             taps,
             out_or_expand: WeightMatrix::from_slice(d, w, out_w, quant),
             out_or_expand_b: out_b,
-            history: vec![0.0; hlen * w],
-            proj_buf: vec![0.0; in_rows],
-            mixed_buf: vec![0.0; w],
+            history,
+            proj_buf: try_vec_filled(in_rows, 0.0)?,
+            mixed_buf: try_vec_filled(w, 0.0)?,
             prefill_proj: Vec::new(),
             prefill_mixed: Vec::new(),
         })
@@ -1434,6 +1598,8 @@ impl LocalBlockMem {
 
     fn reset(&mut self) {
         self.history.fill(0.0);
+        shrink_if_oversized(&mut self.prefill_proj);
+        shrink_if_oversized(&mut self.prefill_mixed);
     }
 
     fn local_step_core(&mut self) {
@@ -1620,45 +1786,40 @@ impl BlockEngine {
         mem: BlockMem,
         quant: QuantMode,
     ) -> Option<Self> {
-        if wrap.ln1_w.is_null()
-            || !wrap.ln1_w.is_aligned()
-            || wrap.ln2_w.is_null()
-            || !wrap.ln2_w.is_aligned()
-            || mlp.w1.is_null()
-            || !mlp.w1.is_aligned()
-            || mlp.w3.is_null()
-            || !mlp.w3.is_aligned()
-            || mlp.w2.is_null()
-            || !mlp.w2.is_aligned()
-        {
+        let ln1_s = unsafe { slice_from_raw(wrap.ln1_w, d)? };
+        let ln2_s = unsafe { slice_from_raw(wrap.ln2_w, d)? };
+        if !all_finite(ln1_s) || !all_finite(ln2_s) {
             return None;
         }
-        let ln1_w = unsafe { slice::from_raw_parts(wrap.ln1_w, d) }.to_vec();
-        let ln2_w = unsafe { slice::from_raw_parts(wrap.ln2_w, d) }.to_vec();
+        let ln1_w = ln1_s.to_vec();
+        let ln2_w = ln2_s.to_vec();
         let post_ln1_w = if !wrap.post_ln1_w.is_null() {
-            if !wrap.post_ln1_w.is_aligned() {
+            let s = unsafe { slice_from_raw(wrap.post_ln1_w, d)? };
+            if !all_finite(s) {
                 return None;
             }
-            Some(unsafe { slice::from_raw_parts(wrap.post_ln1_w, d) }.to_vec())
+            Some(s.to_vec())
         } else {
             None
         };
         let post_ln2_w = if !wrap.post_ln2_w.is_null() {
-            if !wrap.post_ln2_w.is_aligned() {
+            let s = unsafe { slice_from_raw(wrap.post_ln2_w, d)? };
+            if !all_finite(s) {
                 return None;
             }
-            Some(unsafe { slice::from_raw_parts(wrap.post_ln2_w, d) }.to_vec())
+            Some(s.to_vec())
         } else {
             None
         };
         let mem_gate = if !wrap.mem_gate_w.is_null() {
-            if !wrap.mem_gate_w.is_aligned() || !wrap.mem_gate_b.is_finite() {
+            if !wrap.mem_gate_b.is_finite() {
                 return None;
             }
-            Some((
-                unsafe { slice::from_raw_parts(wrap.mem_gate_w, d) }.to_vec(),
-                wrap.mem_gate_b,
-            ))
+            let s = unsafe { slice_from_raw(wrap.mem_gate_w, d)? };
+            if !all_finite(s) {
+                return None;
+            }
+            Some((s.to_vec(), wrap.mem_gate_b))
         } else {
             None
         };
@@ -1668,24 +1829,19 @@ impl BlockEngine {
             && !wrap.local_taps.is_null()
             && !wrap.local_expand.is_null()
         {
-            if !wrap.local_reduce.is_aligned()
-                || !wrap.local_taps.is_aligned()
-                || !wrap.local_expand.is_aligned()
-            {
-                return None;
-            }
-            let red = unsafe {
-                slice::from_raw_parts(wrap.local_reduce, wrap.local_rank.checked_mul(d)?)
-            };
+            let red =
+                unsafe { slice_from_raw(wrap.local_reduce, wrap.local_rank.checked_mul(d)?)? };
             let taps = unsafe {
-                slice::from_raw_parts(
+                slice_from_raw(
                     wrap.local_taps,
                     wrap.local_lags.checked_mul(wrap.local_rank)?,
-                )
+                )?
             };
-            let exp = unsafe {
-                slice::from_raw_parts(wrap.local_expand, d.checked_mul(wrap.local_rank)?)
-            };
+            let exp =
+                unsafe { slice_from_raw(wrap.local_expand, d.checked_mul(wrap.local_rank)?)? };
+            if !all_finite(red) || !all_finite(taps) || !all_finite(exp) {
+                return None;
+            }
             Some(CausalLocalMixerEngine::new(
                 d,
                 wrap.local_lags,
@@ -1706,28 +1862,32 @@ impl BlockEngine {
         }
         let mlp_engine = if ne == 1 {
             let hd_len = hid.checked_mul(d)?;
-            let w1 = unsafe { slice::from_raw_parts(mlp.w1, hd_len) };
-            let w3 = unsafe { slice::from_raw_parts(mlp.w3, hd_len) };
-            let w2 = unsafe { slice::from_raw_parts(mlp.w2, hd_len) };
+            let w1 = unsafe { slice_from_raw(mlp.w1, hd_len)? };
+            let w3 = unsafe { slice_from_raw(mlp.w3, hd_len)? };
+            let w2 = unsafe { slice_from_raw(mlp.w2, hd_len)? };
+            if !all_finite(w1) || !all_finite(w3) || !all_finite(w2) {
+                return None;
+            }
             MlpEngine::Dense(SwiGluEngine::new(d, hid, w1, w3, w2, quant))
         } else {
-            if mlp.router_w.is_null()
-                || !mlp.router_w.is_aligned()
-                || mlp.top_k == 0
-                || mlp.top_k > ne
+            if mlp.top_k == 0 || mlp.top_k > ne {
+                return None;
+            }
+            let rw = unsafe { slice_from_raw(mlp.router_w, ne.checked_mul(d)?)? };
+            let total_mlp = ne.checked_mul(hid)?.checked_mul(d)?;
+            let w1_all = unsafe { slice_from_raw(mlp.w1, total_mlp)? };
+            let w3_all = unsafe { slice_from_raw(mlp.w3, total_mlp)? };
+            let w2_all = unsafe { slice_from_raw(mlp.w2, total_mlp)? };
+            if !all_finite(rw) || !all_finite(w1_all) || !all_finite(w3_all) || !all_finite(w2_all)
             {
                 return None;
             }
-            let rw = unsafe { slice::from_raw_parts(mlp.router_w, ne.checked_mul(d)?) };
-            let total_mlp = ne.checked_mul(hid)?.checked_mul(d)?;
-            let w1_all = unsafe { slice::from_raw_parts(mlp.w1, total_mlp) };
-            let w3_all = unsafe { slice::from_raw_parts(mlp.w3, total_mlp) };
-            let w2_all = unsafe { slice::from_raw_parts(mlp.w2, total_mlp) };
-            let mut experts = Vec::with_capacity(ne);
+            let mut experts = try_vec_with_capacity(ne)?;
+            let per_exp = hid * d;
             for e in 0..ne {
-                let s1 = &w1_all[e * hid * d..(e + 1) * hid * d];
-                let s3 = &w3_all[e * hid * d..(e + 1) * hid * d];
-                let s2 = &w2_all[e * d * hid..(e + 1) * d * hid];
+                let s1 = &w1_all[e * per_exp..(e + 1) * per_exp];
+                let s3 = &w3_all[e * per_exp..(e + 1) * per_exp];
+                let s2 = &w2_all[e * per_exp..(e + 1) * per_exp];
                 experts.push(SwiGluEngine::new(d, hid, s1, s3, s2, quant));
             }
             MlpEngine::Moe {
@@ -1741,10 +1901,12 @@ impl BlockEngine {
                         quant
                     },
                 ),
+                router_bias: None,
                 experts,
+                shared_expert: None,
                 top_k: mlp.top_k,
-                logits: vec![0.0; ne],
-                chosen: vec![(0, 0.0); ne],
+                logits: try_vec_filled(ne, 0.0)?,
+                chosen: try_vec_filled(ne, (0, 0.0))?,
             }
         };
 
@@ -1808,28 +1970,24 @@ impl DecoderEngine {
         }
         let d = meta.d_model;
         let _ = meta.vocab_size.checked_mul(d)?;
-        let mut logits_buf = Vec::new();
-        logits_buf.try_reserve_exact(meta.vocab_size).ok()?;
-        logits_buf.resize(meta.vocab_size, 0.0);
-        let mut top_k_buf = Vec::new();
-        top_k_buf.try_reserve_exact(meta.vocab_size).ok()?;
-        top_k_buf.resize(meta.vocab_size, (0, 0.0));
+        let logits_buf = try_vec_filled(meta.vocab_size, 0.0)?;
+        let top_k_buf = try_vec_filled(meta.vocab_size, (0, 0.0))?;
         Some(Self {
             meta,
             quant,
             embed: None,
             lm_head: None,
-            final_norm: vec![1.0; d],
+            final_norm: try_vec_filled(d, 1.0)?,
             ponder: None,
             blocks: Vec::new(),
-            hidden: vec![0.0; d],
-            norm_buf: vec![0.0; d],
-            mem_out: vec![0.0; d],
-            tmp_buf: vec![0.0; d],
-            ffn_out: vec![0.0; d],
-            ponder_acc: vec![0.0; d],
-            ponder_norm: vec![0.0; d],
-            ponder_delta: vec![0.0; d],
+            hidden: try_vec_filled(d, 0.0)?,
+            norm_buf: try_vec_filled(d, 0.0)?,
+            mem_out: try_vec_filled(d, 0.0)?,
+            tmp_buf: try_vec_filled(d, 0.0)?,
+            ffn_out: try_vec_filled(d, 0.0)?,
+            ponder_acc: try_vec_filled(d, 0.0)?,
+            ponder_norm: try_vec_filled(d, 0.0)?,
+            ponder_delta: try_vec_filled(d, 0.0)?,
             prefill_h: Vec::new(),
             prefill_norm: Vec::new(),
             prefill_mem: Vec::new(),
@@ -1874,6 +2032,75 @@ impl DecoderEngine {
         };
         if let BlockMem::Omega(om) = &mut blk.mem {
             om.set_route_salt(salt);
+        }
+        true
+    }
+
+    pub fn set_seed(&mut self, seed: u64) {
+        self.rng_state = if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        };
+    }
+
+    pub fn set_block_moe_ext(
+        &mut self,
+        block_idx: usize,
+        router_bias: Option<&[f32]>,
+        shared_hidden: usize,
+        shared_w1: Option<&[f32]>,
+        shared_w3: Option<&[f32]>,
+        shared_w2: Option<&[f32]>,
+    ) -> bool {
+        let d = self.meta.d_model;
+        let quant = self.quant;
+        let Some(blk) = self.blocks.get_mut(block_idx) else {
+            return false;
+        };
+        let MlpEngine::Moe {
+            experts,
+            router_bias: dst_rb,
+            shared_expert: dst_se,
+            ..
+        } = &mut blk.mlp
+        else {
+            return false;
+        };
+        let ne = experts.len();
+        let new_rb = if let Some(rb) = router_bias {
+            if rb.len() != ne || !all_finite(rb) {
+                return false;
+            }
+            Some(rb.to_vec())
+        } else {
+            None
+        };
+        let new_se = match (shared_w1, shared_w3, shared_w2) {
+            (None, None, None) => None,
+            (Some(w1), Some(w3), Some(w2)) => {
+                let Some(hd_len) = shared_hidden.checked_mul(d) else {
+                    return false;
+                };
+                if shared_hidden == 0
+                    || w1.len() != hd_len
+                    || w3.len() != hd_len
+                    || w2.len() != hd_len
+                    || !all_finite(w1)
+                    || !all_finite(w3)
+                    || !all_finite(w2)
+                {
+                    return false;
+                }
+                Some(SwiGluEngine::new(d, shared_hidden, w1, w3, w2, quant))
+            }
+            _ => return false,
+        };
+        if router_bias.is_some() {
+            *dst_rb = new_rb;
+        }
+        if new_se.is_some() {
+            *dst_se = new_se;
         }
         true
     }
@@ -1943,7 +2170,12 @@ impl DecoderEngine {
             if let Some(loc) = &mut blk.local {
                 loc.reset();
             }
+            blk.mlp.shrink_scratch();
         }
+        shrink_if_oversized(&mut self.prefill_h);
+        shrink_if_oversized(&mut self.prefill_norm);
+        shrink_if_oversized(&mut self.prefill_mem);
+        shrink_if_oversized(&mut self.prefill_ffn);
     }
 
     pub fn step_hidden_only(&mut self, token_id: u32) -> bool {
@@ -1996,8 +2228,13 @@ impl DecoderEngine {
             self.ponder_acc.fill(0.0);
             let mut rem = 1.0f32;
             for step in 0..steps {
-                let halt_p = sigmoid_f32(dot_f32(&ponder.halt_w, &self.hidden) + ponder.halt_b);
-                let weight = if step + 1 == steps { rem } else { rem * halt_p };
+                let is_last = step + 1 == steps;
+                let halt_p = if is_last {
+                    1.0
+                } else {
+                    sigmoid_f32(dot_f32(&ponder.halt_w, &self.hidden) + ponder.halt_b)
+                };
+                let weight = if is_last { rem } else { rem * halt_p };
                 rms_norm_slice(&self.hidden, &ponder.norm_w, eps, &mut self.ponder_norm);
                 ponder
                     .proj_w
@@ -2007,7 +2244,9 @@ impl DecoderEngine {
                     self.hidden[i] = cur;
                     self.ponder_acc[i] += weight * cur;
                 }
-                rem *= 1.0 - halt_p;
+                if !is_last {
+                    rem *= 1.0 - halt_p;
+                }
             }
             self.hidden.copy_from_slice(&self.ponder_acc);
         }
@@ -2054,10 +2293,14 @@ impl DecoderEngine {
     }
 
     pub fn prefill_hidden_batch(&mut self, tokens: &[u32]) -> bool {
+        self.prefill_hidden_batch_inner(tokens, true)
+    }
+
+    fn prefill_hidden_batch_inner(&mut self, tokens: &[u32], apply_ponder: bool) -> bool {
         if tokens.is_empty() {
             return true;
         }
-        if tokens.len() == 1 {
+        if tokens.len() == 1 && apply_ponder {
             return self.step_hidden_only(tokens[0]);
         }
         let Self {
@@ -2148,26 +2391,35 @@ impl DecoderEngine {
             }
             hidden.copy_from_slice(&hs[(m - 1) * d..m * d]);
         }
-        if let Some(ponder) = &self.ponder {
-            let steps = self.meta.ponder_steps;
-            let eps = self.meta.rms_norm_eps;
-            self.ponder_acc.fill(0.0);
-            let mut rem = 1.0f32;
-            for step in 0..steps {
-                let halt_p = sigmoid_f32(dot_f32(&ponder.halt_w, &self.hidden) + ponder.halt_b);
-                let weight = if step + 1 == steps { rem } else { rem * halt_p };
-                rms_norm_slice(&self.hidden, &ponder.norm_w, eps, &mut self.ponder_norm);
-                ponder
-                    .proj_w
-                    .matvec(&self.ponder_norm, &mut self.ponder_delta);
-                for i in 0..d {
-                    let cur = self.hidden[i] + silu_f32(self.ponder_delta[i]);
-                    self.hidden[i] = cur;
-                    self.ponder_acc[i] += weight * cur;
+        if apply_ponder {
+            if let Some(ponder) = &self.ponder {
+                let steps = self.meta.ponder_steps;
+                let eps = self.meta.rms_norm_eps;
+                self.ponder_acc.fill(0.0);
+                let mut rem = 1.0f32;
+                for step in 0..steps {
+                    let is_last = step + 1 == steps;
+                    let halt_p = if is_last {
+                        1.0
+                    } else {
+                        sigmoid_f32(dot_f32(&ponder.halt_w, &self.hidden) + ponder.halt_b)
+                    };
+                    let weight = if is_last { rem } else { rem * halt_p };
+                    rms_norm_slice(&self.hidden, &ponder.norm_w, eps, &mut self.ponder_norm);
+                    ponder
+                        .proj_w
+                        .matvec(&self.ponder_norm, &mut self.ponder_delta);
+                    for i in 0..d {
+                        let cur = self.hidden[i] + silu_f32(self.ponder_delta[i]);
+                        self.hidden[i] = cur;
+                        self.ponder_acc[i] += weight * cur;
+                    }
+                    if !is_last {
+                        rem *= 1.0 - halt_p;
+                    }
                 }
-                rem *= 1.0 - halt_p;
+                self.hidden.copy_from_slice(&self.ponder_acc);
             }
-            self.hidden.copy_from_slice(&self.ponder_acc);
         }
         true
     }
@@ -2192,6 +2444,36 @@ impl DecoderEngine {
         eos_token_id: Option<u32>,
         temperature: f32,
         top_k: usize,
+        on_token: F,
+    ) -> bool
+    where
+        F: FnMut(u32) -> bool,
+    {
+        let mut eos_buf = [0u32; 1];
+        let eos_slice = match eos_token_id {
+            Some(id) => {
+                eos_buf[0] = id;
+                &eos_buf[..]
+            }
+            None => &[],
+        };
+        self.generate_stream_eos_slice(
+            prompt,
+            max_new_tokens,
+            eos_slice,
+            temperature,
+            top_k,
+            on_token,
+        )
+    }
+
+    pub fn generate_stream_eos_slice<F>(
+        &mut self,
+        prompt: &[u32],
+        max_new_tokens: usize,
+        eos_token_ids: &[u32],
+        temperature: f32,
+        top_k: usize,
         mut on_token: F,
     ) -> bool
     where
@@ -2207,7 +2489,7 @@ impl DecoderEngine {
         if max_new_tokens == 0 {
             return true;
         }
-        if !self.prefill_hidden_batch(&prompt[..prompt.len() - 1]) {
+        if !self.prefill_hidden_batch_inner(&prompt[..prompt.len() - 1], false) {
             return false;
         }
         let v = self.meta.vocab_size;
@@ -2228,9 +2510,16 @@ impl DecoderEngine {
                 best_i as u32
             } else {
                 let eff_t = temperature.max(1e-5);
-                let inv_t = 1.0 / eff_t;
+                let inv_t = 1.0 / (eff_t as f64);
                 let k = if top_k == 0 || top_k > v { v } else { top_k };
-                if k == v {
+                if let Some((inf_i, _)) = self
+                    .logits_buf
+                    .iter()
+                    .enumerate()
+                    .find(|&(_, &val)| val.is_infinite() && val.is_sign_positive())
+                {
+                    inf_i as u32
+                } else if k == v {
                     let max_v = self
                         .logits_buf
                         .iter()
@@ -2240,7 +2529,7 @@ impl DecoderEngine {
                     let mut sum = 0.0f32;
                     for (i, &val) in self.logits_buf.iter().enumerate() {
                         let p = if val.is_finite() && max_v.is_finite() {
-                            ((val - max_v) * inv_t).exp()
+                            (((val as f64) - (max_v as f64)) * inv_t).exp() as f32
                         } else {
                             0.0
                         };
@@ -2263,9 +2552,11 @@ impl DecoderEngine {
                         0u32
                     }
                 } else {
+                    // Select top-k on raw unscaled logits BEFORE subtracting max_v and dividing by temperature
+                    // so large logits with small temperature can never overflow to +Inf and be dropped.
                     for (i, &val) in self.logits_buf.iter().enumerate() {
                         let s = if val.is_finite() {
-                            val * inv_t
+                            val
                         } else {
                             f32::NEG_INFINITY
                         };
@@ -2281,7 +2572,7 @@ impl DecoderEngine {
                     let mut sum = 0.0f32;
                     for item in &mut self.top_k_buf[..k] {
                         let p = if item.1.is_finite() && max_v.is_finite() {
-                            (item.1 - max_v).exp()
+                            (((item.1 as f64) - (max_v as f64)) * inv_t).exp() as f32
                         } else {
                             0.0
                         };
@@ -2307,7 +2598,7 @@ impl DecoderEngine {
             };
             let keep_going = on_token(next_id);
             cur = next_id;
-            if !keep_going || eos_token_id.is_some_and(|eos| next_id == eos) {
+            if !keep_going || eos_token_ids.contains(&next_id) {
                 break;
             }
         }
@@ -2339,36 +2630,110 @@ impl DecoderEngine {
 
 #[no_mangle]
 pub extern "C" fn shrf_engine_new(meta: EngineMeta) -> *mut DecoderEngine {
-    let Some(engine) = DecoderEngine::new(meta) else {
-        return std::ptr::null_mut();
-    };
-    let mem = unsafe { alloc(AllocLayout::new::<DecoderEngine>()).cast::<DecoderEngine>() };
-    if mem.is_null() {
-        return std::ptr::null_mut();
-    }
-    unsafe {
-        mem.write(engine);
-    }
-    mem
+    ffi_guard!(std::ptr::null_mut(), {
+        let Some(engine) = DecoderEngine::new(meta) else {
+            return std::ptr::null_mut();
+        };
+        let mem = unsafe { alloc(AllocLayout::new::<DecoderEngine>()).cast::<DecoderEngine>() };
+        if mem.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe {
+            mem.write(engine);
+        }
+        mem
+    })
 }
 
 /// # Safety
 /// `eng` must be null or returned by `shrf_engine_new`.
 #[no_mangle]
 pub unsafe extern "C" fn shrf_engine_free(eng: *mut DecoderEngine) {
-    if !eng.is_null() && eng.is_aligned() {
-        eng.drop_in_place();
-        dealloc(eng.cast::<u8>(), AllocLayout::new::<DecoderEngine>());
-    }
+    ffi_guard!((), {
+        if !eng.is_null() && eng.is_aligned() {
+            eng.drop_in_place();
+            dealloc(eng.cast::<u8>(), AllocLayout::new::<DecoderEngine>());
+        }
+    })
 }
 
 /// # Safety
 /// `eng` must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn shrf_engine_reset(eng: *mut DecoderEngine) {
-    if !eng.is_null() && eng.is_aligned() {
-        (&mut *eng).reset();
-    }
+    ffi_guard!((), {
+        if valid_ptr(eng) {
+            (&mut *eng).reset();
+        }
+    })
+}
+
+/// # Safety
+/// `eng` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn shrf_engine_set_seed(eng: *mut DecoderEngine, seed: u64) -> bool {
+    ffi_guard!(false, {
+        if !valid_ptr(eng) {
+            return false;
+        }
+        (&mut *eng).set_seed(seed);
+        true
+    })
+}
+
+/// Attach optional `SwiGLUMoE` `aux_loss_free` `router_bias` (`[num_experts]`) and/or
+/// `shared_expert` weights (`[shared_hidden * d]`) to an already-added MoE block.
+///
+/// # Safety
+/// `eng` must be valid; any non-null weight pointer must point to the required number of `f32`s.
+#[no_mangle]
+pub unsafe extern "C" fn shrf_engine_set_block_moe_ext(
+    eng: *mut DecoderEngine,
+    block_idx: usize,
+    router_bias: *const f32,
+    shared_hidden: usize,
+    shared_w1: *const f32,
+    shared_w3: *const f32,
+    shared_w2: *const f32,
+) -> bool {
+    ffi_guard!(false, {
+        if !valid_ptr(eng) {
+            return false;
+        }
+        let e = &mut *eng;
+        let d = e.meta.d_model;
+        let Some(blk) = e.blocks.get(block_idx) else {
+            return false;
+        };
+        let MlpEngine::Moe { experts, .. } = &blk.mlp else {
+            return false;
+        };
+        let ne = experts.len();
+        let rb = if router_bias.is_null() {
+            None
+        } else {
+            match slice_from_raw(router_bias, ne) {
+                Some(s) => Some(s),
+                None => return false,
+            }
+        };
+        let (sw1, sw3, sw2) = if shared_w1.is_null() && shared_w3.is_null() && shared_w2.is_null() {
+            (None, None, None)
+        } else {
+            let Some(hd_len) = shared_hidden.checked_mul(d) else {
+                return false;
+            };
+            let (Some(s1), Some(s3), Some(s2)) = (
+                slice_from_raw(shared_w1, hd_len),
+                slice_from_raw(shared_w3, hd_len),
+                slice_from_raw(shared_w2, hd_len),
+            ) else {
+                return false;
+            };
+            (Some(s1), Some(s3), Some(s2))
+        };
+        e.set_block_moe_ext(block_idx, rb, shared_hidden, sw1, sw3, sw2)
+    })
 }
 
 /// # Safety
@@ -2380,27 +2745,31 @@ pub unsafe extern "C" fn shrf_engine_set_embeddings(
     lm_head_w: *const f32,
     final_norm_w: *const f32,
 ) -> bool {
-    if eng.is_null()
-        || !eng.is_aligned()
-        || embed_w.is_null()
-        || !embed_w.is_aligned()
-        || final_norm_w.is_null()
-        || !final_norm_w.is_aligned()
-        || (!lm_head_w.is_null() && !lm_head_w.is_aligned())
-    {
-        return false;
-    }
-    let e = &mut *eng;
-    let vd = e.meta.vocab_size * e.meta.d_model;
-    let d = e.meta.d_model;
-    let emb = slice::from_raw_parts(embed_w, vd);
-    let head = if lm_head_w.is_null() {
-        None
-    } else {
-        Some(slice::from_raw_parts(lm_head_w, vd))
-    };
-    let fnw = slice::from_raw_parts(final_norm_w, d);
-    e.set_embeddings(emb, head, fnw)
+    ffi_guard!(false, {
+        if !valid_ptr(eng) {
+            return false;
+        }
+        let e = &mut *eng;
+        let Some(vd) = e.meta.vocab_size.checked_mul(e.meta.d_model) else {
+            return false;
+        };
+        let d = e.meta.d_model;
+        let Some(emb) = slice_from_raw(embed_w, vd) else {
+            return false;
+        };
+        let head = if lm_head_w.is_null() {
+            None
+        } else {
+            match slice_from_raw(lm_head_w, vd) {
+                Some(s) => Some(s),
+                None => return false,
+            }
+        };
+        let Some(fnw) = slice_from_raw(final_norm_w, d) else {
+            return false;
+        };
+        e.set_embeddings(emb, head, fnw)
+    })
 }
 
 /// # Safety
@@ -2413,23 +2782,24 @@ pub unsafe extern "C" fn shrf_engine_set_ponder(
     halt_w: *const f32,
     halt_b: f32,
 ) -> bool {
-    if eng.is_null()
-        || !eng.is_aligned()
-        || norm_w.is_null()
-        || !norm_w.is_aligned()
-        || proj_w.is_null()
-        || !proj_w.is_aligned()
-        || halt_w.is_null()
-        || !halt_w.is_aligned()
-    {
-        return false;
-    }
-    let e = &mut *eng;
-    let d = e.meta.d_model;
-    let nw = slice::from_raw_parts(norm_w, d);
-    let pw = slice::from_raw_parts(proj_w, d * d);
-    let hw = slice::from_raw_parts(halt_w, d);
-    e.set_ponder(nw, pw, hw, halt_b)
+    ffi_guard!(false, {
+        if !valid_ptr(eng) {
+            return false;
+        }
+        let e = &mut *eng;
+        let d = e.meta.d_model;
+        let Some(dd) = d.checked_mul(d) else {
+            return false;
+        };
+        let (Some(nw), Some(pw), Some(hw)) = (
+            slice_from_raw(norm_w, d),
+            slice_from_raw(proj_w, dd),
+            slice_from_raw(halt_w, d),
+        ) else {
+            return false;
+        };
+        e.set_ponder(nw, pw, hw, halt_b)
+    })
 }
 
 /// # Safety
@@ -2458,32 +2828,36 @@ pub unsafe extern "C" fn shrf_engine_add_omega_block_v2(
     cfg: OmegaConfigV2,
     omega_w: *const f32,
 ) -> bool {
-    if eng.is_null() || !eng.is_aligned() || omega_w.is_null() || !omega_w.is_aligned() {
-        return false;
-    }
-    let e = &mut *eng;
-    if cfg.base.d_model != e.meta.d_model {
-        return false;
-    }
-    let Some(layout) = cfg.layout() else {
-        return false;
-    };
-    let w_slice = slice::from_raw_parts(omega_w, layout.weights_len);
-    let quant = e.quant;
-    let Some(om) = OmegaBlockMem::from_packed(cfg, w_slice, quant) else {
-        return false;
-    };
-    let Some(blk) = BlockEngine::build_wrap(
-        e.meta.d_model,
-        &wrap,
-        &mlp,
-        BlockMem::Omega(Box::new(om)),
-        quant,
-    ) else {
-        return false;
-    };
-    e.blocks.push(blk);
-    true
+    ffi_guard!(false, {
+        if !valid_ptr(eng) {
+            return false;
+        }
+        let e = &mut *eng;
+        if cfg.base.d_model != e.meta.d_model {
+            return false;
+        }
+        let Some(layout) = cfg.layout() else {
+            return false;
+        };
+        let Some(w_slice) = slice_from_raw(omega_w, layout.weights_len) else {
+            return false;
+        };
+        let quant = e.quant;
+        let Some(om) = OmegaBlockMem::from_packed(cfg, w_slice, quant) else {
+            return false;
+        };
+        let Some(blk) = BlockEngine::build_wrap(
+            e.meta.d_model,
+            &wrap,
+            &mlp,
+            BlockMem::Omega(Box::new(om)),
+            quant,
+        ) else {
+            return false;
+        };
+        e.blocks.push(blk);
+        true
+    })
 }
 
 /// Update the route salt for an Omega layer inside a `DecoderEngine`.
@@ -2496,10 +2870,12 @@ pub unsafe extern "C" fn shrf_engine_set_route_salt(
     layer_idx: usize,
     salt: u64,
 ) -> bool {
-    if eng.is_null() || !eng.is_aligned() {
-        return false;
-    }
-    (&mut *eng).set_route_salt(layer_idx, salt)
+    ffi_guard!(false, {
+        if !valid_ptr(eng) {
+            return false;
+        }
+        (&mut *eng).set_route_salt(layer_idx, salt)
+    })
 }
 
 /// Return total quantized weight memory footprint in bytes.
@@ -2508,10 +2884,12 @@ pub unsafe extern "C" fn shrf_engine_set_route_salt(
 /// `eng` must be valid.
 #[no_mangle]
 pub unsafe extern "C" fn shrf_engine_weight_bytes(eng: *const DecoderEngine) -> usize {
-    if eng.is_null() || !eng.is_aligned() {
-        return 0;
-    }
-    (&*eng).weight_bytes()
+    ffi_guard!(0, {
+        if !valid_ptr(eng) {
+            return 0;
+        }
+        (&*eng).weight_bytes()
+    })
 }
 
 /// # Safety
@@ -2523,25 +2901,27 @@ pub unsafe extern "C" fn shrf_engine_add_attn_block(
     mlp: EngineMlpSpec,
     attn: EngineAttnSpec,
 ) -> bool {
-    if eng.is_null() || !eng.is_aligned() {
-        return false;
-    }
-    let e = &mut *eng;
-    let quant = e.quant;
-    let Some(am) = AttnBlockMem::from_spec(e.meta.d_model, &attn, quant) else {
-        return false;
-    };
-    let Some(blk) = BlockEngine::build_wrap(
-        e.meta.d_model,
-        &wrap,
-        &mlp,
-        BlockMem::Attn(Box::new(am)),
-        quant,
-    ) else {
-        return false;
-    };
-    e.blocks.push(blk);
-    true
+    ffi_guard!(false, {
+        if !valid_ptr(eng) {
+            return false;
+        }
+        let e = &mut *eng;
+        let quant = e.quant;
+        let Some(am) = AttnBlockMem::from_spec(e.meta.d_model, &attn, quant) else {
+            return false;
+        };
+        let Some(blk) = BlockEngine::build_wrap(
+            e.meta.d_model,
+            &wrap,
+            &mlp,
+            BlockMem::Attn(Box::new(am)),
+            quant,
+        ) else {
+            return false;
+        };
+        e.blocks.push(blk);
+        true
+    })
 }
 
 /// # Safety
@@ -2553,25 +2933,27 @@ pub unsafe extern "C" fn shrf_engine_add_local_block(
     mlp: EngineMlpSpec,
     loc: EngineLocalSpec,
 ) -> bool {
-    if eng.is_null() || !eng.is_aligned() {
-        return false;
-    }
-    let e = &mut *eng;
-    let quant = e.quant;
-    let Some(lm) = LocalBlockMem::from_spec(e.meta.d_model, &loc, quant) else {
-        return false;
-    };
-    let Some(blk) = BlockEngine::build_wrap(
-        e.meta.d_model,
-        &wrap,
-        &mlp,
-        BlockMem::Local(Box::new(lm)),
-        quant,
-    ) else {
-        return false;
-    };
-    e.blocks.push(blk);
-    true
+    ffi_guard!(false, {
+        if !valid_ptr(eng) {
+            return false;
+        }
+        let e = &mut *eng;
+        let quant = e.quant;
+        let Some(lm) = LocalBlockMem::from_spec(e.meta.d_model, &loc, quant) else {
+            return false;
+        };
+        let Some(blk) = BlockEngine::build_wrap(
+            e.meta.d_model,
+            &wrap,
+            &mlp,
+            BlockMem::Local(Box::new(lm)),
+            quant,
+        ) else {
+            return false;
+        };
+        e.blocks.push(blk);
+        true
+    })
 }
 
 /// # Safety
@@ -2582,12 +2964,23 @@ pub unsafe extern "C" fn shrf_engine_step_token(
     token_id: u32,
     logits_out: *mut f32,
 ) -> bool {
-    if eng.is_null() || !eng.is_aligned() || logits_out.is_null() || !logits_out.is_aligned() {
-        return false;
-    }
-    let e = &mut *eng;
-    let out = slice::from_raw_parts_mut(logits_out, e.meta.vocab_size);
-    e.step_token(token_id, out)
+    ffi_guard!(false, {
+        if !valid_ptr(eng) {
+            return false;
+        }
+        let e = &mut *eng;
+        let v = e.meta.vocab_size;
+        if !valid_span(logits_out, v)
+            || !disjoint_slices(logits_out, v, eng as *const DecoderEngine, 1)
+            || !disjoint_slices(logits_out, v, e.logits_buf.as_ptr(), e.logits_buf.len())
+        {
+            return false;
+        }
+        let Some(out) = slice_from_raw_mut(logits_out, v) else {
+            return false;
+        };
+        e.step_token(token_id, out)
+    })
 }
 
 /// # Safety
@@ -2599,37 +2992,36 @@ pub unsafe extern "C" fn shrf_engine_prefill_ids(
     len: usize,
     last_logits_out: *mut f32,
 ) -> bool {
-    if eng.is_null()
-        || !eng.is_aligned()
-        || token_ids.is_null()
-        || !token_ids.is_aligned()
-        || last_logits_out.is_null()
-        || !last_logits_out.is_aligned()
-        || len == 0
-    {
-        return false;
-    }
-    let e = &mut *eng;
-    let Some(id_bytes) = len.checked_mul(std::mem::size_of::<u32>()) else {
-        return false;
-    };
-    let Some(out_bytes) = e.meta.vocab_size.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    if !buffers_disjoint(
-        token_ids as usize,
-        id_bytes,
-        last_logits_out as usize,
-        out_bytes,
-    ) {
-        return false;
-    }
-    let ids = slice::from_raw_parts(token_ids, len);
-    if !e.prefill_hidden_batch(&ids[..len - 1]) {
-        return false;
-    }
-    let out = slice::from_raw_parts_mut(last_logits_out, e.meta.vocab_size);
-    e.step_token(ids[len - 1], out)
+    ffi_guard!(false, {
+        if len == 0 || !valid_ptr(eng) {
+            return false;
+        }
+        let e = &mut *eng;
+        let v = e.meta.vocab_size;
+        if !valid_span(token_ids, len)
+            || !valid_span(last_logits_out, v)
+            || !disjoint_slices(token_ids, len, last_logits_out, v)
+            || !disjoint_slices(last_logits_out, v, eng as *const DecoderEngine, 1)
+            || !disjoint_slices(
+                last_logits_out,
+                v,
+                e.logits_buf.as_ptr(),
+                e.logits_buf.len(),
+            )
+        {
+            return false;
+        }
+        let Some(ids) = slice_from_raw(token_ids, len) else {
+            return false;
+        };
+        if !e.prefill_hidden_batch_inner(&ids[..len - 1], false) {
+            return false;
+        }
+        let Some(out) = slice_from_raw_mut(last_logits_out, v) else {
+            return false;
+        };
+        e.step_token(ids[len - 1], out)
+    })
 }
 
 /// # Safety
@@ -2645,47 +3037,53 @@ pub unsafe extern "C" fn shrf_engine_generate(
     top_k: usize,
     out_ids: *mut u32,
 ) -> usize {
-    if eng.is_null()
-        || !eng.is_aligned()
-        || prompt_ids.is_null()
-        || !prompt_ids.is_aligned()
-        || out_ids.is_null()
-        || !out_ids.is_aligned()
-        || prompt_len == 0
-        || max_new_tokens == 0
-        || !temperature.is_finite()
-        || temperature < 0.0
-    {
-        return 0;
-    }
-    let Some(prompt_bytes) = prompt_len.checked_mul(std::mem::size_of::<u32>()) else {
-        return 0;
-    };
-    let Some(out_bytes) = max_new_tokens.checked_mul(std::mem::size_of::<u32>()) else {
-        return 0;
-    };
-    if !buffers_disjoint(
-        prompt_ids as usize,
-        prompt_bytes,
-        out_ids as usize,
-        out_bytes,
-    ) {
-        return 0;
-    }
-    let e = &mut *eng;
-    let prompt = slice::from_raw_parts(prompt_ids, prompt_len);
-    let eos = if eos_token_id >= 0 {
-        Some(eos_token_id as u32)
-    } else {
-        None
-    };
-    let mut gen = Vec::with_capacity(max_new_tokens);
-    if !e.generate(prompt, max_new_tokens, eos, temperature, top_k, &mut gen) {
-        return 0;
-    }
-    let n = gen.len().min(max_new_tokens);
-    slice::from_raw_parts_mut(out_ids, n).copy_from_slice(&gen[..n]);
-    n
+    ffi_guard!(0, {
+        if !valid_ptr(eng)
+            || prompt_len == 0
+            || max_new_tokens == 0
+            || !temperature.is_finite()
+            || temperature < 0.0
+        {
+            return 0;
+        }
+        if !valid_span(prompt_ids, prompt_len)
+            || !valid_span(out_ids, max_new_tokens)
+            || !disjoint_slices(prompt_ids, prompt_len, out_ids, max_new_tokens)
+            || !disjoint_slices(out_ids, max_new_tokens, eng as *const DecoderEngine, 1)
+        {
+            return 0;
+        }
+        let eos = if eos_token_id < 0 {
+            None
+        } else {
+            match u32::try_from(eos_token_id) {
+                Ok(id) => Some(id),
+                Err(_) => return 0,
+            }
+        };
+        let e = &mut *eng;
+        let (Some(prompt), Some(out_slice)) = (
+            slice_from_raw(prompt_ids, prompt_len),
+            slice_from_raw_mut(out_ids, max_new_tokens),
+        ) else {
+            return 0;
+        };
+        // Write directly into caller-owned `out_ids` — zero intermediate heap allocation!
+        let mut written = 0usize;
+        let ok = e.generate_stream(prompt, max_new_tokens, eos, temperature, top_k, |tok| {
+            if written < out_slice.len() {
+                out_slice[written] = tok;
+                written += 1;
+                written < out_slice.len()
+            } else {
+                false
+            }
+        });
+        if !ok {
+            return 0;
+        }
+        written
+    })
 }
 
 #[cfg(test)]

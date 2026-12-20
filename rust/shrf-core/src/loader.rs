@@ -8,6 +8,7 @@ use crate::engine::{
     shrf_engine_add_attn_block, shrf_engine_add_local_block, shrf_engine_add_omega_block_v2,
     DecoderEngine, EngineAttnSpec, EngineLocalSpec, EngineMeta, EngineMlpSpec, EngineWrapSpec,
 };
+use crate::ffi::{try_vec_filled, try_vec_with_capacity};
 use crate::json::{parse_json, JsonVal};
 use crate::omega::{OmegaConfig, OmegaConfigV2};
 use crate::quant::QuantMode;
@@ -41,23 +42,40 @@ fn bf16_to_f32(b: u16) -> f32 {
     f32::from_bits(u32::from(b) << 16)
 }
 
+type TensorMeta = (String, u64, u64, Option<Vec<usize>>);
+
 pub struct SafetensorsReader {
     file: File,
     data_offset: u64,
-    tensors: HashMap<String, (String, u64, u64)>,
+    tensors: HashMap<String, TensorMeta>,
 }
 
 impl SafetensorsReader {
     pub fn open(path: &Path) -> Result<Self, String> {
         let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let file_len = file
+            .metadata()
+            .map_err(|e| format!("metadata {}: {e}", path.display()))?
+            .len();
         let mut hdr_len_buf = [0u8; 8];
         file.read_exact(&mut hdr_len_buf)
             .map_err(|e| format!("read header len: {e}"))?;
-        let hdr_len = u64::from_le_bytes(hdr_len_buf) as usize;
-        if hdr_len > 100 * 1024 * 1024 {
+        let hdr_len_u64 = u64::from_le_bytes(hdr_len_buf);
+        if hdr_len_u64 > 100 * 1024 * 1024 {
             return Err("safetensors header exceeds 100 MiB safety limit".into());
         }
-        let mut hdr_bytes = vec![0u8; hdr_len];
+        let data_offset = 8u64
+            .checked_add(hdr_len_u64)
+            .ok_or("safetensors header length overflow")?;
+        if data_offset > file_len {
+            return Err(format!(
+                "safetensors header length {hdr_len_u64} exceeds file size {file_len}"
+            ));
+        }
+        let hdr_len = usize::try_from(hdr_len_u64)
+            .map_err(|_| "safetensors header length overflows usize".to_string())?;
+        let mut hdr_bytes =
+            try_vec_filled(hdr_len, 0u8).ok_or("OOM allocating safetensors header buffer")?;
         file.read_exact(&mut hdr_bytes)
             .map_err(|e| format!("read header: {e}"))?;
         let parsed = parse_json(&hdr_bytes)?;
@@ -89,11 +107,33 @@ impl SafetensorsReader {
             if end < start {
                 return Err(format!("invalid data_offsets [{start}, {end}] for {name}"));
             }
-            tensors.insert(name, (dtype, start, end));
+            let end_pos = data_offset
+                .checked_add(end)
+                .ok_or_else(|| format!("end offset overflow for {name}"))?;
+            if end_pos > file_len {
+                return Err(format!(
+                    "tensor {name} end {end_pos} exceeds safetensors file length {file_len}"
+                ));
+            }
+            let shape = match val.get("shape") {
+                Some(JsonVal::Arr(arr)) => {
+                    let mut dims = Vec::with_capacity(arr.len());
+                    for d in arr {
+                        dims.push(
+                            d.as_usize()
+                                .ok_or_else(|| format!("invalid shape dim for {name}"))?,
+                        );
+                    }
+                    Some(dims)
+                }
+                Some(_) => return Err(format!("non-array shape for {name}")),
+                None => None,
+            };
+            tensors.insert(name, (dtype, start, end, shape));
         }
         Ok(Self {
             file,
-            data_offset: 8 + hdr_len as u64,
+            data_offset,
             tensors,
         })
     }
@@ -103,7 +143,7 @@ impl SafetensorsReader {
     }
 
     pub fn read_f32(&mut self, name: &str) -> Result<Vec<f32>, String> {
-        let (dtype, start, end) = self
+        let (dtype, start, end, shape) = self
             .tensors
             .get(name)
             .ok_or_else(|| format!("missing tensor {name}"))?
@@ -111,8 +151,29 @@ impl SafetensorsReader {
         if end < start {
             return Err(format!("invalid tensor bounds [{start}, {end}) for {name}"));
         }
+        let elem_bytes: usize = match dtype.as_str() {
+            "F32" => 4,
+            "F64" => 8,
+            "BF16" | "F16" => 2,
+            other => return Err(format!("unsupported safetensors dtype {other} for {name}")),
+        };
         let nbytes = usize::try_from(end - start)
             .map_err(|_| format!("tensor {name} size overflows usize"))?;
+        if !nbytes.is_multiple_of(elem_bytes) {
+            return Err(format!("unaligned {dtype} byte length {nbytes} for {name}"));
+        }
+        let n_elems = nbytes / elem_bytes;
+        if let Some(ref dims) = shape {
+            let expected_elems = dims
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| format!("shape product overflow for {name}"))?;
+            if expected_elems != n_elems {
+                return Err(format!(
+                    "safetensors shape mismatch for {name}: shape implies {expected_elems} elements but data_offsets has {n_elems}"
+                ));
+            }
+        }
         let file_len = self
             .file
             .metadata()
@@ -134,51 +195,39 @@ impl SafetensorsReader {
         self.file
             .seek(SeekFrom::Start(seek_pos))
             .map_err(|e| format!("seek {name}: {e}"))?;
-        let mut raw = vec![0u8; nbytes];
+        let mut raw = try_vec_filled(nbytes, 0u8)
+            .ok_or_else(|| format!("OOM reading {nbytes} bytes for {name}"))?;
         self.file
             .read_exact(&mut raw)
             .map_err(|e| format!("read {name}: {e}"))?;
+        let mut out = try_vec_with_capacity::<f32>(n_elems)
+            .ok_or_else(|| format!("OOM converting {n_elems} elements for {name}"))?;
         match dtype.as_str() {
             "F32" => {
-                if !nbytes.is_multiple_of(4) {
-                    return Err(format!("unaligned F32 byte length {nbytes} for {name}"));
+                for c in raw.chunks_exact(4) {
+                    out.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
                 }
-                Ok(raw
-                    .chunks_exact(4)
-                    .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                    .collect())
             }
             "F64" => {
-                if !nbytes.is_multiple_of(8) {
-                    return Err(format!("unaligned F64 byte length {nbytes} for {name}"));
+                for c in raw.chunks_exact(8) {
+                    out.push(
+                        f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32,
+                    );
                 }
-                Ok(raw
-                    .chunks_exact(8)
-                    .map(|c| {
-                        f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f32
-                    })
-                    .collect())
             }
             "BF16" => {
-                if !nbytes.is_multiple_of(2) {
-                    return Err(format!("unaligned BF16 byte length {nbytes} for {name}"));
+                for c in raw.chunks_exact(2) {
+                    out.push(bf16_to_f32(u16::from_le_bytes([c[0], c[1]])));
                 }
-                Ok(raw
-                    .chunks_exact(2)
-                    .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                    .collect())
             }
             "F16" => {
-                if !nbytes.is_multiple_of(2) {
-                    return Err(format!("unaligned F16 byte length {nbytes} for {name}"));
+                for c in raw.chunks_exact(2) {
+                    out.push(f16_to_f32(u16::from_le_bytes([c[0], c[1]])));
                 }
-                Ok(raw
-                    .chunks_exact(2)
-                    .map(|c| f16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                    .collect())
             }
-            other => Err(format!("unsupported safetensors dtype {other} for {name}")),
+            _ => unreachable!(),
         }
+        Ok(out)
     }
 }
 
@@ -304,7 +353,137 @@ pub fn resolve_swa_window(cfg: &JsonVal) -> usize {
 pub struct LoadedModel {
     pub engine: Box<DecoderEngine>,
     pub eos_token_id: Option<u32>,
+    pub eos_token_ids: Vec<u32>,
     pub model_name: String,
+}
+
+fn parse_eos_token_ids(cfg: &JsonVal) -> Result<Vec<u32>, String> {
+    match cfg.get("eos_token_id") {
+        None | Some(JsonVal::Null) => Ok(Vec::new()),
+        Some(JsonVal::Num(_)) => {
+            let v = cfg
+                .get("eos_token_id")
+                .and_then(JsonVal::as_usize)
+                .ok_or("invalid eos_token_id")?;
+            let id = u32::try_from(v).map_err(|_| "eos_token_id out of u32 range")?;
+            Ok(vec![id])
+        }
+        Some(JsonVal::Arr(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                let v = item
+                    .as_usize()
+                    .ok_or("invalid entry in eos_token_id array")?;
+                let id = u32::try_from(v).map_err(|_| "eos_token_id entry out of u32 range")?;
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+            Ok(out)
+        }
+        Some(_) => Err("invalid eos_token_id in config.json".into()),
+    }
+}
+
+fn normalize_layer_alias(raw: &str) -> Result<&'static str, String> {
+    match raw.to_ascii_lowercase().as_str() {
+        "shrf" => Ok("shrf"),
+        "omega" => Ok("omega"),
+        "gqa" | "attention" => Ok("gqa"),
+        "swa" | "sliding" => Ok("swa"),
+        "local" => Ok("local"),
+        "gated_local" => Ok("gated_local"),
+        _ => Err(format!("Unsupported block type {raw:?}")),
+    }
+}
+
+/// Resolve `layer_types` matching `shrf/decoder.py:resolve_layer_types` 1-to-1.
+pub fn resolve_layer_types_cfg(
+    val: Option<&JsonVal>,
+    n_layers: usize,
+) -> Result<Vec<String>, String> {
+    if n_layers == 0 {
+        return Err("num_hidden_layers must be positive".into());
+    }
+    match val {
+        None | Some(JsonVal::Null) => Ok(vec!["omega".to_string(); n_layers]),
+        Some(JsonVal::Arr(arr)) => {
+            if arr.len() != n_layers {
+                return Err(format!(
+                    "Expected {n_layers} entries in layer_types, got {}",
+                    arr.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(n_layers);
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .ok_or("non-string entry in layer_types array")?;
+                out.push(normalize_layer_alias(s)?.to_string());
+            }
+            Ok(out)
+        }
+        Some(JsonVal::Str(preset)) => match preset.to_ascii_lowercase().as_str() {
+            "shrf" => Ok(vec!["shrf".to_string(); n_layers]),
+            "omega" | "omega_v2" | "omega_v3" | "omega_v4" => {
+                Ok(vec!["omega".to_string(); n_layers])
+            }
+            "gqa" | "attention" => Ok(vec!["gqa".to_string(); n_layers]),
+            "swa" | "sliding" => Ok(vec!["swa".to_string(); n_layers]),
+            "local" => Ok(vec!["local".to_string(); n_layers]),
+            "gated_local" => Ok(vec!["gated_local".to_string(); n_layers]),
+            "hybrid" | "hybrid_4_1" | "hybrid_v3" | "hybrid_v4" | "hybrid_3_1" => {
+                if n_layers == 1 {
+                    return Ok(vec!["omega".to_string()]);
+                }
+                Ok((0..n_layers)
+                    .map(|i| {
+                        if (i + 1) % 4 == 0 || (n_layers < 4 && i == n_layers - 1) {
+                            "gqa".to_string()
+                        } else {
+                            "omega".to_string()
+                        }
+                    })
+                    .collect())
+            }
+            "hybrid_8_1" => {
+                if n_layers == 1 {
+                    return Ok(vec!["omega".to_string()]);
+                }
+                Ok((0..n_layers)
+                    .map(|i| {
+                        if (i + 1) % 8 == 0 || (n_layers < 8 && i == n_layers - 1) {
+                            "gqa".to_string()
+                        } else {
+                            "omega".to_string()
+                        }
+                    })
+                    .collect())
+            }
+            "hybrid_swa" | "foundation" | "universal" => {
+                if n_layers == 1 {
+                    return Ok(vec!["omega".to_string()]);
+                }
+                Ok((0..n_layers)
+                    .map(|i| {
+                        if (i + 1) % 4 == 0 || (n_layers < 4 && i == n_layers - 1) {
+                            "gqa".to_string()
+                        } else if (i + 1) % 2 == 0 {
+                            "swa".to_string()
+                        } else {
+                            "omega".to_string()
+                        }
+                    })
+                    .collect())
+            }
+            "lfm_hybrid" => {
+                const PAT: [&str; 4] = ["gated_local", "omega", "swa", "gqa"];
+                Ok((0..n_layers).map(|i| PAT[i % 4].to_string()).collect())
+            }
+            other => Err(format!("Unknown layer_types preset {other:?}")),
+        },
+        Some(_) => Err("invalid layer_types in config.json".into()),
+    }
 }
 
 fn checked_len(actual: usize, expected: usize, label: &str) -> Result<(), String> {
@@ -384,10 +563,8 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
         .get("num_experts_per_tok")
         .and_then(JsonVal::as_usize)
         .unwrap_or(2);
-    let eos_id = cfg
-        .get("eos_token_id")
-        .and_then(JsonVal::as_usize)
-        .map(|x| x as u32);
+    let eos_ids = parse_eos_token_ids(&cfg)?;
+    let eos_id = eos_ids.first().copied();
 
     let mut eng = Box::new(
         DecoderEngine::new(EngineMeta {
@@ -436,46 +613,8 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
         }
     }
 
-    let ltypes: Vec<String> = match cfg.get("layer_types") {
-        Some(JsonVal::Arr(arr)) => arr
-            .iter()
-            .filter_map(|v| v.as_str().map(ToString::to_string))
-            .collect(),
-        Some(JsonVal::Str(preset)) => match preset.to_ascii_lowercase().as_str() {
-            "hybrid_v3" | "hybrid_3_1" => (0..n_layers)
-                .map(|idx| {
-                    if (idx + 1) % 4 == 0 || idx == n_layers - 1 {
-                        "gqa".to_string()
-                    } else {
-                        "omega".to_string()
-                    }
-                })
-                .collect(),
-            "hybrid_4_1" | "foundation" | "universal" => (0..n_layers)
-                .map(|idx| {
-                    if (idx + 1) % 5 == 0 || idx == n_layers - 1 {
-                        "gqa".to_string()
-                    } else {
-                        "omega".to_string()
-                    }
-                })
-                .collect(),
-            "hybrid_1_1" => (0..n_layers)
-                .map(|idx| {
-                    if idx % 2 == 0 {
-                        "omega".to_string()
-                    } else {
-                        "gqa".to_string()
-                    }
-                })
-                .collect(),
-            "gqa" | "swa" | "local" | "gated_local" => vec![preset.to_ascii_lowercase(); n_layers],
-            _ => vec!["omega".to_string(); n_layers],
-        },
-        _ => vec!["omega".to_string(); n_layers],
-    };
+    let ltypes = resolve_layer_types_cfg(cfg.get("layer_types"), n_layers)?;
 
-    let eng_ptr: *mut DecoderEngine = &mut *eng;
     for i in 0..n_layers {
         let pfx = format!("blocks.{i}");
         let ln1 = sf.read_f32(&format!("{pfx}.ln1.weight"))?;
@@ -568,9 +707,12 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
             let total_mlp = num_experts
                 .checked_mul(hd_len)
                 .ok_or_else(|| format!("block {i} MoE MLP total size overflow"))?;
-            let mut a1 = Vec::with_capacity(total_mlp);
-            let mut a3 = Vec::with_capacity(total_mlp);
-            let mut a2 = Vec::with_capacity(total_mlp);
+            let mut a1 = try_vec_with_capacity::<f32>(total_mlp)
+                .ok_or_else(|| format!("block {i} OOM allocating MoE w1"))?;
+            let mut a3 = try_vec_with_capacity::<f32>(total_mlp)
+                .ok_or_else(|| format!("block {i} OOM allocating MoE w3"))?;
+            let mut a2 = try_vec_with_capacity::<f32>(total_mlp)
+                .ok_or_else(|| format!("block {i} OOM allocating MoE w2"))?;
             for e in 0..num_experts {
                 let n1 = format!("{pfx}.mlp.experts.{e}.w1.weight");
                 let n3 = format!("{pfx}.mlp.experts.{e}.w3.weight");
@@ -741,7 +883,8 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
                 let layout = ocfg
                     .layout()
                     .ok_or_else(|| format!("block {i} invalid omega configuration"))?;
-                let mut packed = Vec::with_capacity(layout.weights_len);
+                let mut packed = try_vec_with_capacity::<f32>(layout.weights_len)
+                    .ok_or_else(|| format!("block {i} OOM allocating omega weights"))?;
                 let mut push_omega =
                     |dst: &mut Vec<f32>, sub: &str, expected: usize| -> Result<(), String> {
                         let full = format!("{pfx}.mem.{sub}");
@@ -834,19 +977,20 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
                         "a_alpha.weight",
                         layout.aa_b_off - layout.aa_w_off,
                     )?;
-                    push_omega(
-                        &mut packed,
-                        "a_alpha.bias",
-                        layout.wo_off - layout.aa_b_off,
-                    )?;
+                    push_omega(&mut packed, "a_alpha.bias", layout.wo_off - layout.aa_b_off)?;
                 }
-                push_omega(&mut packed, "W_o.weight", layout.weights_len - layout.wo_off)?;
+                push_omega(
+                    &mut packed,
+                    "W_o.weight",
+                    layout.weights_len - layout.wo_off,
+                )?;
                 checked_len(
                     packed.len(),
                     layout.weights_len,
                     &format!("{pfx}.mem packed omega weights"),
                 )?;
                 unsafe {
+                    let eng_ptr: *mut DecoderEngine = &mut *eng;
                     if !shrf_engine_add_omega_block_v2(eng_ptr, wrap, mlp, ocfg, packed.as_ptr()) {
                         return Err(format!("block {i} omega load failed"));
                     }
@@ -862,7 +1006,9 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
                     .and_then(JsonVal::as_usize)
                     .unwrap_or(nh);
                 if nh == 0 || nkv == 0 || nh % nkv != 0 {
-                    return Err(format!("block {i} invalid attention heads nh={nh}, nkv={nkv}"));
+                    return Err(format!(
+                        "block {i} invalid attention heads nh={nh}, nkv={nkv}"
+                    ));
                 }
                 let hd = cfg
                     .get("head_dim")
@@ -1041,6 +1187,7 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
                     },
                 };
                 unsafe {
+                    let eng_ptr: *mut DecoderEngine = &mut *eng;
                     if !shrf_engine_add_attn_block(eng_ptr, wrap, mlp, spec) {
                         return Err(format!("block {i} attn load failed"));
                     }
@@ -1137,12 +1284,62 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
                     },
                 };
                 unsafe {
+                    let eng_ptr: *mut DecoderEngine = &mut *eng;
                     if !shrf_engine_add_local_block(eng_ptr, wrap, mlp, spec) {
                         return Err(format!("block {i} local load failed"));
                     }
                 }
             }
             other => return Err(format!("unsupported block kind {other} for native engine")),
+        }
+
+        if num_experts > 1 {
+            let rb_name = format!("{pfx}.mlp.router_bias");
+            let rb = if sf.has(&rb_name) {
+                let v = sf.read_f32(&rb_name)?;
+                checked_len(v.len(), num_experts, &rb_name)?;
+                Some(v)
+            } else {
+                None
+            };
+            let sw1_name = format!("{pfx}.mlp.shared_expert.w1.weight");
+            let sw3_name = format!("{pfx}.mlp.shared_expert.w3.weight");
+            let sw2_name = format!("{pfx}.mlp.shared_expert.w2.weight");
+            let shared = if sf.has(&sw1_name) {
+                let sw1 = sf.read_f32(&sw1_name)?;
+                let sw3 = sf.read_f32(&sw3_name)?;
+                let sw2 = sf.read_f32(&sw2_name)?;
+                if sw1.is_empty() || !sw1.len().is_multiple_of(d_model) {
+                    return Err(format!(
+                        "{sw1_name} length {} not a positive multiple of hidden_size={d_model}",
+                        sw1.len()
+                    ));
+                }
+                let sh = sw1.len() / d_model;
+                checked_len(sw3.len(), sw1.len(), &sw3_name)?;
+                checked_len(sw2.len(), sw1.len(), &sw2_name)?;
+                Some((sh, sw1, sw3, sw2))
+            } else {
+                None
+            };
+            if rb.is_some() || shared.is_some() {
+                let (sh, sw1, sw3, sw2) = match shared {
+                    Some((sh, w1, w3, w2)) => (sh, Some(w1), Some(w3), Some(w2)),
+                    None => (0, None, None, None),
+                };
+                if !eng.set_block_moe_ext(
+                    i,
+                    rb.as_deref(),
+                    sh,
+                    sw1.as_deref(),
+                    sw3.as_deref(),
+                    sw2.as_deref(),
+                ) {
+                    return Err(format!(
+                        "block {i} MoE ext (router_bias/shared_expert) load failed"
+                    ));
+                }
+            }
         }
     }
 
@@ -1154,6 +1351,7 @@ pub fn load_model_dir(dir: &Path, quant: QuantMode) -> Result<LoadedModel, Strin
     Ok(LoadedModel {
         engine: eng,
         eos_token_id: eos_id,
+        eos_token_ids: eos_ids,
         model_name,
     })
 }
@@ -1180,6 +1378,12 @@ pub fn build_synthetic_model(
     vocab: usize,
     quant: QuantMode,
 ) -> Result<Box<DecoderEngine>, String> {
+    if layers == 0 || d_model == 0 || vocab == 0 {
+        return Err("layers, d_model, and vocab must all be >= 1".into());
+    }
+    let vd = vocab
+        .checked_mul(d_model)
+        .ok_or("vocab * d_model overflow")?;
     let mut eng = DecoderEngine::new(EngineMeta {
         vocab_size: vocab,
         d_model,
@@ -1190,16 +1394,19 @@ pub fn build_synthetic_model(
         ponder_threshold: 0.99,
     })
     .ok_or("failed to create engine")?;
-    let emb = pseudo_vec(vocab * d_model, 1, 0.05);
+    let emb = pseudo_vec(vd, 1, 0.05);
     let norm = vec![1.0f32; d_model];
     if !eng.set_embeddings(&emb, None, &norm) {
         return Err("set_embeddings failed".into());
     }
 
-    let mlp_h = (d_model * 8) / 3;
-    let w1 = pseudo_vec(mlp_h * d_model, 10, 0.05);
-    let w3 = pseudo_vec(mlp_h * d_model, 11, 0.05);
-    let w2 = pseudo_vec(d_model * mlp_h, 12, 0.05);
+    let mlp_h = (d_model.checked_mul(8).ok_or("d_model * 8 overflow")? / 3).max(1);
+    let hd_mlp = mlp_h
+        .checked_mul(d_model)
+        .ok_or("mlp_h * d_model overflow")?;
+    let w1 = pseudo_vec(hd_mlp, 10, 0.05);
+    let w3 = pseudo_vec(hd_mlp, 11, 0.05);
+    let w2 = pseudo_vec(hd_mlp, 12, 0.05);
     let wrap = EngineWrapSpec {
         ln1_w: norm.as_ptr(),
         post_ln1_w: std::ptr::null(),
@@ -1278,7 +1485,14 @@ pub fn build_synthetic_model(
         0.05,
     );
 
-    let nh = (d_model / 64).max(2);
+    let nh = {
+        let cand = (d_model / 64).max(2);
+        if d_model >= cand && d_model.is_multiple_of(cand) {
+            cand
+        } else {
+            1
+        }
+    };
     let hd = d_model / nh;
     let qw = pseudo_vec(nh * hd * d_model, 21, 0.05);
     let kw = pseudo_vec(nh * hd * d_model, 22, 0.05);
@@ -1423,10 +1637,8 @@ mod tests {
 
     #[test]
     fn load_model_dir_rejects_truncated_tensors_without_ub() {
-        let base = std::env::temp_dir().join(format!(
-            "shrf_loader_trunc_test_{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("shrf_loader_trunc_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
 
@@ -1495,9 +1707,15 @@ mod tests {
             t.push(("blocks.0.mem.sk.weight".into(), vec![0.05; sem_h * rk * d]));
             t.push(("blocks.0.mem.sv.weight".into(), vec![0.05; sem_h * dv * d]));
             t.push(("blocks.0.mem.ak.weight".into(), vec![0.05; ah * rk * d]));
-            t.push(("blocks.0.mem.aq_delta.weight".into(), vec![0.05; ah * rk * d]));
+            t.push((
+                "blocks.0.mem.aq_delta.weight".into(),
+                vec![0.05; ah * rk * d],
+            ));
             t.push(("blocks.0.mem.av.weight".into(), vec![0.05; ah * dv * d]));
-            t.push(("blocks.0.mem.s_alpha.weight".into(), vec![0.05; sem_h * rk * d]));
+            t.push((
+                "blocks.0.mem.s_alpha.weight".into(),
+                vec![0.05; sem_h * rk * d],
+            ));
             t.push(("blocks.0.mem.s_alpha.bias".into(), vec![1.0; sem_h * rk]));
             t.push(("blocks.0.mem.s_beta.weight".into(), vec![0.05; sem_h * d]));
             t.push(("blocks.0.mem.s_beta.bias".into(), vec![0.0; sem_h]));
@@ -1512,8 +1730,14 @@ mod tests {
 
             // Block 1: gqa with biases, qk_norm, and gate_proj
             t.push(("blocks.1.mem.q_proj.weight".into(), vec![0.05; nh * hd * d]));
-            t.push(("blocks.1.mem.k_proj.weight".into(), vec![0.05; nkv * hd * d]));
-            t.push(("blocks.1.mem.v_proj.weight".into(), vec![0.05; nkv * hd * d]));
+            t.push((
+                "blocks.1.mem.k_proj.weight".into(),
+                vec![0.05; nkv * hd * d],
+            ));
+            t.push((
+                "blocks.1.mem.v_proj.weight".into(),
+                vec![0.05; nkv * hd * d],
+            ));
             t.push(("blocks.1.mem.o_proj.weight".into(), vec![0.05; d * nh * hd]));
             t.push(("blocks.1.mem.q_proj.bias".into(), vec![0.0; nh * hd]));
             t.push(("blocks.1.mem.k_proj.bias".into(), vec![0.0; nkv * hd]));
@@ -1536,8 +1760,10 @@ mod tests {
         let write_case = |dir: &Path, tensors: &[(String, Vec<f32>)]| {
             std::fs::create_dir_all(dir).unwrap();
             std::fs::write(dir.join("config.json"), &config_json).unwrap();
-            let refs: Vec<(&str, &[f32])> =
-                tensors.iter().map(|(k, v)| (k.as_str(), v.as_slice())).collect();
+            let refs: Vec<(&str, &[f32])> = tensors
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_slice()))
+                .collect();
             write_minimal_safetensors(&dir.join("model.safetensors"), &refs);
         };
 
@@ -1581,5 +1807,48 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn loader_presets_eos_array_and_truncated_header_guard() {
+        // 1. Preset parity with shrf/decoder.py:resolve_layer_types
+        assert_eq!(
+            resolve_layer_types_cfg(Some(&JsonVal::Str("foundation".into())), 8).unwrap(),
+            vec!["omega", "swa", "omega", "gqa", "omega", "swa", "omega", "gqa"]
+        );
+        assert_eq!(
+            resolve_layer_types_cfg(Some(&JsonVal::Str("hybrid_v3".into())), 6).unwrap(),
+            vec!["omega", "omega", "omega", "gqa", "omega", "omega"]
+        );
+        assert_eq!(
+            resolve_layer_types_cfg(Some(&JsonVal::Str("hybrid_4_1".into())), 8).unwrap(),
+            vec!["omega", "omega", "omega", "gqa", "omega", "omega", "omega", "gqa"]
+        );
+        assert_eq!(
+            resolve_layer_types_cfg(Some(&JsonVal::Str("hybrid_8_1".into())), 4).unwrap(),
+            vec!["omega", "omega", "omega", "gqa"]
+        );
+        assert_eq!(
+            resolve_layer_types_cfg(Some(&JsonVal::Str("lfm_hybrid".into())), 5).unwrap(),
+            vec!["gated_local", "omega", "swa", "gqa", "gated_local"]
+        );
+        assert!(
+            resolve_layer_types_cfg(Some(&JsonVal::Str("nonexistent_preset".into())), 4).is_err()
+        );
+
+        // 2. eos_token_id scalar and array
+        let cfg_arr = parse_json(br#"{"eos_token_id":[2,3,2]}"#).unwrap();
+        assert_eq!(parse_eos_token_ids(&cfg_arr).unwrap(), vec![2, 3]);
+        let cfg_one = parse_json(br#"{"eos_token_id":151645}"#).unwrap();
+        assert_eq!(parse_eos_token_ids(&cfg_one).unwrap(), vec![151645]);
+
+        // 3. Truncated 8-byte safetensors claiming 99 MiB header must fail immediately without OOM
+        let tmp =
+            std::env::temp_dir().join(format!("shrf_trunc_hdr_{}.safetensors", std::process::id()));
+        let claimed: u64 = 99 * 1024 * 1024;
+        std::fs::write(&tmp, claimed.to_le_bytes()).unwrap();
+        let err = SafetensorsReader::open(&tmp).err().unwrap_or_default();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(err.contains("exceeds file size"), "unexpected err: {err}");
     }
 }

@@ -1,4 +1,5 @@
 //! Quantized weight storage (FP32, block-32 Q8_0, block-32 Q4_0) and tiled AVX2+FMA GEMM/matvec kernels.
+use std::cell::RefCell;
 use std::slice;
 
 use crate::pool::MatvecPool;
@@ -7,15 +8,15 @@ use crate::search::dot_f32;
 pub const Q_BLOCK: usize = 32;
 pub const Q4_BYTES_PER_BLOCK: usize = Q_BLOCK / 2;
 const ROW_ALIGN: usize = 16; // 16 * sizeof(f32) = 64 bytes (1 cache line)
-const STACK_Q8_SMALL_COLS: usize = 512;
-const STACK_Q8_SMALL_BLOCKS: usize = STACK_Q8_SMALL_COLS / Q_BLOCK;
-const STACK_Q8_COLS: usize = 4096;
-const STACK_Q8_BLOCKS: usize = STACK_Q8_COLS / Q_BLOCK;
-const STACK_BATCH_Q8_ELEMS: usize = 65_536;
-const STACK_BATCH_Q8_BLOCKS: usize = STACK_BATCH_Q8_ELEMS / Q_BLOCK;
+/// Minimum block `max_abs` below which `127.0 / max_abs` would overflow `f32::MAX` (`~3.73e-37`).
+const Q8_MIN_SCALE_ABS: f32 = 1e-36;
 const MIN_F32_WORK_PER_THREAD: usize = 65_536;
 const MIN_Q8_WORK_PER_THREAD: usize = 131_072;
 const MIN_Q4_WORK_PER_THREAD: usize = 163_840;
+
+thread_local! {
+    static Q8_SCRATCH: RefCell<(Vec<i8>, Vec<f32>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+}
 
 #[inline]
 fn choose_threads(
@@ -356,12 +357,26 @@ fn matvec_f32_slice(w_sub: &[f32], cols: usize, x: &[f32], dst_slice: &mut [f32]
 fn quantize_row_q8_scalar(x: &[f32], q_out: &mut [i8], s_out: &mut [f32]) {
     for (b, blk) in x.chunks(Q_BLOCK).enumerate() {
         let off = b * Q_BLOCK;
-        let max_abs = blk.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
-        if max_abs > 0.0 && max_abs.is_finite() {
+        let mut max_abs = 0.0f32;
+        let mut has_non_finite = false;
+        for &v in blk {
+            if !v.is_finite() {
+                has_non_finite = true;
+            } else {
+                let a = v.abs();
+                if a > max_abs {
+                    max_abs = a;
+                }
+            }
+        }
+        if has_non_finite {
+            s_out[b] = f32::NAN;
+            q_out[off..off + Q_BLOCK].fill(0);
+        } else if max_abs > Q8_MIN_SCALE_ABS {
             s_out[b] = max_abs * (1.0 / 127.0);
             let inv = 127.0 / max_abs;
             for (j, &v) in blk.iter().enumerate() {
-                q_out[off + j] = (v * inv).round().clamp(-127.0, 127.0) as i8;
+                q_out[off + j] = (v * inv).round_ties_even().clamp(-127.0, 127.0) as i8;
             }
             for j in blk.len()..Q_BLOCK {
                 q_out[off + j] = 0;
@@ -394,6 +409,17 @@ unsafe fn quantize_row_q8_avx2(x: &[f32], q_out: &mut [i8], s_out: &mut [f32]) {
         let v2 = _mm256_loadu_ps(px.add(off + 16));
         let v3 = _mm256_loadu_ps(px.add(off + 24));
 
+        // Explicitly detect any NaN lane before vmaxps (x86 vmaxps(NaN, finite) returns finite!).
+        let u01 = _mm256_or_ps(
+            _mm256_cmp_ps::<_CMP_UNORD_Q>(v0, v0),
+            _mm256_cmp_ps::<_CMP_UNORD_Q>(v1, v1),
+        );
+        let u23 = _mm256_or_ps(
+            _mm256_cmp_ps::<_CMP_UNORD_Q>(v2, v2),
+            _mm256_cmp_ps::<_CMP_UNORD_Q>(v3, v3),
+        );
+        let has_nan = _mm256_movemask_ps(_mm256_or_ps(u01, u23)) != 0;
+
         let m01 = _mm256_max_ps(
             _mm256_andnot_ps(sign_mask, v0),
             _mm256_andnot_ps(sign_mask, v1),
@@ -408,7 +434,10 @@ unsafe fn quantize_row_q8_avx2(x: &[f32], q_out: &mut [i8], s_out: &mut [f32]) {
         let m1 = _mm_max_ss(m2, _mm_movehdup_ps(m2));
         let max_abs = _mm_cvtss_f32(m1);
 
-        if max_abs > 0.0 && max_abs.is_finite() {
+        if has_nan || !max_abs.is_finite() {
+            *ps.add(b) = f32::NAN;
+            _mm256_storeu_si256(pq.add(off) as *mut __m256i, _mm256_setzero_si256());
+        } else if max_abs > Q8_MIN_SCALE_ABS {
             *ps.add(b) = max_abs * (1.0 / 127.0);
             let inv = _mm256_set1_ps(127.0 / max_abs);
             let i0 = _mm256_cvtps_epi32(_mm256_max_ps(
@@ -463,22 +492,24 @@ fn quantize_row_q8(x: &[f32], q_out: &mut [i8], s_out: &mut [f32]) {
 fn with_quantized_row<R>(x: &[f32], cols: usize, f: impl FnOnce(&[i8], &[f32]) -> R) -> R {
     let blocks = cols.div_ceil(Q_BLOCK);
     let padded = blocks * Q_BLOCK;
-    if padded <= STACK_Q8_SMALL_COLS {
-        let mut q = [0i8; STACK_Q8_SMALL_COLS];
-        let mut s = [0.0f32; STACK_Q8_SMALL_BLOCKS];
-        quantize_row_q8(&x[..cols], &mut q[..padded], &mut s[..blocks]);
-        f(&q[..padded], &s[..blocks])
-    } else if padded <= STACK_Q8_COLS {
-        let mut q = [0i8; STACK_Q8_COLS];
-        let mut s = [0.0f32; STACK_Q8_BLOCKS];
-        quantize_row_q8(&x[..cols], &mut q[..padded], &mut s[..blocks]);
-        f(&q[..padded], &s[..blocks])
-    } else {
-        let mut q = vec![0i8; padded];
-        let mut s = vec![0.0f32; blocks];
-        quantize_row_q8(&x[..cols], &mut q, &mut s);
-        f(&q, &s)
-    }
+    Q8_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let (ref mut q, ref mut s) = *guard;
+            if q.len() < padded {
+                q.resize(padded, 0i8);
+            }
+            if s.len() < blocks {
+                s.resize(blocks, 0.0f32);
+            }
+            quantize_row_q8(&x[..cols], &mut q[..padded], &mut s[..blocks]);
+            f(&q[..padded], &s[..blocks])
+        } else {
+            let mut q = vec![0i8; padded];
+            let mut s = vec![0.0f32; blocks];
+            quantize_row_q8(&x[..cols], &mut q, &mut s);
+            f(&q, &s)
+        }
+    })
 }
 
 #[inline]
@@ -492,29 +523,36 @@ fn with_quantized_batch<R>(
     let padded = blocks * Q_BLOCK;
     let total_q = seq_len * padded;
     let total_s = seq_len * blocks;
-    if total_q <= STACK_BATCH_Q8_ELEMS {
-        let mut q = [0i8; STACK_BATCH_Q8_ELEMS];
-        let mut s = [0.0f32; STACK_BATCH_Q8_BLOCKS];
-        for t in 0..seq_len {
-            quantize_row_q8(
-                &x_seq[t * cols..(t + 1) * cols],
-                &mut q[t * padded..(t + 1) * padded],
-                &mut s[t * blocks..(t + 1) * blocks],
-            );
+    Q8_SCRATCH.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            let (ref mut q, ref mut s) = *guard;
+            if q.len() < total_q {
+                q.resize(total_q, 0i8);
+            }
+            if s.len() < total_s {
+                s.resize(total_s, 0.0f32);
+            }
+            for t in 0..seq_len {
+                quantize_row_q8(
+                    &x_seq[t * cols..(t + 1) * cols],
+                    &mut q[t * padded..(t + 1) * padded],
+                    &mut s[t * blocks..(t + 1) * blocks],
+                );
+            }
+            f(&q[..total_q], &s[..total_s])
+        } else {
+            let mut q = vec![0i8; total_q];
+            let mut s = vec![0.0f32; total_s];
+            for t in 0..seq_len {
+                quantize_row_q8(
+                    &x_seq[t * cols..(t + 1) * cols],
+                    &mut q[t * padded..(t + 1) * padded],
+                    &mut s[t * blocks..(t + 1) * blocks],
+                );
+            }
+            f(&q, &s)
         }
-        f(&q[..total_q], &s[..total_s])
-    } else {
-        let mut q = vec![0i8; total_q];
-        let mut s = vec![0.0f32; total_s];
-        for t in 0..seq_len {
-            quantize_row_q8(
-                &x_seq[t * cols..(t + 1) * cols],
-                &mut q[t * padded..(t + 1) * padded],
-                &mut s[t * blocks..(t + 1) * blocks],
-            );
-        }
-        f(&q, &s)
-    }
+    })
 }
 
 // ---------- Integer AVX2+FMA Q8_0 x Q8_0 kernels ----------
@@ -1555,15 +1593,33 @@ impl WeightMatrix {
                 let mut scales = Vec::with_capacity(rows * blocks_per_row);
                 for row in src.chunks_exact(cols) {
                     for blk in row.chunks(Q_BLOCK) {
-                        let max_abs = blk.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
-                        let scale = if max_abs > 0.0 { max_abs / 127.0 } else { 0.0 };
-                        let inv = if max_abs > 0.0 { 127.0 / max_abs } else { 0.0 };
-                        scales.push(scale);
+                        let mut max_abs = 0.0f32;
+                        let mut has_non_finite = false;
                         for &v in blk {
-                            data.push((v * inv).round().clamp(-127.0, 127.0) as i8);
+                            if !v.is_finite() {
+                                has_non_finite = true;
+                            } else {
+                                let a = v.abs();
+                                if a > max_abs {
+                                    max_abs = a;
+                                }
+                            }
                         }
-                        if blk.len() < Q_BLOCK {
-                            data.resize(data.len() + (Q_BLOCK - blk.len()), 0i8);
+                        if has_non_finite {
+                            scales.push(f32::NAN);
+                            data.resize(data.len() + Q_BLOCK, 0i8);
+                        } else if max_abs > Q8_MIN_SCALE_ABS {
+                            scales.push(max_abs / 127.0);
+                            let inv = 127.0 / max_abs;
+                            for &v in blk {
+                                data.push((v * inv).round_ties_even().clamp(-127.0, 127.0) as i8);
+                            }
+                            if blk.len() < Q_BLOCK {
+                                data.resize(data.len() + (Q_BLOCK - blk.len()), 0i8);
+                            }
+                        } else {
+                            scales.push(0.0);
+                            data.resize(data.len() + Q_BLOCK, 0i8);
                         }
                     }
                 }
@@ -1585,32 +1641,43 @@ impl WeightMatrix {
                     for blk in row.chunks(Q_BLOCK) {
                         let mut max_abs = 0.0f32;
                         let mut max_signed = 0.0f32;
+                        let mut has_non_finite = false;
                         for &v in blk {
-                            let a = v.abs();
-                            if a > max_abs {
-                                max_abs = a;
-                                max_signed = v;
+                            if !v.is_finite() {
+                                has_non_finite = true;
+                            } else {
+                                let a = v.abs();
+                                if a > max_abs {
+                                    max_abs = a;
+                                    max_signed = v;
+                                }
                             }
                         }
-                        let scale = if max_abs > 0.0 {
-                            max_signed / -8.0
+                        if has_non_finite {
+                            scales.push(f32::NAN);
+                            data.resize(data.len() + Q4_BYTES_PER_BLOCK, 0x88u8);
+                        } else if max_abs > Q8_MIN_SCALE_ABS {
+                            let scale = max_signed / -8.0;
+                            let inv = 1.0 / scale;
+                            scales.push(scale);
+                            for j in 0..Q4_BYTES_PER_BLOCK {
+                                let lo = if j < blk.len() {
+                                    ((blk[j] * inv).round_ties_even().clamp(-8.0, 7.0) as i8 + 8)
+                                        as u8
+                                } else {
+                                    8u8
+                                };
+                                let hi = if j + 16 < blk.len() {
+                                    ((blk[j + 16] * inv).round_ties_even().clamp(-8.0, 7.0) as i8
+                                        + 8) as u8
+                                } else {
+                                    8u8
+                                };
+                                data.push((lo & 0x0F) | ((hi & 0x0F) << 4));
+                            }
                         } else {
-                            0.0
-                        };
-                        let inv = if scale != 0.0 { 1.0 / scale } else { 0.0 };
-                        scales.push(scale);
-                        for j in 0..Q4_BYTES_PER_BLOCK {
-                            let lo = if j < blk.len() {
-                                ((blk[j] * inv).round().clamp(-8.0, 7.0) as i8 + 8) as u8
-                            } else {
-                                8u8
-                            };
-                            let hi = if j + 16 < blk.len() {
-                                ((blk[j + 16] * inv).round().clamp(-8.0, 7.0) as i8 + 8) as u8
-                            } else {
-                                8u8
-                            };
-                            data.push((lo & 0x0F) | ((hi & 0x0F) << 4));
+                            scales.push(0.0);
+                            data.resize(data.len() + Q4_BYTES_PER_BLOCK, 0x88u8);
                         }
                     }
                 }
@@ -1830,7 +1897,9 @@ impl WeightMatrix {
         let rows = self.rows();
         let cols = self.cols();
         let req_x = seq_len.checked_mul(cols).expect("matmul_batch x overflow");
-        let req_out = seq_len.checked_mul(rows).expect("matmul_batch out overflow");
+        let req_out = seq_len
+            .checked_mul(rows)
+            .expect("matmul_batch out overflow");
         assert!(
             x_seq.len() >= req_x && out_seq.len() >= req_out,
             "WeightMatrix::matmul_batch buffer too small (x={} < {}, out={} < {})",

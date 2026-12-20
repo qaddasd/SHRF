@@ -5,6 +5,7 @@ import json
 import math
 import os
 import struct
+import warnings
 from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
@@ -33,6 +34,7 @@ from .decoder import (
     chunked_cross_entropy,
     omega_v2_defaults,
     omega_v3_defaults,
+    omega_v4_defaults,
     resolve_layer_types,
 )
 from .delta import SHRFDeltaConfig, SHRFDeltaLayer, SHRFDeltaState
@@ -78,11 +80,14 @@ class _StaticAttentionSlot:
         device: torch.device,
         *,
         kv_dtype: torch.dtype | None = None,
+        has_left_pad: bool = False,
     ):
         self.layer = layer
+        self.batch = batch
         self.window_size = layer.cfg.window_size
         self.groups = layer.cfg.num_heads // layer.cfg.num_kv_heads
         self.cap = (self.window_size if self.window_size is not None else kv_cap)
+        self.has_left_pad = bool(has_left_pad)
         buf_dtype = ref_state.k_cache.dtype if kv_dtype is None else kv_dtype
         with torch.inference_mode(False), torch.no_grad():
             self.pos = torch.zeros(batch, device=device, dtype=torch.long)
@@ -92,6 +97,8 @@ class _StaticAttentionSlot:
                 self.v_buf = None
                 self.k_indices = None
                 self.slot_pos = None
+                self.valid_mask_buf = None
+                self._ones_b1 = None
             else:
                 self.k_buf = torch.zeros(
                     (batch, layer.cfg.num_kv_heads, self.cap, layer.cfg.head_dim),
@@ -99,6 +106,16 @@ class _StaticAttentionSlot:
                     dtype=buf_dtype,
                 )
                 self.v_buf = torch.zeros_like(self.k_buf)
+                self.valid_mask_buf = (
+                    torch.ones((batch, self.cap), device=device, dtype=torch.bool)
+                    if self.has_left_pad
+                    else None
+                )
+                self._ones_b1 = (
+                    torch.ones((batch, 1), device=device, dtype=torch.bool)
+                    if self.has_left_pad
+                    else None
+                )
                 if self.window_size is None:
                     self.k_indices = torch.arange(self.cap, device=device, dtype=torch.long)
                     self.slot_pos = None
@@ -111,22 +128,32 @@ class _StaticAttentionSlot:
         self.write_pos.zero_()
         if self.slot_pos is not None:
             self.slot_pos.fill_(-1)
+        if self.valid_mask_buf is not None:
+            self.valid_mask_buf.fill_(True)
         if self.k_buf is not None:
             self.k_buf.zero_()
             self.v_buf.zero_()
 
     def load_from_state(self, state: AttentionState) -> None:
-        total_past = int(state.count[0].item())
-        self.pos.copy_(state.count)
-        self.write_pos.fill_(total_past)
-        if self.window_size == 1:
-            return
         past_len = state.k_cache.shape[2]
+        self.pos.copy_(state.count)
+        if self.window_size == 1:
+            self.write_pos.fill_(int(state.count.max().item()) if state.count.numel() > 0 else 0)
+            return
+        if self.valid_mask_buf is not None:
+            self.valid_mask_buf.fill_(True)
         if self.window_size is None:
+            self.write_pos.fill_(past_len)
             if past_len > 0:
                 self.k_buf[:, :, :past_len].copy_(state.k_cache.to(self.k_buf.dtype))
                 self.v_buf[:, :, :past_len].copy_(state.v_cache.to(self.v_buf.dtype))
+                if self.valid_mask_buf is not None:
+                    kept_start = (past_len - state.count.clamp(max=past_len)).unsqueeze(1)
+                    past_idx = torch.arange(past_len, device=self.pos.device, dtype=torch.long).unsqueeze(0)
+                    self.valid_mask_buf[:, :past_len].copy_(past_idx >= kept_start)
         else:
+            total_past = max(past_len, int(state.count.max().item()) if state.count.numel() > 0 else 0)
+            self.write_pos.fill_(total_past)
             self.slot_pos.fill_(-1)
             if past_len > 0:
                 w = self.window_size
@@ -136,11 +163,16 @@ class _StaticAttentionSlot:
                 self.k_buf.index_copy_(2, ring_idx, state.k_cache.to(self.k_buf.dtype))
                 self.v_buf.index_copy_(2, ring_idx, state.v_cache.to(self.v_buf.dtype))
                 self.slot_pos.index_copy_(0, ring_idx, abs_pos)
+                if self.valid_mask_buf is not None:
+                    kept_start = (past_len - state.count.clamp(max=past_len)).unsqueeze(1)
+                    past_idx = torch.arange(past_len, device=self.pos.device, dtype=torch.long).unsqueeze(0)
+                    self.valid_mask_buf.index_copy_(1, ring_idx, past_idx >= kept_start)
 
     def export_to_state(self, state: AttentionState) -> None:
-        total_now = int(self.pos[0].item())
+        total_now = int(self.write_pos.item())
         state.count = self.pos.clone()
-        state._uniform_pos = total_now
+        state._has_left_pad = bool(self.has_left_pad)
+        state._uniform_pos = None if self.has_left_pad else int(self.pos[0].item())
         state._k_buf = None
         state._v_buf = None
         if self.window_size == 1:
@@ -176,18 +208,50 @@ class _StaticAttentionSlot:
                 write_idx = self.write_pos
                 self.k_buf.index_copy_(2, write_idx, k.to(self.k_buf.dtype))
                 self.v_buf.index_copy_(2, write_idx, v.to(self.v_buf.dtype))
-                mask = (self.k_indices <= write_idx).view(1, 1, 1, self.cap)
             else:
                 write_idx = self.write_pos.remainder(self.window_size)
                 self.k_buf.index_copy_(2, write_idx, k.to(self.k_buf.dtype))
                 self.v_buf.index_copy_(2, write_idx, v.to(self.v_buf.dtype))
                 self.slot_pos.index_copy_(0, write_idx, self.write_pos)
-                mask = ((self.slot_pos >= 0) & ((self.write_pos - self.slot_pos) < self.window_size)).view(
-                    1, 1, 1, self.cap
+                if self.valid_mask_buf is not None:
+                    self.valid_mask_buf.index_copy_(1, write_idx, self._ones_b1)
+            use_flash_decode = False
+            try:
+                from ._cuda_ops import (
+                    cuda_static_kv_decode,
+                    is_cuda_static_kv_decode_available,
                 )
-            k_all = self.k_buf if self.k_buf.dtype == k.dtype else self.k_buf.to(k.dtype)
-            v_all = self.v_buf if self.v_buf.dtype == v.dtype else self.v_buf.to(v.dtype)
-            attn = layer._sdpa(q, k_all, v_all, self.groups, attn_mask=mask, is_causal=False)
+
+                use_flash_decode = bool(
+                    q.is_cuda
+                    and q.shape[-1] <= 256
+                    and is_cuda_static_kv_decode_available()
+                    and q.dtype in (torch.float32, torch.float16, torch.bfloat16, torch.float64)
+                )
+            except ImportError:
+                use_flash_decode = False
+            if use_flash_decode:
+                attn = cuda_static_kv_decode(
+                    q,
+                    self.k_buf,
+                    self.v_buf,
+                    self.write_pos,
+                    window_size=0 if self.window_size is None else int(self.window_size),
+                    slot_pos=self.slot_pos,
+                    valid_mask_buf=self.valid_mask_buf,
+                )
+            else:
+                if self.window_size is None:
+                    base_mask = self.k_indices <= write_idx
+                else:
+                    base_mask = (self.slot_pos >= 0) & ((self.write_pos - self.slot_pos) < self.window_size)
+                if self.valid_mask_buf is not None:
+                    mask = (base_mask.unsqueeze(0) & self.valid_mask_buf).view(self.batch, 1, 1, self.cap)
+                else:
+                    mask = base_mask.view(1, 1, 1, self.cap)
+                k_all = self.k_buf if self.k_buf.dtype == k.dtype else self.k_buf.to(k.dtype)
+                v_all = self.v_buf if self.v_buf.dtype == v.dtype else self.v_buf.to(v.dtype)
+                attn = layer._sdpa(q, k_all, v_all, self.groups, attn_mask=mask, is_causal=False)
         if layer.gate_proj is not None:
             attn = attn * layer.gate_proj(normalized).sigmoid().transpose(1, 2).unsqueeze(-1)
         out = layer.o_proj(attn.transpose(1, 2).flatten(-2))
@@ -337,11 +401,14 @@ class _CUDAGraphDecodeRunner:
         kv_cap: int,
         rope_cap: int,
         device: torch.device,
+        *,
+        has_left_pad: bool = False,
     ):
         self.decoder = decoder
         self.device = device
         self.kv_cap = kv_cap
         self.rope_cap = rope_cap
+        self.has_left_pad = bool(has_left_pad)
         self.has_attention = any(isinstance(b.mem, AttentionLayer) for b in decoder.blocks)
 
         amp_enabled = torch.is_autocast_enabled("cuda")
@@ -364,7 +431,15 @@ class _CUDAGraphDecodeRunner:
                     else mem_st.k_cache.dtype
                 )
                 self.slots.append(
-                    _StaticAttentionSlot(block.mem, mem_st, batch, kv_cap, device, kv_dtype=slot_kv_dtype)
+                    _StaticAttentionSlot(
+                        block.mem,
+                        mem_st,
+                        batch,
+                        kv_cap,
+                        device,
+                        kv_dtype=slot_kv_dtype,
+                        has_left_pad=self.has_left_pad,
+                    )
                 )
                 if isinstance(st, tuple):
                     with torch.inference_mode(False), torch.no_grad():
@@ -680,19 +755,28 @@ class SHRFUniversalConfig:
             bias=self.attention_bias,
             norm_eps=self.rms_norm_eps,
         )
-        local_cfg = LocalConfig(
-            d_model=self.hidden_size,
-            lags=self.local_lags,
-            rank=self.local_rank,
-            include_current=self.conv_include_current,
+        local_cfg = (
+            LocalConfig(
+                d_model=self.hidden_size,
+                lags=self.local_lags,
+                rank=self.local_rank,
+                include_current=self.conv_include_current,
+            )
+            if self.local_lags > 0
+            else None
         )
         lt_lower = self.layer_types.lower() if isinstance(self.layer_types, str) else ""
         is_v2_preset = lt_lower in ("omega_v2", "foundation", "universal")
         is_v3_preset = lt_lower in ("omega_v3", "hybrid_v3")
+        is_v4_preset = lt_lower in ("omega_v4", "hybrid_v4")
         preset_defaults = (
-            omega_v3_defaults(self.hidden_size)
-            if is_v3_preset
-            else (omega_v2_defaults(self.hidden_size) if is_v2_preset else {})
+            omega_v4_defaults(self.hidden_size)
+            if is_v4_preset
+            else (
+                omega_v3_defaults(self.hidden_size)
+                if is_v3_preset
+                else (omega_v2_defaults(self.hidden_size) if is_v2_preset else {})
+            )
         )
         merged_delta_dict = {
             **preset_defaults,
@@ -739,7 +823,7 @@ class SHRFUniversalConfig:
                 episodic_revisions=self.episodic_revisions,
                 layer_types=(
                     self.layer_types
-                    if (is_v2_preset or is_v3_preset)
+                    if (is_v2_preset or is_v3_preset or is_v4_preset)
                     else layers_resolved
                 ),
                 tie_word_embeddings=self.tie_word_embeddings,
@@ -842,6 +926,13 @@ class SHRFForCausalLM(nn.Module):
     ) -> CausalLMOutput:
         valid_mask = None if attention_mask is None else attention_mask.bool()
         reset_kwargs = {"reset_mask": reset_mask} if reset_mask is not None else {}
+        if (
+            past_key_values is None
+            and use_cache
+            and not checkpoint_blocks
+            and (self.model.episodic_bridge is not None or self.model.episodic_capacity is not None)
+        ):
+            past_key_values = self.model.new_cache(input_ids.shape[0])
         if labels is not None and logits_to_keep is None:
             # Memory-efficient path for huge vocabularies: skip full [B, T, V] materialization unless requested.
             hidden, next_states, aux = self.model(
@@ -935,11 +1026,16 @@ class SHRFForCausalLM(nn.Module):
         valid_mask: Tensor | None,
         fast: bool,
         use_cuda_graph: bool | None,
+        *,
+        has_right_pad: bool = False,
     ) -> bool:
         if use_cuda_graph is False:
             return False
-        if not fast or valid_mask is not None:
+        if not fast:
             return False
+        if valid_mask is not None:
+            if has_right_pad or not bool(valid_mask.any(dim=1).all().item()):
+                return False
         if not input_ids.is_cuda or not torch.cuda.is_available():
             return False
         if torch.cuda.is_current_stream_capturing():
@@ -975,6 +1071,8 @@ class SHRFForCausalLM(nn.Module):
         prompt_len: int,
         max_new_tokens: int,
         device: torch.device,
+        *,
+        has_left_pad: bool = False,
     ) -> _CUDAGraphDecodeRunner:
         device = self.model.embed.weight.device
         total_seq = prompt_len + max_new_tokens
@@ -982,7 +1080,8 @@ class SHRFForCausalLM(nn.Module):
             isinstance(b.mem, AttentionLayer) and b.mem.cfg.window_size is None
             for b in self.model.blocks
         )
-        kv_cap = (1 << max(7, (total_seq - 1).bit_length())) if has_full_gqa else 0
+        # Tight 256-token bucketing (vs power-of-2 doubling) saves up to 50% KV VRAM at long context.
+        kv_cap = (((max(128, total_seq) + 255) // 256) * 256) if has_full_gqa else 0
         rope_cap = max(self.config.max_position_embeddings, total_seq + 16)
         amp_key = (torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda"))
         stamp = None if self.training else self._model_param_stamp()
@@ -990,20 +1089,24 @@ class SHRFForCausalLM(nn.Module):
         if stamp is None:
             self._cuda_graph_cache.clear()
             self._cuda_graph_param_stamp = None
-            return _CUDAGraphDecodeRunner(self.model, cache, batch, kv_cap, rope_cap, device)
+            return _CUDAGraphDecodeRunner(
+                self.model, cache, batch, kv_cap, rope_cap, device, has_left_pad=has_left_pad,
+            )
 
         if stamp != self._cuda_graph_param_stamp:
             self._cuda_graph_cache.clear()
             self._cuda_graph_param_stamp = stamp
 
-        cache_key = (batch, device, self.model.embed.weight.dtype, kv_cap, amp_key)
+        cache_key = (batch, device, self.model.embed.weight.dtype, kv_cap, amp_key, bool(has_left_pad))
         runner = self._cuda_graph_cache.get(cache_key)
         if runner is not None and runner.rope_cap >= total_seq:
             return runner
 
         if len(self._cuda_graph_cache) >= 4:
             self._cuda_graph_cache.clear()
-        runner = _CUDAGraphDecodeRunner(self.model, cache, batch, kv_cap, rope_cap, device)
+        runner = _CUDAGraphDecodeRunner(
+            self.model, cache, batch, kv_cap, rope_cap, device, has_left_pad=has_left_pad,
+        )
         self._cuda_graph_cache[cache_key] = runner
         return runner
 
@@ -1021,7 +1124,8 @@ class SHRFForCausalLM(nn.Module):
         eos_token_id: int | Sequence[int] | None = None,
         fast: bool = True,
         use_cuda_graph: bool | None = None,
-    ) -> Tensor:
+        return_cache: bool = False,
+    ) -> Tensor | tuple[Tensor, RecurrentCache]:
         if max_new_tokens < 1:
             raise ValueError("max_new_tokens must be positive")
         if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1):
@@ -1052,8 +1156,21 @@ class SHRFForCausalLM(nn.Module):
         valid_mask = None if attention_mask is None else attention_mask.bool()
         if valid_mask is not None and bool(valid_mask.all()):
             valid_mask = None
+        has_right_pad = False
+        if valid_mask is not None and valid_mask.shape[1] > 1:
+            has_right_pad = bool((valid_mask[:, :-1] & ~valid_mask[:, 1:]).any().item())
+            if has_right_pad:
+                warnings.warn(
+                    "Right-padded attention_mask passed to generate(); left-padding is recommended "
+                    "for autoregressive generation to avoid interior padding tokens.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        has_left_pad = valid_mask is not None and not has_right_pad
         self._last_generate_used_cuda_graph = False
-        can_graph = self._cuda_graph_eligible(input_ids, max_new_tokens, valid_mask, fast, use_cuda_graph)
+        can_graph = self._cuda_graph_eligible(
+            input_ids, max_new_tokens, valid_mask, fast, use_cuda_graph, has_right_pad=has_right_pad,
+        )
 
         with fast_mode(fast):
             logits, cache = self.model.prefill(input_ids, valid_mask=valid_mask)
@@ -1069,16 +1186,18 @@ class SHRFForCausalLM(nn.Module):
                 else int(self.config.pad_token_id)
             )
             eff_temp = max(float(temperature), 1e-5) if temperature > 0.0 else 0.0
-            # For greedy B==1 CUDA-Graph decode, check EOS once per 16 tokens over the written
-            # slice (zero extra per-step CUDA kernels, bit-exact slicing at the first EOS token).
-            batch_b1_eos = bool(batch == 1 and eos_set and can_graph and eff_temp == 0.0)
-            eos_t_b1 = (
+            # Batched EOS polling for both B==1 and B>1 under CUDA Graphs (zero per-step D2H syncs
+            # and zero eager fallback cliff on partial-batch EOS; disabled when return_cache=True
+            # so returned cache stops strictly at the exact EOS token).
+            batch_b1_eos = bool(batch == 1 and eos_set and can_graph and eff_temp == 0.0 and not return_cache)
+            batch_bn_eos = bool(batch > 1 and eos_set and can_graph and not return_cache)
+            eos_t = (
                 torch.tensor(sorted(eos_set), dtype=input_ids.dtype, device=input_ids.device)
-                if batch_b1_eos
+                if (batch_b1_eos or batch_bn_eos)
                 else None
             )
-            b1_eos_interval = 16
-            b1_eos_checked = 0
+            eos_interval = 16
+            eos_checked = 0
 
             runner: _CUDAGraphDecodeRunner | None = None
             graph_active = False
@@ -1131,24 +1250,64 @@ class SHRFForCausalLM(nn.Module):
                     out[:, prompt_len + step_idx] = next_tok[:, 0]
                     written += 1
                     if batch_b1_eos:
-                        if (written - b1_eos_checked) >= b1_eos_interval or step_idx + 1 == max_new_tokens:
-                            assert eos_t_b1 is not None
-                            seg = out[0, prompt_len + b1_eos_checked : prompt_len + written]
-                            hit = (seg.unsqueeze(-1) == eos_t_b1).any()
+                        if (written - eos_checked) >= eos_interval or step_idx + 1 == max_new_tokens:
+                            assert eos_t is not None
+                            seg = out[0, prompt_len + eos_checked : prompt_len + written]
+                            hit = (seg.unsqueeze(-1) == eos_t).any()
                             if bool(hit.item()):
                                 gen_slice = seg.tolist()
                                 for pos_i, tid in enumerate(gen_slice):
                                     if tid in eos_set:
-                                        written = b1_eos_checked + pos_i + 1
+                                        written = eos_checked + pos_i + 1
                                         break
                                 break
-                            b1_eos_checked = written
+                            eos_checked = written
                     elif eos_set and int(next_tok.item()) in eos_set:
                         break
                     if step_idx + 1 < max_new_tokens:
                         if can_graph and runner is None:
                             runner = self._get_or_capture_cuda_graph_runner(
                                 cache, batch, prompt_len, max_new_tokens, input_ids.device,
+                                has_left_pad=has_left_pad,
+                            )
+                            runner.load_from_cache(cache)
+                            graph_active = True
+                            self._last_generate_used_cuda_graph = True
+                        if graph_active:
+                            logits = runner.replay(next_tok)
+                        else:
+                            logits, _, _ = self.model(next_tok, cache, return_last_logits=True)
+                elif batch_bn_eos:
+                    # Keep CUDA Graph active across partial-batch EOS with periodic GPU EOS polling;
+                    # per-row states are strictly independent, so post-EOS tokens are trimmed/padded cleanly.
+                    out[:, prompt_len + step_idx] = next_tok[:, 0]
+                    written += 1
+                    if (written - eos_checked) >= eos_interval or step_idx + 1 == max_new_tokens:
+                        assert eos_t is not None
+                        seg = out[:, prompt_len + eos_checked : prompt_len + written]
+                        hit_seg = (seg.unsqueeze(-1) == eos_t).any(dim=-1)
+                        finished = finished | hit_seg.any(dim=-1)
+                        all_done = bool(finished.all().item())
+                        eos_checked = written
+                        if all_done or step_idx + 1 == max_new_tokens:
+                            gen_all = out[:, prompt_len : prompt_len + written]
+                            hit_all = (gen_all.unsqueeze(-1) == eos_t).any(dim=-1)
+                            row_has_eos = hit_all.any(dim=-1)
+                            if bool(row_has_eos.any().item()):
+                                first_eos = hit_all.to(torch.int64).argmax(dim=-1)
+                                if all_done:
+                                    written = int(first_eos.max().item()) + 1
+                                    gen_all = out[:, prompt_len : prompt_len + written]
+                                pos_grid = torch.arange(written, device=input_ids.device, dtype=torch.int64).unsqueeze(0)
+                                after_eos = row_has_eos.unsqueeze(1) & (pos_grid > first_eos.unsqueeze(1))
+                                gen_all.masked_fill_(after_eos, pad_id)
+                            if all_done:
+                                break
+                    if step_idx + 1 < max_new_tokens:
+                        if can_graph and runner is None:
+                            runner = self._get_or_capture_cuda_graph_runner(
+                                cache, batch, prompt_len, max_new_tokens, input_ids.device,
+                                has_left_pad=has_left_pad,
                             )
                             runner.load_from_cache(cache)
                             graph_active = True
@@ -1183,6 +1342,7 @@ class SHRFForCausalLM(nn.Module):
                             if can_graph and runner is None:
                                 runner = self._get_or_capture_cuda_graph_runner(
                                     cache, batch, prompt_len, max_new_tokens, input_ids.device,
+                                    has_left_pad=has_left_pad,
                                 )
                                 runner.load_from_cache(cache)
                                 graph_active = True
@@ -1191,6 +1351,10 @@ class SHRFForCausalLM(nn.Module):
                                 logits = runner.replay(next_tok)
                             else:
                                 logits, _, _ = self.model(next_tok, cache, return_last_logits=True)
+            if return_cache:
+                if graph_active and runner is not None:
+                    runner.export_to_cache(cache)
+                return out[:, : prompt_len + written], cache
         return out[:, : prompt_len + written]
 
     def save_pretrained(self, save_directory: str | Path, *, use_safetensors: bool = True) -> Path:
@@ -1237,7 +1401,7 @@ class SHRFForCausalLM(nn.Module):
     ) -> SHRFForCausalLM:
         directory = Path(model_directory)
         config = SHRFUniversalConfig.from_pretrained(directory)
-        state = _load_state_dict(directory, map_location=map_location)
+        state = _normalize_decoder_state_dict(_load_state_dict(directory, map_location=map_location))
         embed_w = state.get("embed.weight")
         inferred_dtype = dtype
         if inferred_dtype is None and isinstance(embed_w, Tensor) and embed_w.is_floating_point():
@@ -1261,6 +1425,15 @@ class SHRFForCausalLM(nn.Module):
             if isinstance(mod, RotaryEmbedding):
                 mod.reset_inv_freq(device=target_device)
         return instance
+
+
+def _normalize_decoder_state_dict(state: dict[str, Tensor]) -> dict[str, Tensor]:
+    """Accept both flat decoder keys (``embed.weight``) and HF-prefixed keys (``model.embed.weight``)."""
+    if "embed.weight" in state:
+        return state
+    if "model.embed.weight" in state or any(k.startswith("model.blocks.") for k in state):
+        return {(k[6:] if k.startswith("model.") else k): v for k, v in state.items()}
+    return state
 
 
 def _detach_unaliased_cpu_state(state: dict[str, Tensor]) -> dict[str, Tensor]:
@@ -1315,30 +1488,39 @@ def save_safetensors_file(tensors: dict[str, Tensor], path: str | Path, metadata
         header: dict[str, Any] = {}
         if metadata:
             header["__metadata__"] = {str(k): str(v) for k, v in metadata.items()}
-        chunks: list[bytes] = []
+        ordered_tensors: list[Tensor] = []
         offset = 0
         for name, cpu_t in clean.items():
             if cpu_t.dtype not in _TORCH_TO_SAFETENSORS:
                 raise ValueError(f"Unsupported safetensors dtype {cpu_t.dtype} for {name!r}")
-            raw_bytes = cpu_t.reshape(-1).view(torch.uint8).numpy().tobytes()
-            end = offset + len(raw_bytes)
+            nbytes = int(cpu_t.numel()) * int(cpu_t.element_size())
+            end = offset + nbytes
             header[name] = {
                 "dtype": _TORCH_TO_SAFETENSORS[cpu_t.dtype],
                 "shape": list(cpu_t.shape),
                 "data_offsets": [offset, end],
             }
-            chunks.append(raw_bytes)
+            ordered_tensors.append(cpu_t)
             offset = end
 
         hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
         pad = (8 - (len(hdr_bytes) % 8)) % 8
         if pad:
             hdr_bytes += b" " * pad
+        chunk_bytes = 16 * 1024 * 1024
         with open(tmp_path, "wb") as handle:
             handle.write(struct.pack("<Q", len(hdr_bytes)))
             handle.write(hdr_bytes)
-            for chunk in chunks:
-                handle.write(chunk)
+            for cpu_t in ordered_tensors:
+                if cpu_t.numel() == 0:
+                    continue
+                flat_u8 = cpu_t.reshape(-1).view(torch.uint8).numpy()
+                mv = memoryview(flat_u8)
+                try:
+                    for pos in range(0, len(mv), chunk_bytes):
+                        handle.write(mv[pos : pos + chunk_bytes])
+                finally:
+                    mv.release()
         os.replace(tmp_path, out_path)
         return out_path
     except BaseException:

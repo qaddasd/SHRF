@@ -2,11 +2,6 @@
 import torch
 
 
-def sort_by_group_time(group, time):
-    order = time.argsort(stable=True)
-    return order[group[order].argsort(stable=True)]
-
-
 def _segmented_inclusive_scan(values_f64, group_sorted):
     """Exact segment-reset inclusive sum in FP64 using a 2-level blocked scan."""
     n = values_f64.shape[0]

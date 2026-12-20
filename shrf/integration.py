@@ -9,12 +9,17 @@ from torch import nn
 from torch.nn import functional as F
 
 from ._stream import (
+    apply_aux_free_step,
+    checkpoint_phase,
     compact_mask,
     gather_time,
+    is_aux_free_deferred,
     is_fast_mode,
     mask_spans,
     normalize_mask,
+    queue_aux_free_post_backward,
     stream_transaction,
+    sync_aux_free_load,
 )
 from .attention import AttentionConfig, AttentionLayer, LocalConfig, LocalLayer
 from .config import SHRFConfig
@@ -31,9 +36,20 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x):
-        if (is_fast_mode() or x.dtype == torch.float16) and hasattr(F, "rms_norm"):
+        if x.dtype == torch.float16 and hasattr(F, "rms_norm"):
             w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
             return F.rms_norm(x, self.weight.shape, w, self.eps)
+        if is_fast_mode() and hasattr(F, "rms_norm") and self.eps <= 1.0:
+            w = self.weight if self.weight.dtype == x.dtype else self.weight.to(x.dtype)
+            # Prevent x^2 overflow on extreme FP32/BF16 values (e.g. 1e22) without host sync:
+            # scale is identically 1.0 for all normal activations (|x| <= 1e15).
+            inv_lim = 1e-140 if x.dtype == torch.float64 else 1e-15
+            amax = x.detach().abs().amax(-1, keepdim=True)
+            if x.dtype == torch.bfloat16:
+                scale = (amax.float() * inv_lim).clamp_min(1.0).to(x.dtype)
+            else:
+                scale = (amax * inv_lim).clamp_min(1.0)
+            return F.rms_norm(x / scale, self.weight.shape, w, self.eps)
         norm_input = x.float() if x.dtype in (torch.float16, torch.bfloat16) else x
         floor = math.sqrt(self.eps)
         scale = norm_input.detach().abs().amax(-1, keepdim=True).clamp_min(floor)
@@ -53,6 +69,16 @@ _NO_DECAY_EXACT = frozenset((
     "short_conv.weight",
     "taps",
     "image_positions",
+    "embed.weight",
+    "lm_head.weight",
+    "s_alpha.weight",
+    "s_beta.weight",
+    "a_beta.weight",
+    "a_alpha.weight",
+    "routing.dirs",
+    "routing.theta",
+    "A_log",
+    "dt_bias",
 ))
 _NO_DECAY_SUFFIXES = (
     ".bias",
@@ -64,6 +90,16 @@ _NO_DECAY_SUFFIXES = (
     ".short_conv.weight",
     ".taps",
     ".image_positions",
+    ".embed.weight",
+    ".lm_head.weight",
+    ".s_alpha.weight",
+    ".s_beta.weight",
+    ".a_beta.weight",
+    ".a_alpha.weight",
+    ".routing.dirs",
+    ".routing.theta",
+    ".A_log",
+    ".dt_bias",
 )
 
 
@@ -79,7 +115,7 @@ def optimizer_param_groups(
     norm_params = {
         id(p)
         for m in module.modules()
-        if isinstance(m, (RMSNorm, nn.LayerNorm))
+        if isinstance(m, (RMSNorm, nn.LayerNorm, nn.Embedding))
         for p in m.parameters(recurse=False)
     }
     allowed_ids = None if allowed_params is None else {id(p) for p in allowed_params}
@@ -168,6 +204,30 @@ class SwiGLUMoE(nn.Module):
         self.shared_expert = SwiGLU(d, hidden) if shared_expert else None
         self.last_aux = 0.0
         self._expert_cache: tuple[tuple, torch.Tensor, torch.Tensor] | None = None
+        self._pending_load_sum: torch.Tensor | None = None
+        self._pending_count_sum: torch.Tensor | None = None
+
+    def step_aux_free_balance(self) -> None:
+        """Flush deferred aux-loss-free load statistics into router_bias (DDP-synced, zero-centered)."""
+        if (
+            not self.aux_loss_free
+            or self.router_bias is None
+            or self.aux_free_bias_lr <= 0.0
+            or self._pending_load_sum is None
+            or self._pending_count_sum is None
+        ):
+            self._pending_load_sum = None
+            self._pending_count_sum = None
+            return
+        with torch.no_grad():
+            load_sum, count_sum = sync_aux_free_load(self._pending_load_sum, self._pending_count_sum)
+            self._pending_load_sum = None
+            self._pending_count_sum = None
+            has_valid = (count_sum > 0).to(torch.float32)
+            load_e = load_sum / count_sum.clamp_min(1.0)
+            target_load = 1.0 / self.num_experts
+            delta = torch.sign(target_load - load_e) * (self.aux_free_bias_lr * has_valid)
+            apply_aux_free_step(self.router_bias, delta, zero_center=True)
 
     def _get_stacked_experts(self) -> tuple[torch.Tensor, torch.Tensor] | None:
         weights = [p for e in self.experts for p in (e.w1.weight, e.w3.weight, e.w2.weight)]
@@ -187,11 +247,13 @@ class SwiGLUMoE(nn.Module):
 
     def forward(self, x: torch.Tensor, *, valid_mask: torch.Tensor | None = None) -> torch.Tensor:
         flat = x.reshape(-1, x.shape[-1])
-        logits = self.router(flat).float()
+        logits = self.router(flat)
+        if logits.dtype in (torch.float16, torch.bfloat16):
+            logits = logits.float()
         probs = logits.softmax(dim=-1)
         if self.aux_loss_free and self.router_bias is not None:
             # DeepSeek-V3 aux-loss-free routing: bias adjusts top-k selection only, not gating weights top_w.
-            sel_scores = probs + self.router_bias.to(dtype=probs.dtype)
+            sel_scores = probs + self.router_bias.detach().to(dtype=probs.dtype)
             _, top_idx = sel_scores.topk(self.top_k, dim=-1)
             top_w = probs.gather(-1, top_idx)
         else:
@@ -205,28 +267,47 @@ class SwiGLUMoE(nn.Module):
 
         tracing = torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
         compiling = torch.compiler.is_compiling()
+        pending_post_bwd_delta: torch.Tensor | None = None
         if self.aux_loss_free:
             self.last_aux = x.new_zeros(())
             if (
                 self.training
+                and torch.is_grad_enabled()
                 and self.router_bias is not None
                 and self.aux_free_bias_lr > 0.0
                 and not tracing
                 and flat.shape[0] > 0
             ):
-                with torch.no_grad():
-                    one_hot = F.one_hot(top_idx, self.num_experts).to(torch.float32).mean(dim=1)
-                    if flat_valid is not None:
-                        w_tok_f = flat_valid.to(torch.float32).unsqueeze(-1)
-                        valid_sum = w_tok_f.sum()
-                        has_valid = (valid_sum > 0).to(torch.float32)
-                        load_e = (one_hot * w_tok_f).sum(dim=0) / valid_sum.clamp_min(1.0)
-                    else:
-                        has_valid = 1.0
-                        load_e = one_hot.mean(dim=0)
-                    target_load = 1.0 / self.num_experts
-                    delta = torch.sign(target_load - load_e) * (self.aux_free_bias_lr * has_valid)
-                    self.router_bias.add_(delta.to(self.router_bias.dtype))
+                phase = checkpoint_phase()
+                if phase != "recompute":
+                    with torch.no_grad():
+                        one_hot = F.one_hot(top_idx, self.num_experts).to(torch.float32).mean(dim=1)
+                        if flat_valid is not None:
+                            w_tok_f = flat_valid.to(torch.float32).unsqueeze(-1)
+                            load_sum = (one_hot * w_tok_f).sum(dim=0)
+                            count_sum = w_tok_f.sum()
+                        else:
+                            load_sum = one_hot.sum(dim=0)
+                            count_sum = torch.tensor(
+                                float(flat.shape[0]), device=flat.device, dtype=torch.float32,
+                            )
+                        if is_aux_free_deferred():
+                            if self._pending_load_sum is None:
+                                self._pending_load_sum = load_sum.clone()
+                                self._pending_count_sum = count_sum.clone()
+                            else:
+                                self._pending_load_sum = self._pending_load_sum + load_sum
+                                self._pending_count_sum = self._pending_count_sum + count_sum
+                        else:
+                            load_sync, count_sync = sync_aux_free_load(load_sum, count_sum)
+                            has_valid = (count_sync > 0).to(torch.float32)
+                            load_e = load_sync / count_sync.clamp_min(1.0)
+                            target_load = 1.0 / self.num_experts
+                            delta = torch.sign(target_load - load_e) * (self.aux_free_bias_lr * has_valid)
+                            if phase == "forward":
+                                pending_post_bwd_delta = delta
+                            else:
+                                apply_aux_free_step(self.router_bias, delta, zero_center=True)
         elif self.aux_weight != 0.0 and not tracing and flat.shape[0] > 0:
             # Load-balancing loss: N * sum_e(f_e * P_e), excluding padding tokens when valid_mask is given.
             one_hot = F.one_hot(top_idx, self.num_experts).to(probs.dtype).mean(dim=1)
@@ -333,6 +414,12 @@ class SwiGLUMoE(nn.Module):
             if valid_mask is not None:
                 shared_out = shared_out.masked_fill(~valid_mask.reshape(x.shape[:-1]).unsqueeze(-1), 0)
             routed = routed + shared_out
+        if pending_post_bwd_delta is not None and self.router_bias is not None:
+            rb = self.router_bias
+            d_commit = pending_post_bwd_delta
+            queue_aux_free_post_backward(
+                routed, lambda: apply_aux_free_step(rb, d_commit, zero_center=True),
+            )
         return routed
 
 
@@ -349,16 +436,20 @@ class CausalLocalMixer(nn.Module):
 
     def forward(self, x, state=None, *, valid_mask=None, reset_mask=None):
         fast = is_fast_mode()
-        raw = self.reduce(x)
+        if _use_fp32_amp_gemm_tensor(x, self.reduce.weight):
+            with torch.autocast(device_type="cuda", enabled=False):
+                raw = self.reduce(x.float())
+        else:
+            raw = self.reduce(x)
         if reset_mask is not None:
             if reset_mask.shape != x.shape[:2]:
                 raise ValueError("Expected reset_mask with shape [batch, time]")
             reset_mask = normalize_mask(reset_mask, x.shape[:2], x.device)
         if (
-            x.shape[1] == 1
+            not torch.jit.is_tracing()
+            and x.shape[1] == 1
             and valid_mask is None
             and reset_mask is None
-            and not torch.jit.is_tracing()
             and not (torch.is_grad_enabled() or x.requires_grad)
         ):
             if state is None:
@@ -388,7 +479,7 @@ class CausalLocalMixer(nn.Module):
               or state.shape != (x.shape[0], self.lags, raw.shape[-1])
               or state.device != x.device or not state.is_floating_point()):
             raise ValueError("Invalid local mixer history state")
-        if x.shape[1] == 0:
+        if not torch.jit.is_tracing() and x.shape[1] == 0:
             return self.expand(raw), state.clone()
         columns = []
         taps = self.taps.to(raw.dtype)
@@ -430,7 +521,11 @@ class CausalLocalMixer(nn.Module):
                 mixed = torch.zeros_like(current)
             columns.append(mixed)
         merged = torch.cat(columns, dim=1) if len(columns) > 1 else columns[0]
-        output = self.expand(merged)
+        if _use_fp32_amp_gemm_tensor(merged, self.expand.weight):
+            with torch.autocast(device_type="cuda", enabled=False):
+                output = self.expand(merged.float())
+        else:
+            output = self.expand(merged)
         if not fast and not bool(torch.isfinite(output).all() & torch.isfinite(state).all()):
             raise ValueError("Local mixer produced non-finite output or history")
         if order is not None:
@@ -451,7 +546,9 @@ class LlamaSHRFBlock(nn.Module):
                  mlp_hidden: int | None = None, *, local_lags: int = 0, local_rank: int = 32,
                  memory_gate_bias: float | None = None, norm_eps: float = 1e-6,
                  sandwich_norm: bool = False, num_experts: int = 1,
-                 num_experts_per_tok: int = 2, moe_aux_weight: float = 0.01):
+                 num_experts_per_tok: int = 2, moe_aux_weight: float = 0.01,
+                 moe_aux_loss_free: bool = False, moe_aux_free_bias_lr: float = 0.001,
+                 moe_shared_expert: bool = False):
         super().__init__()
         if cfg.d_model != d:
             raise ValueError("Decoder width must equal the SHRF projection input width")
@@ -471,7 +568,16 @@ class LlamaSHRFBlock(nn.Module):
         self.ln2 = RMSNorm(d, eps=norm_eps)
         hidden = mlp_hidden or int(2.7 * d)
         self.mlp = (
-            SwiGLUMoE(d, hidden, num_experts=num_experts, top_k=num_experts_per_tok, aux_weight=moe_aux_weight)
+            SwiGLUMoE(
+                d,
+                hidden,
+                num_experts=num_experts,
+                top_k=num_experts_per_tok,
+                aux_weight=moe_aux_weight,
+                aux_loss_free=moe_aux_loss_free,
+                aux_free_bias_lr=moe_aux_free_bias_lr,
+                shared_expert=moe_shared_expert,
+            )
             if num_experts > 1 else SwiGLU(d, hidden)
         )
         self.post_ln2 = RMSNorm(d, eps=norm_eps) if sandwich_norm else None

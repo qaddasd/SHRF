@@ -4,8 +4,6 @@ from __future__ import annotations
 import torch
 from torch import Tensor
 
-from ._stream import is_fast_mode
-
 
 class StatLayout:
     def __init__(self, r: int, q: int):
@@ -35,6 +33,34 @@ def contribution(k: Tensor, v: Tensor, lay: StatLayout) -> Tensor:
                       outer(k, v).flatten(-2), energy), dim=-1)
 
 
+class _SafeCholesky(torch.autograd.Function):
+    """Single-pass batched Cholesky with zero host sync and NaN-free fallback for failed rows."""
+
+    @staticmethod
+    def forward(ctx, system: Tensor) -> tuple[Tensor, Tensor]:
+        factor, info = torch.linalg.cholesky_ex(system, check_errors=False)
+        failed = (info != 0)[..., None, None]
+        eye = torch.eye(system.shape[-1], device=system.device, dtype=system.dtype)
+        safe_factor = torch.where(failed, eye, factor)
+        ctx.save_for_backward(safe_factor, failed)
+        return safe_factor, failed
+
+    @staticmethod
+    def backward(ctx, grad_factor: Tensor, _grad_failed: Tensor | None):
+        safe_factor, failed = ctx.saved_tensors
+        if grad_factor is None:
+            return None
+        g = grad_factor.masked_fill(failed, 0)
+        lt = safe_factor.transpose(-1, -2)
+        m = lt @ g
+        phi = torch.tril(m, diagonal=-1) + 0.5 * torch.diag_embed(m.diagonal(dim1=-2, dim2=-1))
+        # Solve L^T X = phi, then X L^{-1} = (L^{-T} X^T)^T using upper-triangular L^T.
+        s = torch.linalg.solve_triangular(lt, phi, upper=True)
+        s = torch.linalg.solve_triangular(lt, s.transpose(-1, -2), upper=True).transpose(-1, -2)
+        grad_system = 0.5 * (s + s.transpose(-1, -2))
+        return grad_system.masked_fill(failed, 0)
+
+
 def fit(n, a, b, gram, cross, energy, key, diagonal):
     """Fit row-weighted ridge with an unpenalized intercept."""
     dtype = key.dtype
@@ -46,16 +72,14 @@ def fit(n, a, b, gram, cross, energy, key, diagonal):
     centered_cross = cross - outer(a, mu_v)
     diagonal = diagonal.double()
     system = centered_gram + torch.diag_embed(diagonal)
-    factor, info = torch.linalg.cholesky_ex(system, check_errors=False)
-    failed = (info != 0)[..., None, None]
-    if is_fast_mode() and not torch.is_grad_enabled():
+    if torch.is_grad_enabled() and system.requires_grad:
+        factor, failed = _SafeCholesky.apply(system)
+        centered_cross = centered_cross.masked_fill(failed, 0)
+    else:
+        factor, info = torch.linalg.cholesky_ex(system, check_errors=False)
+        failed = (info != 0)[..., None, None]
         resized = torch.eye(system.shape[-1], device=system.device, dtype=system.dtype)
         factor = torch.where(failed, resized, factor)
-        centered_cross = centered_cross.masked_fill(failed, 0)
-    elif bool(failed.any()):
-        # Rebuild failed systems before backward so malformed factors never enter autograd.
-        resized = torch.eye(system.shape[-1], device=system.device, dtype=system.dtype)
-        factor = torch.linalg.cholesky_ex(torch.where(failed, resized, system)).L
         centered_cross = centered_cross.masked_fill(failed, 0)
     coef64 = torch.cholesky_solve(centered_cross, factor)
     pred = (mu_v + ((key.double() - mu_k).unsqueeze(-2) @ coef64).squeeze(-2)).to(dtype)

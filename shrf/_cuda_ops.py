@@ -106,17 +106,23 @@ __global__ void delta_step_fwd_kernel(
 
     float d_arr[MAX_R];
     float pred = 0.0f;
-    for (int i = 0; i < R; ++i) {
-        const float d = s0_ptr[static_cast<int64_t>(i) * Q_dim] * sa[i];
-        d_arr[i] = d;
-        pred = fmaf(sk[i], d, pred);
+    #pragma unroll
+    for (int i = 0; i < MAX_R; ++i) {
+        if (i < R) {
+            const float d = s0_ptr[static_cast<int64_t>(i) * Q_dim] * sa[i];
+            d_arr[i] = d;
+            pred = fmaf(sk[i], d, pred);
+        }
     }
     const float w = beta * (v_val - pred);
     float out = 0.0f;
-    for (int i = 0; i < R; ++i) {
-        const float ns = fmaf(sk[i], w, d_arr[i]);
-        sout_ptr[static_cast<int64_t>(i) * Q_dim] = ns;
-        out = fmaf(sq[i], ns, out);
+    #pragma unroll
+    for (int i = 0; i < MAX_R; ++i) {
+        if (i < R) {
+            const float ns = fmaf(sk[i], w, d_arr[i]);
+            sout_ptr[static_cast<int64_t>(i) * Q_dim] = ns;
+            out = fmaf(sq[i], ns, out);
+        }
     }
     Y[static_cast<int64_t>(bh) * Q_dim + j] = out;
 }
@@ -183,22 +189,26 @@ __global__ void delta_assoc_sparse_inplace_kernel(
 
     const float v_val = V[static_cast<int64_t>(ba) * Q_dim + j];
     if constexpr (MAX_R <= 64) {
-        float k_reg[MAX_R];
-        for (int i = 0; i < R; ++i) {
-            k_reg[i] = sk[i];
-        }
-
+        float s_reg[MAX_R];
         for (int m = 0; m < k_top; ++m) {
             const int slot = sw_idx[m];
             const float beta = sw_beta[m];
             float* m_ptr = base_mem + static_cast<int64_t>(slot) * mem_stride_h;
             float pred = 0.0f;
-            for (int i = 0; i < R; ++i) {
-                pred = fmaf(k_reg[i], m_ptr[static_cast<int64_t>(i) * Q_dim], pred);
+            #pragma unroll
+            for (int i = 0; i < MAX_R; ++i) {
+                if (i < R) {
+                    const float sv = m_ptr[static_cast<int64_t>(i) * Q_dim];
+                    s_reg[i] = sv;
+                    pred = fmaf(sk[i], sv, pred);
+                }
             }
             const float delta = beta * (v_val - pred);
-            for (int i = 0; i < R; ++i) {
-                m_ptr[static_cast<int64_t>(i) * Q_dim] = fmaf(k_reg[i], delta, m_ptr[static_cast<int64_t>(i) * Q_dim]);
+            #pragma unroll
+            for (int i = 0; i < MAX_R; ++i) {
+                if (i < R) {
+                    m_ptr[static_cast<int64_t>(i) * Q_dim] = fmaf(sk[i], delta, s_reg[i]);
+                }
             }
         }
     } else {
@@ -783,25 +793,25 @@ __global__ void wy_stage1_fwd_kernel(
         }
     }
 
-    // Solve T_inv = (I + diag(B) * KK)^{-1} in warp 0 (each lane owns independent column j!)
+    // Solve T_inv = (I + diag(B) * KK)^{-1} in FP64 in warp 0 (condition number O(C^2) ~ 1660 at beta=2).
     if ((T_inv_out != nullptr || T_inv_B_out != nullptr) && tx < C) {
         const int j = tx;
-        const float bj = sB[j];
-        float col[C];
+        const double bj = static_cast<double>(sB[j]);
+        double col[C];
         for (int i = 0; i < C; ++i) {
-            float val;
+            double val;
             if (j > i) {
-                val = 0.0f;
+                val = 0.0;
             } else if (j == i) {
-                val = 1.0f;
+                val = 1.0;
             } else {
-                const float bi = sB[i];
-                if (bi == 0.0f) {
-                    val = 0.0f;
+                const double bi = static_cast<double>(sB[i]);
+                if (bi == 0.0) {
+                    val = 0.0;
                 } else {
-                    float acc = 0.0f;
+                    double acc = 0.0;
                     for (int m_k = j; m_k < i; ++m_k) {
-                        acc = fmaf(-bi * sKK[i * C + m_k], col[m_k], acc);
+                        acc = fma(-bi * static_cast<double>(sKK[i * C + m_k]), col[m_k], acc);
                     }
                     val = acc;
                 }
@@ -809,10 +819,10 @@ __global__ void wy_stage1_fwd_kernel(
             col[i] = val;
             const int64_t out_off = static_cast<int64_t>(chunk_id) * C * C + i * C + j;
             if (T_inv_out != nullptr) {
-                T_inv_out[out_off] = val;
+                T_inv_out[out_off] = static_cast<float>(val);
             }
             if (T_inv_B_out != nullptr) {
-                T_inv_B_out[out_off] = val * bj;
+                T_inv_B_out[out_off] = static_cast<float>(val * bj);
             }
         }
     }
@@ -835,11 +845,11 @@ __global__ void wy_solve_tinv_broadcast_kernel(
     const int clen = max(0, min(C, T - t_base));
     const int col = threadIdx.x;  // 0..31
 
-    const float b_col = (col < clen)
+    const float b_col_f = (col < clen)
         ? W_beta[(static_cast<int64_t>(ba) * J + j_slot) * T + t_base + col]
         : 0.0f;
 
-    const unsigned active_mask = __ballot_sync(0xffffffffu, b_col != 0.0f);
+    const unsigned active_mask = __ballot_sync(0xffffffffu, b_col_f != 0.0f);
     const int64_t base_out = static_cast<int64_t>(blk) * C * C;
 
     if (active_mask == 0u) {
@@ -854,38 +864,39 @@ __global__ void wy_solve_tinv_broadcast_kernel(
 
     __shared__ float sB[C];
     __shared__ float sKK[C * C];
-    sB[col] = b_col;
+    sB[col] = b_col_f;
     const float* kk = KK_a + static_cast<int64_t>(ba_m) * C * C;
     for (int i = 0; i < C; ++i) {
         sKK[i * C + col] = kk[i * C + col];
     }
     __syncwarp(0xffffffffu);
 
-    float tcol[C];
+    const double b_col = static_cast<double>(b_col_f);
+    double tcol[C];
     for (int i = 0; i < C; ++i) {
-        float val;
+        double val;
         if (col > i) {
-            val = 0.0f;
+            val = 0.0;
         } else if (col == i) {
-            val = 1.0f;
+            val = 1.0;
         } else {
-            const float bi = sB[i];
-            if (bi == 0.0f) {
-                val = 0.0f;
+            const double bi = static_cast<double>(sB[i]);
+            if (bi == 0.0) {
+                val = 0.0;
             } else {
-                float acc = 0.0f;
+                double acc = 0.0;
                 const float* kk_row = sKK + i * C;
                 for (int k_m = col; k_m < i; ++k_m) {
-                    acc = fmaf(-bi * kk_row[k_m], tcol[k_m], acc);
+                    acc = fma(-bi * static_cast<double>(kk_row[k_m]), tcol[k_m], acc);
                 }
                 val = acc;
             }
         }
         tcol[i] = val;
         if (T_inv_out != nullptr) {
-            T_inv_out[base_out + i * C + col] = val;
+            T_inv_out[base_out + i * C + col] = static_cast<float>(val);
         }
-        T_inv_B_out[base_out + i * C + col] = val * b_col;
+        T_inv_B_out[base_out + i * C + col] = static_cast<float>(val * b_col);
     }
 }
 
@@ -904,124 +915,129 @@ __global__ void wy_stage1_bwd_kernel(
     float* __restrict__ dA,             // [BH, T, R]
     int T, int R, int t0, int M
 ) {
+    // Packed 12 KiB shared memory (down from 40 KiB -> 4-5x higher SM CTA occupancy):
+    // sMat[i*32+j] holds dQK[i,j] for i >= j, and sMat[j*32+i] holds dKK[i,j] for i > j.
+    // Grid: (BM, (R + 31) / 32), Block: 32 (1 warp, 1 feature r per lane).
     constexpr int C = 32;
     const int chunk_id = blockIdx.x;
+    const int r0 = blockIdx.y * 32;
     const int bh = chunk_id / M;
     const int m = chunk_id - bh * M;
     const int t_base = t0 + m * C;
     const int clen = max(0, min(C, T - t_base));
-    const int tx = threadIdx.x;  // 0..63
-
-    __shared__ float sdKK[C * C];
-    __shared__ float sdQK[C * C];
-    __shared__ float sK[C * 64];
-    __shared__ float sA[C * 64];
-    __shared__ float s_dk[C * 64];
-    __shared__ float s_da[C * 64];
-
-    const int64_t mat_base = static_cast<int64_t>(chunk_id) * C * C;
-    for (int idx = tx; idx < C * C; idx += blockDim.x) {
-        sdKK[idx] = dKK[mat_base + idx];
-        sdQK[idx] = dQK[mat_base + idx];
-    }
-    __syncthreads();
+    const int tx = threadIdx.x;  // 0..31
 
     if (clen == 0) return;
 
-    for (int r0 = 0; r0 < R; r0 += 64) {
-        const int r = r0 + tx;
-        if (r >= R) continue;
-        const int64_t seq_base = (static_cast<int64_t>(bh) * T + t_base) * R + r;
-        const int64_t c_base = static_cast<int64_t>(chunk_id) * C * R + r;
+    __shared__ float sMat[C * C];   // 4 KiB (packed dQK lower+diag & dKK strictly lower transposed)
+    __shared__ float sK[C * 32];    // 4 KiB
+    __shared__ float sA[C * 32];    // 4 KiB
 
-        float q_col[C];
-        float dq_col[C];
+    const int64_t mat_base = static_cast<int64_t>(chunk_id) * C * C;
+    for (int idx = tx; idx < C * C; idx += 32) {
+        const int row = idx >> 5;
+        const int col = idx & 31;
+        sMat[idx] = (row >= col)
+            ? dQK[mat_base + idx]
+            : dKK[mat_base + col * C + row];
+    }
+    __syncwarp(0xffffffffu);
+
+    const int r = r0 + tx;
+    if (r >= R) return;
+
+    const int64_t seq_base = (static_cast<int64_t>(bh) * T + t_base) * R + r;
+    const int64_t c_base = static_cast<int64_t>(chunk_id) * C * R + r;
+
+    float q_col[C];
+    float dq_col[C];
+    float dk_col[C];
+    float da_col[C];
+    for (int i = 0; i < clen; ++i) {
+        const int64_t off = seq_base + static_cast<int64_t>(i) * R;
+        sK[i * 32 + tx] = K[off];
+        sA[i * 32 + tx] = A[off];
+        q_col[i] = Q[off];
+        dq_col[i] = 0.0f;
+        dk_col[i] = 0.0f;
+        da_col[i] = 0.0f;
+    }
+
+    float p_arr[C];
+
+    // 1. Backprop through KK (i > j) and QK (i >= j)
+    for (int j = 0; j < clen; ++j) {
+        float p = sK[j * 32 + tx];
+        p_arr[j] = p;
+        for (int i = j + 1; i < clen; ++i) {
+            p *= sA[i * 32 + tx];
+            p_arr[i] = p;
+        }
+        float dp = 0.0f;
+        for (int i = clen - 1; i >= j; --i) {
+            const float g_qk = sMat[i * C + j];
+            const float pi = p_arr[i];
+            dq_col[i] = fmaf(g_qk, pi, dq_col[i]);
+            dp = fmaf(g_qk, q_col[i], dp);
+            if (i > j) {
+                const float g_kk = sMat[j * C + i];
+                const float ai = sA[i * 32 + tx];
+                dk_col[i] = fmaf(g_kk, pi, dk_col[i]);
+                dp = fmaf(g_kk, sK[i * 32 + tx], dp);
+                da_col[i] = fmaf(dp, p_arr[i - 1], da_col[i]);
+                dp *= ai;
+            }
+        }
+        dk_col[j] += dp;
+    }
+
+    // 2. Backprop through K_dec0, Q_dec0, end_dec
+    {
+        float d0 = 1.0f;
         for (int i = 0; i < clen; ++i) {
-            const int64_t off = seq_base + static_cast<int64_t>(i) * R;
-            sK[i * 64 + tx] = K[off];
-            sA[i * 64 + tx] = A[off];
-            q_col[i] = Q[off];
-            dq_col[i] = 0.0f;
-            s_dk[i * 64 + tx] = 0.0f;
-            s_da[i * 64 + tx] = 0.0f;
+            d0 *= sA[i * 32 + tx];
+            p_arr[i] = d0;
         }
-
-        float p_arr[C];
-
-        // 1. Backprop through KK (i > j) and QK (i >= j) using cached sK, sA, q_col
-        for (int j = 0; j < clen; ++j) {
-            float p = sK[j * 64 + tx];
-            p_arr[j] = p;
-            for (int i = j + 1; i < clen; ++i) {
-                p *= sA[i * 64 + tx];
-                p_arr[i] = p;
-            }
-            float dp = 0.0f;
-            for (int i = clen - 1; i >= j; --i) {
-                const float g_qk = sdQK[i * C + j];
-                const float pi = p_arr[i];
-                dq_col[i] = fmaf(g_qk, pi, dq_col[i]);
-                dp = fmaf(g_qk, q_col[i], dp);
-                if (i > j) {
-                    const float g_kk = sdKK[i * C + j];
-                    const float ai = sA[i * 64 + tx];
-                    s_dk[i * 64 + tx] = fmaf(g_kk, pi, s_dk[i * 64 + tx]);
-                    dp = fmaf(g_kk, sK[i * 64 + tx], dp);
-                    s_da[i * 64 + tx] = fmaf(dp, p_arr[i - 1], s_da[i * 64 + tx]);
-                    dp *= ai;
-                }
-            }
-            s_dk[j * 64 + tx] += dp;
+        float dp = dEnd_dec[static_cast<int64_t>(chunk_id) * R + r];
+        for (int i = clen - 1; i >= 0; --i) {
+            const float g_kd = dK_dec0[c_base + i * R];
+            const float g_qd = dQ_dec0[c_base + i * R];
+            dk_col[i] = fmaf(g_kd, p_arr[i], dk_col[i]);
+            dq_col[i] = fmaf(g_qd, p_arr[i], dq_col[i]);
+            dp = fmaf(g_kd, sK[i * 32 + tx], dp);
+            dp = fmaf(g_qd, q_col[i], dp);
+            const float prev_d0 = (i > 0) ? p_arr[i - 1] : 1.0f;
+            da_col[i] = fmaf(dp, prev_d0, da_col[i]);
+            dp *= sA[i * 32 + tx];
         }
+    }
 
-        // 2. Backprop through K_dec0, Q_dec0, end_dec
-        {
-            float d0 = 1.0f;
-            for (int i = 0; i < clen; ++i) {
-                d0 *= sA[i * 64 + tx];
-                p_arr[i] = d0;
-            }
-            float dp = dEnd_dec[static_cast<int64_t>(chunk_id) * R + r];
-            for (int i = clen - 1; i >= 0; --i) {
-                const float g_kd = dK_dec0[c_base + i * R];
-                const float g_qd = dQ_dec0[c_base + i * R];
-                s_dk[i * 64 + tx] = fmaf(g_kd, p_arr[i], s_dk[i * 64 + tx]);
-                dq_col[i] = fmaf(g_qd, p_arr[i], dq_col[i]);
-                dp = fmaf(g_kd, sK[i * 64 + tx], dp);
-                dp = fmaf(g_qd, q_col[i], dp);
-                const float prev_d0 = (i > 0) ? p_arr[i - 1] : 1.0f;
-                s_da[i * 64 + tx] = fmaf(dp, prev_d0, s_da[i * 64 + tx]);
-                dp *= sA[i * 64 + tx];
+    // 3. Backprop through K_end
+    {
+        float we = 1.0f;
+        for (int i = clen - 1; i >= 0; --i) {
+            p_arr[i] = we;
+            if (i > 0) {
+                we *= sA[i * 32 + tx];
             }
         }
-
-        // 3. Backprop through K_end
-        {
-            float we = 1.0f;
-            for (int i = clen - 1; i >= 0; --i) {
-                p_arr[i] = we;
-                if (i > 0) {
-                    we *= sA[i * 64 + tx];
-                }
-            }
-            float dp = 0.0f;
-            for (int i = 0; i < clen; ++i) {
-                const float g_ke = dK_end[c_base + i * R];
-                s_dk[i * 64 + tx] = fmaf(g_ke, p_arr[i], s_dk[i * 64 + tx]);
-                dp = fmaf(g_ke, sK[i * 64 + tx], dp);
-                if (i + 1 < clen) {
-                    s_da[(i + 1) * 64 + tx] = fmaf(dp, p_arr[i + 1], s_da[(i + 1) * 64 + tx]);
-                    dp *= sA[(i + 1) * 64 + tx];
-                }
-            }
-        }
-
+        float dp = 0.0f;
         for (int i = 0; i < clen; ++i) {
-            const int64_t out_off = seq_base + static_cast<int64_t>(i) * R;
-            dK[out_off] = s_dk[i * 64 + tx];
-            dQ[out_off] = dq_col[i];
-            dA[out_off] = s_da[i * 64 + tx];
+            const float g_ke = dK_end[c_base + i * R];
+            dk_col[i] = fmaf(g_ke, p_arr[i], dk_col[i]);
+            dp = fmaf(g_ke, sK[i * 32 + tx], dp);
+            if (i + 1 < clen) {
+                da_col[i + 1] = fmaf(dp, p_arr[i + 1], da_col[i + 1]);
+                dp *= sA[(i + 1) * 32 + tx];
+            }
         }
+    }
+
+    for (int i = 0; i < clen; ++i) {
+        const int64_t out_off = seq_base + static_cast<int64_t>(i) * R;
+        dK[out_off] = dk_col[i];
+        dQ[out_off] = dq_col[i];
+        dA[out_off] = da_col[i];
     }
 }
 
@@ -1287,7 +1303,7 @@ void launch_wy_stage2_fwd(
     const float* end_dec_ptr, torch::Tensor& S_cur, torch::Tensor& S_chunks, torch::Tensor& W_all,
     int BH, int J, int M, int R, int Q_dim, bool has_alpha, bool update_last_state, cudaStream_t stream
 ) {
-    const int threads = (Q_dim <= 16) ? 16 : ((Q_dim <= 32) ? 32 : 64);
+    const int threads = (Q_dim <= 32) ? 32 : 64;
     const dim3 grid(BH, (Q_dim + threads - 1) / threads);
     if (R <= 16) {
         wy_stage2_fwd_kernel<16><<<grid, threads, 0, stream>>>(
@@ -1324,7 +1340,7 @@ void launch_wy_stage2_bwd(
     torch::Tensor& dS_chunks, torch::Tensor& dW_all,
     int BH, int J, int M, int R, int Q_dim, bool has_alpha, cudaStream_t stream
 ) {
-    const int threads = (Q_dim <= 16) ? 16 : ((Q_dim <= 32) ? 32 : 64);
+    const int threads = (Q_dim <= 32) ? 32 : 64;
     const dim3 grid(BH, (Q_dim + threads - 1) / threads);
     if (R <= 16) {
         wy_stage2_bwd_kernel<16><<<grid, threads, 0, stream>>>(
@@ -1421,8 +1437,10 @@ __global__ void delta_t1_prep_kernel(
             const float raw_q = static_cast<float>(p_row[sq_off + ch_q]);
             const float raw_k = static_cast<float>(p_row[sk_off + ch_k - H_s * R]);
             if (k_sz > 0) {
-                float yq = raw_q * static_cast<float>(conv_w[ch_q * k_sz + (k_sz - 1)]) + static_cast<float>(conv_b[ch_q]);
-                float yk = raw_k * static_cast<float>(conv_w[ch_k * k_sz + (k_sz - 1)]) + static_cast<float>(conv_b[ch_k]);
+                const float bq = (conv_b != nullptr) ? static_cast<float>(conv_b[ch_q]) : 0.0f;
+                const float bk = (conv_b != nullptr) ? static_cast<float>(conv_b[ch_k]) : 0.0f;
+                float yq = raw_q * static_cast<float>(conv_w[ch_q * k_sz + (k_sz - 1)]) + bq;
+                float yk = raw_k * static_cast<float>(conv_w[ch_k * k_sz + (k_sz - 1)]) + bk;
                 if (hist_len > 0) {
                     scalar_t* cs_q = conv_state + (static_cast<int64_t>(b) * conv_dim + ch_q) * hist_len;
                     scalar_t* cs_k = conv_state + (static_cast<int64_t>(b) * conv_dim + ch_k) * hist_len;
@@ -1470,15 +1488,15 @@ __global__ void delta_t1_prep_kernel(
         }
         __syncthreads();
 
-        // 3. Optional half-RoPE + write sq, sk, s_alpha
+        // 3. Optional half-RoPE (FP64 phase) + write sq, sk, pair-tied s_alpha
         const int64_t r_base = (static_cast<int64_t>(b) * H_s + h) * R;
         if (has_rope) {
             const int half = R >> 1;
-            const float pos = static_cast<float>(count[b]);
+            const double pos = static_cast<double>(count[b]);
             if (tx < half) {
-                const float angle = pos * inv_freq[tx];
-                float s_val, c_val;
-                sincosf(angle, &s_val, &c_val);
+                const double angle = pos * static_cast<double>(inv_freq[tx]);
+                const float s_val = static_cast<float>(sin(angle));
+                const float c_val = static_cast<float>(cos(angle));
                 const float q1 = buf0[tx], q2 = buf0[tx + half];
                 sq_out[r_base + tx] = fmaf(q1, c_val, -q2 * s_val);
                 sq_out[r_base + tx + half] = fmaf(q2, c_val, q1 * s_val);
@@ -1486,11 +1504,20 @@ __global__ void delta_t1_prep_kernel(
                 sk_out[r_base + tx] = fmaf(k1, c_val, -k2 * s_val);
                 sk_out[r_base + tx + half] = fmaf(k2, c_val, k1 * s_val);
             }
+            if ((R & 1) == 0) {
+                if (tx < half) {
+                    const float a0 = static_cast<float>(p_row[sa_off + h * R + tx]);
+                    const float a1 = static_cast<float>(p_row[sa_off + h * R + tx + half]);
+                    const float sig = sigmoidf_fast(0.5f * (a0 + a1));
+                    sa_out[r_base + tx] = sig;
+                    sa_out[r_base + tx + half] = sig;
+                }
+            } else if (tx < R) {
+                sa_out[r_base + tx] = sigmoidf_fast(static_cast<float>(p_row[sa_off + h * R + tx]));
+            }
         } else if (tx < R) {
             sq_out[r_base + tx] = buf0[tx];
             sk_out[r_base + tx] = buf1[tx];
-        }
-        if (tx < R) {
             sa_out[r_base + tx] = sigmoidf_fast(static_cast<float>(p_row[sa_off + h * R + tx]));
         }
         if (tx == 0) {
@@ -1713,6 +1740,238 @@ __global__ void delta_salted_route_kernel(
     }
 }
 
+// ============================================================================
+// FlashDecoding Split-KV Static KV-Cache Decode Kernel (CUDA-Graph-Safe)
+// ============================================================================
+
+__device__ __forceinline__ float load_q_typed(const void* ptr, int64_t idx, int dt) {
+    if (dt == 0) return reinterpret_cast<const float*>(ptr)[idx];
+    if (dt == 1) return static_cast<float>(reinterpret_cast<const at::Half*>(ptr)[idx]);
+    if (dt == 2) return static_cast<float>(reinterpret_cast<const at::BFloat16*>(ptr)[idx]);
+    return static_cast<float>(reinterpret_cast<const double*>(ptr)[idx]);
+}
+
+__device__ __forceinline__ void store_q_typed(void* ptr, int64_t idx, float val, int dt) {
+    if (dt == 0) {
+        reinterpret_cast<float*>(ptr)[idx] = val;
+    } else if (dt == 1) {
+        reinterpret_cast<at::Half*>(ptr)[idx] = static_cast<at::Half>(val);
+    } else if (dt == 2) {
+        reinterpret_cast<at::BFloat16*>(ptr)[idx] = static_cast<at::BFloat16>(val);
+    } else {
+        reinterpret_cast<double*>(ptr)[idx] = static_cast<double>(val);
+    }
+}
+
+template <typename kv_t, int MAX_E>
+__global__ void static_kv_decode_split_kernel(
+    const void* __restrict__ q_ptr,            // [B, H, 1, D] in q_dt
+    const kv_t* __restrict__ k_buf,            // [B, H_kv, cap, D]
+    const kv_t* __restrict__ v_buf,            // [B, H_kv, cap, D]
+    const int64_t* __restrict__ write_pos_ptr, // [1] int64 on GPU
+    const int64_t* __restrict__ slot_pos,      // [cap] int64 or nullptr (SWA)
+    const bool* __restrict__ valid_mask_buf,   // [B, cap] bool or nullptr (left-pad)
+    void* __restrict__ out_ptr,                // [B, H, 1, D] in q_dt (used when num_splits == 1)
+    float* __restrict__ part_o,                // [B*H, num_splits, D] (used when num_splits > 1)
+    float* __restrict__ part_m,                // [B*H, num_splits]
+    float* __restrict__ part_l,                // [B*H, num_splits]
+    int H, int H_kv, int cap, int D, int window_size, int num_splits, int q_dt
+) {
+    constexpr int BLOCK_WARPS = 4;
+    const int bh = blockIdx.x;
+    const int sp = blockIdx.y;
+    const int b = bh / H;
+    const int h = bh - b * H;
+    const int groups = H / H_kv;
+    const int h_kv = h / groups;
+    const int tx = threadIdx.x;  // 0..127
+    const int lane = tx & 31;
+    const int warp = tx >> 5;
+
+    const int64_t wpos = write_pos_ptr[0];
+    const int active_len = (window_size == 0)
+        ? ((wpos < 0) ? 0 : static_cast<int>((wpos + 1 < static_cast<int64_t>(cap)) ? (wpos + 1) : static_cast<int64_t>(cap)))
+        : cap;
+
+    const int chunk = (active_len + num_splits - 1) / num_splits;
+    const int s_start = sp * chunk;
+    const int s_end = (s_start + chunk < active_len) ? (s_start + chunk) : active_len;
+
+    const int64_t q_base = static_cast<int64_t>(bh) * D;
+    const float scale = rsqrtf(static_cast<float>(D));
+
+    float q_reg[MAX_E];
+    float o_reg[MAX_E];
+    #pragma unroll
+    for (int e = 0; e < MAX_E; ++e) {
+        const int d = lane + (e << 5);
+        q_reg[e] = (d < D) ? (load_q_typed(q_ptr, q_base + d, q_dt) * scale) : 0.0f;
+        o_reg[e] = 0.0f;
+    }
+
+    float m_w = -INFINITY;
+    float l_w = 0.0f;
+    const int64_t kv_head_base = (static_cast<int64_t>(b) * H_kv + h_kv) * cap;
+    const bool* vm_row = (valid_mask_buf != nullptr) ? (valid_mask_buf + static_cast<int64_t>(b) * cap) : nullptr;
+
+    for (int s = s_start + warp; s < s_end; s += BLOCK_WARPS) {
+        if (window_size > 0) {
+            const int64_t sp_val = slot_pos[s];
+            if (sp_val < 0 || (wpos - sp_val) >= static_cast<int64_t>(window_size)) {
+                continue;
+            }
+        }
+        if (vm_row != nullptr && !vm_row[s]) {
+            continue;
+        }
+        const int64_t kv_off = (kv_head_base + s) * D;
+        const kv_t* k_row = k_buf + kv_off;
+        const kv_t* v_row = v_buf + kv_off;
+
+        float score = 0.0f;
+        #pragma unroll
+        for (int e = 0; e < MAX_E; ++e) {
+            const int d = lane + (e << 5);
+            if (d < D) {
+                score = fmaf(q_reg[e], static_cast<float>(k_row[d]), score);
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            score += __shfl_xor_sync(0xffffffffu, score, off);
+        }
+
+        const float m_new = fmaxf(m_w, score);
+        const float alpha = (m_w == -INFINITY) ? 0.0f : expf(m_w - m_new);
+        const float p = expf(score - m_new);
+        l_w = l_w * alpha + p;
+        #pragma unroll
+        for (int e = 0; e < MAX_E; ++e) {
+            const int d = lane + (e << 5);
+            if (d < D) {
+                o_reg[e] = fmaf(p, static_cast<float>(v_row[d]), o_reg[e] * alpha);
+            }
+        }
+        m_w = m_new;
+    }
+
+    __shared__ float sm_m[BLOCK_WARPS];
+    __shared__ float sm_l[BLOCK_WARPS];
+    __shared__ float sm_o[BLOCK_WARPS * MAX_E * 32];
+
+    if (lane == 0) {
+        sm_m[warp] = m_w;
+        sm_l[warp] = l_w;
+    }
+    #pragma unroll
+    for (int e = 0; e < MAX_E; ++e) {
+        sm_o[(warp * MAX_E + e) * 32 + lane] = o_reg[e];
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float m_tot = -INFINITY;
+        #pragma unroll
+        for (int w = 0; w < BLOCK_WARPS; ++w) {
+            m_tot = fmaxf(m_tot, sm_m[w]);
+        }
+        float l_tot = 0.0f;
+        float o_tot[MAX_E];
+        #pragma unroll
+        for (int e = 0; e < MAX_E; ++e) {
+            o_tot[e] = 0.0f;
+        }
+        if (m_tot > -INFINITY) {
+            #pragma unroll
+            for (int w = 0; w < BLOCK_WARPS; ++w) {
+                const float lw = sm_l[w];
+                if (lw > 0.0f) {
+                    const float fac = expf(sm_m[w] - m_tot);
+                    l_tot += lw * fac;
+                    #pragma unroll
+                    for (int e = 0; e < MAX_E; ++e) {
+                        const int d = lane + (e << 5);
+                        if (d < D) {
+                            o_tot[e] = fmaf(fac, sm_o[(w * MAX_E + e) * 32 + lane], o_tot[e]);
+                        }
+                    }
+                }
+            }
+        }
+        const float inv_l = (l_tot > 0.0f) ? (1.0f / l_tot) : 0.0f;
+        if (num_splits == 1) {
+            #pragma unroll
+            for (int e = 0; e < MAX_E; ++e) {
+                const int d = lane + (e << 5);
+                if (d < D) {
+                    store_q_typed(out_ptr, q_base + d, o_tot[e] * inv_l, q_dt);
+                }
+            }
+        } else {
+            const int64_t p_idx = static_cast<int64_t>(bh) * num_splits + sp;
+            if (lane == 0) {
+                part_m[p_idx] = m_tot;
+                part_l[p_idx] = l_tot;
+            }
+            float* po = part_o + p_idx * D;
+            #pragma unroll
+            for (int e = 0; e < MAX_E; ++e) {
+                const int d = lane + (e << 5);
+                if (d < D) {
+                    po[d] = o_tot[e] * inv_l;
+                }
+            }
+        }
+    }
+}
+
+__global__ void static_kv_decode_reduce_kernel(
+    const float* __restrict__ part_o,  // [B*H, num_splits, D]
+    const float* __restrict__ part_m,  // [B*H, num_splits]
+    const float* __restrict__ part_l,  // [B*H, num_splits]
+    void* __restrict__ out_ptr,        // [B*H, D] in q_dt
+    int num_splits, int D, int q_dt
+) {
+    const int bh = blockIdx.x;
+    const int d = threadIdx.x;
+    if (d >= D) return;
+
+    const float* pm = part_m + static_cast<int64_t>(bh) * num_splits;
+    const float* pl = part_l + static_cast<int64_t>(bh) * num_splits;
+    const float* po = part_o + static_cast<int64_t>(bh) * num_splits * D + d;
+
+    float m_max = -INFINITY;
+    for (int sp = 0; sp < num_splits; ++sp) {
+        if (pl[sp] > 0.0f) {
+            m_max = fmaxf(m_max, pm[sp]);
+        }
+    }
+
+    float l_sum = 0.0f;
+    float acc = 0.0f;
+    if (m_max > -INFINITY) {
+        for (int sp = 0; sp < num_splits; ++sp) {
+            const float ls = pl[sp];
+            if (ls > 0.0f) {
+                const float w = ls * expf(pm[sp] - m_max);
+                l_sum += w;
+                acc = fmaf(w, po[static_cast<int64_t>(sp) * D], acc);
+            }
+        }
+    }
+    const float val = (l_sum > 0.0f) ? (acc / l_sum) : 0.0f;
+    store_q_typed(out_ptr, static_cast<int64_t>(bh) * D + d, val, q_dt);
+}
+
+int scalar_type_to_tag(at::ScalarType st) {
+    if (st == torch::kFloat32) return 0;
+    if (st == torch::kFloat16) return 1;
+    if (st == torch::kBFloat16) return 2;
+    if (st == torch::kFloat64) return 3;
+    TORCH_CHECK(false, "static_kv_decode supports float32, float16, bfloat16, float64");
+    return 0;
+}
+
 torch::Tensor pad_time_3d(const torch::Tensor& x, int t0, int slen, int pad_len) {
     auto sub = x.narrow(1, t0, slen);
     if (slen == pad_len) {
@@ -1760,7 +2019,7 @@ std::vector<torch::Tensor> delta_step_fwd(
     const bool s0_inner_contig = (S0.stride(3) == 1 && S0.stride(2) == Q_dim);
     auto S0_v = s0_inner_contig ? S0 : S0.contiguous();
 
-    const int threads = (Q_dim <= 16) ? 16 : 32;
+    const int threads = 32;
     const dim3 grid(BH, (Q_dim + threads - 1) / threads);
     const size_t smem = 3 * R * sizeof(float);
     const int64_t s0_sb = S0_v.stride(0), s0_sh = S0_v.stride(1);
@@ -1824,7 +2083,7 @@ torch::Tensor delta_step_inplace_fwd(
     auto S_sub = S_mem.narrow(1, head_offset, heads);
     TORCH_CHECK(S_sub.stride(3) == 1 && S_sub.stride(2) == Q_dim, "S_mem inner dimensions must be contiguous");
 
-    const int threads = (Q_dim <= 16) ? 16 : 32;
+    const int threads = 32;
     const dim3 grid(BH, (Q_dim + threads - 1) / threads);
     const size_t smem = 3 * R * sizeof(float);
     const int64_t sb = S_sub.stride(0), sh = S_sub.stride(1);
@@ -1889,7 +2148,7 @@ torch::Tensor delta_assoc_sparse_inplace_fwd(
     auto S_sub = S_mem.narrow(1, head_offset, ah * J);
     TORCH_CHECK(S_sub.stride(3) == 1 && S_sub.stride(2) == Q_dim, "S_mem inner dimensions must be contiguous");
 
-    const int threads = (Q_dim <= 16) ? 16 : 32;
+    const int threads = 32;
     const dim3 grid(batch * ah, (Q_dim + threads - 1) / threads);
     const size_t smem = (3 * R + 2 * k_top) * sizeof(float) + (2 * k_top) * sizeof(int);
     const float* a_ptr = has_alpha ? A_c.data_ptr<float>() : nullptr;
@@ -1957,7 +2216,7 @@ std::vector<torch::Tensor> delta_scan_fwd(
     auto B_c = B.contiguous().view({BH, T});
     auto S0_c = S0.contiguous().view({BH, R, Q_dim});
 
-    const int threads = (Q_dim <= 16) ? 16 : ((Q_dim <= 32) ? 32 : 64);
+    const int threads = (Q_dim <= 32) ? 32 : 64;
     const dim3 grid(BH, (Q_dim + threads - 1) / threads);
     const int max_r = (R <= 16) ? 16 : ((R <= 32) ? 32 : ((R <= 64) ? 64 : 128));
     const size_t smem = 3 * max_r * sizeof(float);
@@ -2008,8 +2267,8 @@ std::vector<torch::Tensor> delta_scan_bwd(
     const int n_chk = (T + outer_chk - 1) / outer_chk;
     const int sub = (R <= 16) ? 8 : ((R <= 32) ? 4 : ((R <= 64) ? 2 : 1));
     const int max_r = (R <= 16) ? 16 : ((R <= 32) ? 32 : ((R <= 64) ? 64 : 128));
-    const int bq = (Q_dim <= 16) ? 16 : 32;
-    const int num_warps = 1;
+    const int bq = (Q_dim <= 32) ? 32 : 64;
+    const int num_warps = (bq + 31) / 32;
     const int q_tiles = (Q_dim + bq - 1) / bq;
     const int max_subs = outer_chk / sub;
 
@@ -2050,8 +2309,8 @@ std::vector<torch::Tensor> delta_scan_bwd(
     const size_t smem = (3 * max_r + 3 * num_warps * R + num_warps + sub * R * bq) * sizeof(float);
 
     if (R <= 16) {
-        if (bq == 16) {
-            delta_scan_bwd_kernel<16, 16, 8, 16><<<grid, 16, smem, stream>>>(
+        if (bq == 32) {
+            delta_scan_bwd_kernel<16, 16, 8, 32><<<grid, 32, smem, stream>>>(
                 K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
                 A_c.data_ptr<float>(), B_c.data_ptr<float>(), S_chk_c.data_ptr<float>(),
                 dY_c.data_ptr<float>(), dS_c.data_ptr<float>(), S_sub.data_ptr<float>(),
@@ -2060,7 +2319,7 @@ std::vector<torch::Tensor> delta_scan_bwd(
                 T, R, Q_dim, n_chk
             );
         } else {
-            delta_scan_bwd_kernel<16, 16, 8, 32><<<grid, 32, smem, stream>>>(
+            delta_scan_bwd_kernel<16, 16, 8, 64><<<grid, 64, smem, stream>>>(
                 K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
                 A_c.data_ptr<float>(), B_c.data_ptr<float>(), S_chk_c.data_ptr<float>(),
                 dY_c.data_ptr<float>(), dS_c.data_ptr<float>(), S_sub.data_ptr<float>(),
@@ -2070,8 +2329,8 @@ std::vector<torch::Tensor> delta_scan_bwd(
             );
         }
     } else if (R <= 32) {
-        if (bq == 16) {
-            delta_scan_bwd_kernel<32, 32, 4, 16><<<grid, 16, smem, stream>>>(
+        if (bq == 32) {
+            delta_scan_bwd_kernel<32, 32, 4, 32><<<grid, 32, smem, stream>>>(
                 K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
                 A_c.data_ptr<float>(), B_c.data_ptr<float>(), S_chk_c.data_ptr<float>(),
                 dY_c.data_ptr<float>(), dS_c.data_ptr<float>(), S_sub.data_ptr<float>(),
@@ -2080,7 +2339,7 @@ std::vector<torch::Tensor> delta_scan_bwd(
                 T, R, Q_dim, n_chk
             );
         } else {
-            delta_scan_bwd_kernel<32, 32, 4, 32><<<grid, 32, smem, stream>>>(
+            delta_scan_bwd_kernel<32, 32, 4, 64><<<grid, 64, smem, stream>>>(
                 K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
                 A_c.data_ptr<float>(), B_c.data_ptr<float>(), S_chk_c.data_ptr<float>(),
                 dY_c.data_ptr<float>(), dS_c.data_ptr<float>(), S_sub.data_ptr<float>(),
@@ -2090,8 +2349,8 @@ std::vector<torch::Tensor> delta_scan_bwd(
             );
         }
     } else if (R <= 64) {
-        if (bq == 16) {
-            delta_scan_bwd_kernel<64, 64, 2, 16><<<grid, 16, smem, stream>>>(
+        if (bq == 32) {
+            delta_scan_bwd_kernel<64, 64, 2, 32><<<grid, 32, smem, stream>>>(
                 K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
                 A_c.data_ptr<float>(), B_c.data_ptr<float>(), S_chk_c.data_ptr<float>(),
                 dY_c.data_ptr<float>(), dS_c.data_ptr<float>(), S_sub.data_ptr<float>(),
@@ -2100,7 +2359,7 @@ std::vector<torch::Tensor> delta_scan_bwd(
                 T, R, Q_dim, n_chk
             );
         } else {
-            delta_scan_bwd_kernel<64, 64, 2, 32><<<grid, 32, smem, stream>>>(
+            delta_scan_bwd_kernel<64, 64, 2, 64><<<grid, 64, smem, stream>>>(
                 K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
                 A_c.data_ptr<float>(), B_c.data_ptr<float>(), S_chk_c.data_ptr<float>(),
                 dY_c.data_ptr<float>(), dS_c.data_ptr<float>(), S_sub.data_ptr<float>(),
@@ -2111,8 +2370,8 @@ std::vector<torch::Tensor> delta_scan_bwd(
         }
     } else {
         TORCH_CHECK(R <= 128, "delta_scan_bwd supports R <= 128");
-        if (bq == 16) {
-            delta_scan_bwd_kernel<128, 64, 1, 16><<<grid, 16, smem, stream>>>(
+        if (bq == 32) {
+            delta_scan_bwd_kernel<128, 64, 1, 32><<<grid, 32, smem, stream>>>(
                 K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
                 A_c.data_ptr<float>(), B_c.data_ptr<float>(), S_chk_c.data_ptr<float>(),
                 dY_c.data_ptr<float>(), dS_c.data_ptr<float>(), S_sub.data_ptr<float>(),
@@ -2121,7 +2380,7 @@ std::vector<torch::Tensor> delta_scan_bwd(
                 T, R, Q_dim, n_chk
             );
         } else {
-            delta_scan_bwd_kernel<128, 64, 1, 32><<<grid, 32, smem, stream>>>(
+            delta_scan_bwd_kernel<128, 64, 1, 64><<<grid, 64, smem, stream>>>(
                 K_c.data_ptr<float>(), V_c.data_ptr<float>(), Q_c.data_ptr<float>(),
                 A_c.data_ptr<float>(), B_c.data_ptr<float>(), S_chk_c.data_ptr<float>(),
                 dY_c.data_ptr<float>(), dS_c.data_ptr<float>(), S_sub.data_ptr<float>(),
@@ -2186,6 +2445,18 @@ std::vector<torch::Tensor> delta_scan_wy_fwd(
     auto B_c = B.contiguous().view({BH, T});
     auto S_cur = S0.contiguous().view({BH, R, Q_dim}).clone();
 
+    const int M_max = std::min(SUPER_CHUNKS, (T + C - 1) / C);
+    const int BM_max = BH * M_max;
+    auto K_dec0_ws = torch::empty({BM_max, C, R}, opts);
+    auto Q_dec0_ws = torch::empty({BM_max, C, R}, opts);
+    auto K_end_ws = torch::empty({BM_max, C, R}, opts);
+    auto end_dec_ws = torch::empty({BM_max, R}, opts);
+    auto QK_ws = torch::empty({BM_max, C, C}, opts);
+    auto KK_ws = return_pred ? torch::empty({BM_max, C, C}, opts) : torch::empty({0}, opts);
+    auto T_inv_B_ws = torch::empty({BM_max, C, C}, opts);
+    auto S_chunks_ws = torch::empty({BM_max, R, Q_dim}, opts);
+    auto W_all_ws = torch::empty({BM_max, C, Q_dim}, opts);
+
     for (int sc = 0; sc < n_super; ++sc) {
         const int t0 = sc * SUPER_LEN;
         const int slen = std::min(SUPER_LEN, T - t0);
@@ -2196,13 +2467,13 @@ std::vector<torch::Tensor> delta_scan_wy_fwd(
             S_super.select(1, sc).copy_(S_cur);
         }
 
-        auto K_dec0 = torch::empty({BM, C, R}, opts);
-        auto Q_dec0 = torch::empty({BM, C, R}, opts);
-        auto K_end = torch::empty({BM, C, R}, opts);
-        auto end_dec = torch::empty({BH, M, R}, opts);
-        auto QK = torch::empty({BM, C, C}, opts);
-        auto KK = return_pred ? torch::empty({BM, C, C}, opts) : torch::empty({0}, opts);
-        auto T_inv_B = torch::empty({BM, C, C}, opts);
+        auto K_dec0 = K_dec0_ws.narrow(0, 0, BM);
+        auto Q_dec0 = Q_dec0_ws.narrow(0, 0, BM);
+        auto K_end = K_end_ws.narrow(0, 0, BM);
+        auto end_dec = end_dec_ws.narrow(0, 0, BM).view({BH, M, R});
+        auto QK = QK_ws.narrow(0, 0, BM);
+        auto KK = return_pred ? KK_ws.narrow(0, 0, BM) : KK_ws;
+        auto T_inv_B = T_inv_B_ws.narrow(0, 0, BM);
 
         wy_stage1_fwd_kernel<<<BM, 256, 0, stream>>>(
             K_c.data_ptr<float>(), Q_c.data_ptr<float>(), A_c.data_ptr<float>(), B_c.data_ptr<float>(),
@@ -2218,8 +2489,8 @@ std::vector<torch::Tensor> delta_scan_wy_fwd(
         auto U = at::bmm(T_inv_B, V_pad).view({BH, M, C, Q_dim});
         auto W_mat = at::bmm(T_inv_B, K_dec0).view({BH, M, C, R});
 
-        auto S_chunks = torch::empty({BH, M, R, Q_dim}, opts);
-        auto W_all = torch::empty({BH, M, C, Q_dim}, opts);
+        auto S_chunks = S_chunks_ws.narrow(0, 0, BM).view({BH, M, R, Q_dim});
+        auto W_all = W_all_ws.narrow(0, 0, BM).view({BH, M, C, Q_dim});
         launch_wy_stage2_fwd(
             U, W_mat, K_end, end_dec.data_ptr<float>(), S_cur, S_chunks, W_all,
             BH, 1, M, R, Q_dim, true, true, stream
@@ -2291,20 +2562,38 @@ std::vector<torch::Tensor> delta_scan_wy_bwd(
     auto dP_c = has_dp ? dP_opt.contiguous().view({BH, T, Q_dim}) : dP_opt;
     auto dS_cur = dS_out.contiguous().view({BH, R, Q_dim}).clone();
 
+    // Pre-allocate reusable superchunk workspace once across all superchunk iterations.
+    const int M_max = std::min(SUPER_CHUNKS, (T + C - 1) / C);
+    const int BM_max = BH * M_max;
+    const int r_tiles = (R + 31) / 32;
+    auto K_dec0_ws = torch::empty({BM_max, C, R}, opts);
+    auto Q_dec0_ws = torch::empty({BM_max, C, R}, opts);
+    auto K_end_ws = torch::empty({BM_max, C, R}, opts);
+    auto end_dec_ws = torch::empty({BM_max, R}, opts);
+    auto QK_ws = torch::empty({BM_max, C, C}, opts);
+    auto KK_ws = torch::empty({BM_max, C, C}, opts);
+    auto T_inv_ws = torch::empty({BM_max, C, C}, opts);
+    auto T_inv_B_ws = torch::empty({BM_max, C, C}, opts);
+    auto S_cur_ws = torch::empty({BH, R, Q_dim}, opts);
+    auto S_chunks_ws = torch::empty({BM_max, R, Q_dim}, opts);
+    auto W_all_ws = torch::empty({BM_max, C, Q_dim}, opts);
+    auto dS_chunks_ws = torch::empty({BM_max, R, Q_dim}, opts);
+    auto dW_all_ws = torch::empty({BM_max, C, Q_dim}, opts);
+
     for (int sc = n_super - 1; sc >= 0; --sc) {
         const int t0 = sc * SUPER_LEN;
         const int slen = std::min(SUPER_LEN, T - t0);
         const int M = (slen + C - 1) / C;
         const int BM = BH * M;
 
-        auto K_dec0 = torch::empty({BM, C, R}, opts);
-        auto Q_dec0 = torch::empty({BM, C, R}, opts);
-        auto K_end = torch::empty({BM, C, R}, opts);
-        auto end_dec = torch::empty({BH, M, R}, opts);
-        auto QK = torch::empty({BM, C, C}, opts);
-        auto KK = torch::empty({BM, C, C}, opts);
-        auto T_inv = torch::empty({BM, C, C}, opts);
-        auto T_inv_B = torch::empty({BM, C, C}, opts);
+        auto K_dec0 = K_dec0_ws.narrow(0, 0, BM);
+        auto Q_dec0 = Q_dec0_ws.narrow(0, 0, BM);
+        auto K_end = K_end_ws.narrow(0, 0, BM);
+        auto end_dec = end_dec_ws.narrow(0, 0, BM).view({BH, M, R});
+        auto QK = QK_ws.narrow(0, 0, BM);
+        auto KK = KK_ws.narrow(0, 0, BM);
+        auto T_inv = T_inv_ws.narrow(0, 0, BM);
+        auto T_inv_B = T_inv_B_ws.narrow(0, 0, BM);
 
         wy_stage1_fwd_kernel<<<BM, 256, 0, stream>>>(
             K_c.data_ptr<float>(), Q_c.data_ptr<float>(), A_c.data_ptr<float>(), B_c.data_ptr<float>(),
@@ -2321,11 +2610,11 @@ std::vector<torch::Tensor> delta_scan_wy_bwd(
         auto W_mat = at::bmm(T_inv_B, K_dec0).view({BH, M, C, R});
 
         // Replay Stage 2 forward from S_super[sc] in 1 fused CUDA kernel
-        auto S_cur = S_super_c.select(1, sc).clone();
-        auto S_chunks = torch::empty({BH, M, R, Q_dim}, opts);
-        auto W_all = torch::empty({BH, M, C, Q_dim}, opts);
+        S_cur_ws.copy_(S_super_c.select(1, sc));
+        auto S_chunks = S_chunks_ws.narrow(0, 0, BM).view({BH, M, R, Q_dim});
+        auto W_all = W_all_ws.narrow(0, 0, BM).view({BH, M, C, Q_dim});
         launch_wy_stage2_fwd(
-            U, W_mat, K_end, end_dec.data_ptr<float>(), S_cur, S_chunks, W_all,
+            U, W_mat, K_end, end_dec.data_ptr<float>(), S_cur_ws, S_chunks, W_all,
             BH, 1, M, R, Q_dim, true, false, stream
         );
 
@@ -2350,8 +2639,8 @@ std::vector<torch::Tensor> delta_scan_wy_bwd(
         }
 
         // Stage 2 backward in 1 fused CUDA kernel + 1 batched GEMM for dK_end!
-        auto dS_chunks = torch::empty({BH, M, R, Q_dim}, opts);
-        auto dW_all = torch::empty({BH, M, C, Q_dim}, opts);
+        auto dS_chunks = dS_chunks_ws.narrow(0, 0, BM).view({BH, M, R, Q_dim});
+        auto dW_all = dW_all_ws.narrow(0, 0, BM).view({BH, M, C, Q_dim});
         launch_wy_stage2_bwd(
             dW_y.view({BH, M, C, Q_dim}), dS_y, K_end, W_mat, end_dec.data_ptr<float>(),
             dS_cur, dS_chunks, dW_all, BH, 1, M, R, Q_dim, true, stream
@@ -2378,7 +2667,8 @@ std::vector<torch::Tensor> delta_scan_wy_bwd(
         auto dB_pad = (Z * (V_pad - pred_pad)).sum(-1).view({BH, M * C});
         dB.narrow(1, t0, slen).copy_(dB_pad.narrow(1, 0, slen));
 
-        wy_stage1_bwd_kernel<<<BM, 64, 0, stream>>>(
+        const dim3 grid_bwd(BM, r_tiles);
+        wy_stage1_bwd_kernel<<<grid_bwd, 32, 0, stream>>>(
             K_c.data_ptr<float>(), Q_c.data_ptr<float>(), A_c.data_ptr<float>(),
             dK_dec0.data_ptr<float>(), dQ_dec0.data_ptr<float>(), dK_end.data_ptr<float>(),
             dEnd_dec.data_ptr<float>(), dKK.data_ptr<float>(), dQK.data_ptr<float>(),
@@ -2449,6 +2739,18 @@ std::vector<torch::Tensor> delta_assoc_wy_fwd(
     auto Rp_c = R_prob.contiguous().view({BA, J, T});
     auto S_cur = S0.contiguous().view({BAJ, R, Q_dim}).clone();
 
+    const int M_max = std::min(SUPER_CHUNKS, (T + C - 1) / C);
+    const int BM_a_max = BA * M_max;
+    auto K_dec0_a_ws = has_alpha ? torch::empty({BM_a_max, C, R}, opts) : torch::empty({0}, opts);
+    auto Q_dec0_a_ws = has_alpha ? torch::empty({BM_a_max, C, R}, opts) : torch::empty({0}, opts);
+    auto K_end_a_ws = has_alpha ? torch::empty({BM_a_max, C, R}, opts) : torch::empty({0}, opts);
+    auto end_dec_a_ws = has_alpha ? torch::empty({BM_a_max, R}, opts) : torch::empty({0}, opts);
+    auto QK_a_ws = has_alpha ? torch::empty({BM_a_max, C, C}, opts) : torch::empty({0}, opts);
+    auto KK_a_ws = has_alpha ? torch::empty({BM_a_max, C, C}, opts) : torch::empty({0}, opts);
+    auto T_inv_B_ws = torch::empty({BM_a_max, J, C, C}, opts);
+    auto S_chunks_ws = torch::empty({BM_a_max, R, J, Q_dim}, opts);
+    auto W_all_ws = torch::empty({BM_a_max, C, J, Q_dim}, opts);
+
     for (int sc = 0; sc < n_super; ++sc) {
         const int t0 = sc * SUPER_LEN;
         const int slen = std::min(SUPER_LEN, T - t0);
@@ -2462,12 +2764,12 @@ std::vector<torch::Tensor> delta_assoc_wy_fwd(
 
         torch::Tensor K_dec0_a, Q_dec0_a, K_end_a, end_dec_a, QK_a, KK_a;
         if (has_alpha) {
-            K_dec0_a = torch::empty({BM_a, C, R}, opts);
-            Q_dec0_a = torch::empty({BM_a, C, R}, opts);
-            K_end_a = torch::empty({BM_a, C, R}, opts);
-            end_dec_a = torch::empty({BA, M, R}, opts);
-            QK_a = torch::empty({BM_a, C, C}, opts);
-            KK_a = torch::empty({BM_a, C, C}, opts);
+            K_dec0_a = K_dec0_a_ws.narrow(0, 0, BM_a);
+            Q_dec0_a = Q_dec0_a_ws.narrow(0, 0, BM_a);
+            K_end_a = K_end_a_ws.narrow(0, 0, BM_a);
+            end_dec_a = end_dec_a_ws.narrow(0, 0, BM_a).view({BA, M, R});
+            QK_a = QK_a_ws.narrow(0, 0, BM_a);
+            KK_a = KK_a_ws.narrow(0, 0, BM_a);
             wy_stage1_fwd_kernel<<<BM_a, 256, 0, stream>>>(
                 K_c.data_ptr<float>(), Q_c.data_ptr<float>(), A_c.data_ptr<float>(), nullptr,
                 K_dec0_a.data_ptr<float>(), Q_dec0_a.data_ptr<float>(), K_end_a.data_ptr<float>(),
@@ -2485,7 +2787,7 @@ std::vector<torch::Tensor> delta_assoc_wy_fwd(
             QK_a = at::bmm(Q_pad, K_pad.transpose(1, 2)).tril(0);
         }
 
-        auto T_inv_B = torch::empty({BM_a, J, C, C}, opts);
+        auto T_inv_B = T_inv_B_ws.narrow(0, 0, BM_a);
         wy_solve_tinv_broadcast_kernel<<<BM_j, 32, 0, stream>>>(
             KK_a.data_ptr<float>(), Wb_c.data_ptr<float>(),
             nullptr, T_inv_B.data_ptr<float>(),
@@ -2499,8 +2801,8 @@ std::vector<torch::Tensor> delta_assoc_wy_fwd(
         auto U = at::bmm(T_inv_B_2d, V_pad).view({BM_j, C, Q_dim});
         auto W_mat = at::bmm(T_inv_B_2d, K_dec0_a).view({BM_j, C, R});
 
-        auto S_chunks = torch::empty({BM_a, R, J, Q_dim}, opts);
-        auto W_all = torch::empty({BM_a, C, J, Q_dim}, opts);
+        auto S_chunks = S_chunks_ws.narrow(0, 0, BM_a);
+        auto W_all = W_all_ws.narrow(0, 0, BM_a);
         launch_wy_stage2_fwd(
             U, W_mat, K_end_a, has_alpha ? end_dec_a.data_ptr<float>() : nullptr,
             S_cur, S_chunks, W_all, BAJ, J, M, R, Q_dim, has_alpha, true, stream
@@ -2580,6 +2882,25 @@ std::vector<torch::Tensor> delta_assoc_wy_bwd(
     auto dY_c = dY_ass.contiguous().view({BA, T, Q_dim});
     auto dS_cur = dS_out.contiguous().view({BAJ, R, Q_dim}).clone();
 
+    // Pre-allocate reusable superchunk workspace once across all superchunk iterations.
+    const int M_max = std::min(SUPER_CHUNKS, (T + C - 1) / C);
+    const int BM_a_max = BA * M_max;
+    const int r_tiles = (R + 31) / 32;
+    auto K_dec0_a_ws = has_alpha ? torch::empty({BM_a_max, C, R}, opts) : torch::empty({0}, opts);
+    auto Q_dec0_a_ws = has_alpha ? torch::empty({BM_a_max, C, R}, opts) : torch::empty({0}, opts);
+    auto K_end_a_ws = has_alpha ? torch::empty({BM_a_max, C, R}, opts) : torch::empty({0}, opts);
+    auto end_dec_a_ws = has_alpha ? torch::empty({BM_a_max, R}, opts) : torch::empty({0}, opts);
+    auto QK_a_ws = has_alpha ? torch::empty({BM_a_max, C, C}, opts) : torch::empty({0}, opts);
+    auto KK_a_ws = has_alpha ? torch::empty({BM_a_max, C, C}, opts) : torch::empty({0}, opts);
+    auto T_inv_ws = torch::empty({BM_a_max, J, C, C}, opts);
+    auto T_inv_B_ws = torch::empty({BM_a_max, J, C, C}, opts);
+    auto S_cur_ws = torch::empty({BAJ, R, Q_dim}, opts);
+    auto S_chunks_ws = torch::empty({BM_a_max, R, J, Q_dim}, opts);
+    auto W_all_ws = torch::empty({BM_a_max, C, J, Q_dim}, opts);
+    auto dY_slot_ws = torch::empty({BM_a_max, C, J, Q_dim}, opts);
+    auto dS_chunks_ws = torch::empty({BM_a_max, R, J, Q_dim}, opts);
+    auto dW_all_ws = torch::empty({BM_a_max, J, C, Q_dim}, opts);
+
     for (int sc = n_super - 1; sc >= 0; --sc) {
         const int t0 = sc * SUPER_LEN;
         const int slen = std::min(SUPER_LEN, T - t0);
@@ -2589,12 +2910,12 @@ std::vector<torch::Tensor> delta_assoc_wy_bwd(
 
         torch::Tensor K_dec0_a, Q_dec0_a, K_end_a, end_dec_a, QK_a, KK_a;
         if (has_alpha) {
-            K_dec0_a = torch::empty({BM_a, C, R}, opts);
-            Q_dec0_a = torch::empty({BM_a, C, R}, opts);
-            K_end_a = torch::empty({BM_a, C, R}, opts);
-            end_dec_a = torch::empty({BA, M, R}, opts);
-            QK_a = torch::empty({BM_a, C, C}, opts);
-            KK_a = torch::empty({BM_a, C, C}, opts);
+            K_dec0_a = K_dec0_a_ws.narrow(0, 0, BM_a);
+            Q_dec0_a = Q_dec0_a_ws.narrow(0, 0, BM_a);
+            K_end_a = K_end_a_ws.narrow(0, 0, BM_a);
+            end_dec_a = end_dec_a_ws.narrow(0, 0, BM_a).view({BA, M, R});
+            QK_a = QK_a_ws.narrow(0, 0, BM_a);
+            KK_a = KK_a_ws.narrow(0, 0, BM_a);
             wy_stage1_fwd_kernel<<<BM_a, 256, 0, stream>>>(
                 K_c.data_ptr<float>(), Q_c.data_ptr<float>(), A_c.data_ptr<float>(), nullptr,
                 K_dec0_a.data_ptr<float>(), Q_dec0_a.data_ptr<float>(), K_end_a.data_ptr<float>(),
@@ -2612,8 +2933,8 @@ std::vector<torch::Tensor> delta_assoc_wy_bwd(
             QK_a = at::bmm(Q_pad, K_pad.transpose(1, 2)).tril(0);
         }
 
-        auto T_inv = torch::empty({BM_a, J, C, C}, opts);
-        auto T_inv_B = torch::empty({BM_a, J, C, C}, opts);
+        auto T_inv = T_inv_ws.narrow(0, 0, BM_a);
+        auto T_inv_B = T_inv_B_ws.narrow(0, 0, BM_a);
         wy_solve_tinv_broadcast_kernel<<<BM_j, 32, 0, stream>>>(
             KK_a.data_ptr<float>(), Wb_c.data_ptr<float>(),
             T_inv.data_ptr<float>(), T_inv_B.data_ptr<float>(),
@@ -2627,12 +2948,12 @@ std::vector<torch::Tensor> delta_assoc_wy_bwd(
         auto U = at::bmm(T_inv_B_2d, V_pad).view({BM_j, C, Q_dim});
         auto W_mat = at::bmm(T_inv_B_2d, K_dec0_a).view({BM_j, C, R});
         // Replay Stage 2 forward from S_super[sc] in 1 fused CUDA kernel (zero-copy packed layout!)
-        auto S_cur = S_super_c.select(1, sc).clone();
-        auto S_chunks = torch::empty({BM_a, R, J, Q_dim}, opts);
-        auto W_all = torch::empty({BM_a, C, J, Q_dim}, opts);
+        S_cur_ws.copy_(S_super_c.select(1, sc));
+        auto S_chunks = S_chunks_ws.narrow(0, 0, BM_a);
+        auto W_all = W_all_ws.narrow(0, 0, BM_a);
         launch_wy_stage2_fwd(
             U, W_mat, K_end_a, has_alpha ? end_dec_a.data_ptr<float>() : nullptr,
-            S_cur, S_chunks, W_all, BAJ, J, M, R, Q_dim, has_alpha, false, stream
+            S_cur_ws, S_chunks, W_all, BAJ, J, M, R, Q_dim, has_alpha, false, stream
         );
 
         // Recover Y_slot for dR_prob, and build dY_slot = dY_ass * R_prob
@@ -2646,7 +2967,10 @@ std::vector<torch::Tensor> delta_assoc_wy_bwd(
         );
 
         // dY_slot_pack: [BM_a, C, J * Q_dim] (zero padded for i >= clen!)
-        auto dY_slot_pad = torch::zeros({BA, M * C, J, Q_dim}, opts);
+        auto dY_slot_pad = dY_slot_ws.narrow(0, 0, BM_a).view({BA, M * C, J, Q_dim});
+        if (slen < M * C) {
+            dY_slot_pad.narrow(1, slen, M * C - slen).zero_();
+        }
         dY_slot_pad.narrow(1, 0, slen).copy_(dY_sub.unsqueeze(2) * rp_sub.transpose(1, 2).unsqueeze(-1));
         auto dY_pack = dY_slot_pad.view({BM_a, C, J * Q_dim});
 
@@ -2657,8 +2981,8 @@ std::vector<torch::Tensor> delta_assoc_wy_bwd(
         auto dW_y = at::bmm(QK_a.transpose(1, 2), dY_pack);         // [BM_a, C, J * Q_dim]
 
         // Stage 2 backward in 1 fused CUDA kernel + 1 batched GEMM for dK_end_a!
-        auto dS_chunks = torch::empty({BM_a, R, J, Q_dim}, opts);
-        auto dW_all = torch::empty({BM_a, J, C, Q_dim}, opts);
+        auto dS_chunks = dS_chunks_ws.narrow(0, 0, BM_a);
+        auto dW_all = dW_all_ws.narrow(0, 0, BM_a);
         launch_wy_stage2_bwd(
             dW_y, dS_y, K_end_a, W_mat, has_alpha ? end_dec_a.data_ptr<float>() : nullptr,
             dS_cur, dS_chunks, dW_all, BAJ, J, M, R, Q_dim, has_alpha, stream
@@ -2696,7 +3020,8 @@ std::vector<torch::Tensor> delta_assoc_wy_bwd(
 
         // Stage 1 backward ONLY on BA heads (16x smaller when J=16!)
         if (has_alpha) {
-            wy_stage1_bwd_kernel<<<BM_a, 64, 0, stream>>>(
+            const dim3 grid_bwd(BM_a, r_tiles);
+            wy_stage1_bwd_kernel<<<grid_bwd, 32, 0, stream>>>(
                 K_c.data_ptr<float>(), Q_c.data_ptr<float>(), A_c.data_ptr<float>(),
                 dK_dec0_a.data_ptr<float>(), dQ_dec0_a.data_ptr<float>(),
                 dK_end_a.view({BM_a, C, R}).data_ptr<float>(),
@@ -2773,8 +3098,9 @@ std::vector<torch::Tensor> delta_t1_prep_fwd(
     }
 
     const bool has_rope = inv_freq.numel() > 0;
+    const bool has_conv_b = (k_sz > 0) && (conv_b.numel() > 0);
     auto cw_c = (k_sz > 0) ? conv_w.contiguous() : conv_w;
-    auto cb_c = (k_sz > 0) ? conv_b.contiguous() : conv_b;
+    auto cb_c = has_conv_b ? conv_b.contiguous() : conv_b;
     auto if_c = has_rope ? inv_freq.contiguous() : inv_freq;
     auto cnt_c = count.contiguous();
 
@@ -2788,7 +3114,7 @@ std::vector<torch::Tensor> delta_t1_prep_fwd(
                 proj_c.data_ptr<scalar_t>(),
                 (k_sz > 1) ? conv_state.data_ptr<scalar_t>() : nullptr,
                 (k_sz > 0) ? cw_c.data_ptr<scalar_t>() : nullptr,
-                (k_sz > 0) ? cb_c.data_ptr<scalar_t>() : nullptr,
+                has_conv_b ? cb_c.data_ptr<scalar_t>() : nullptr,
                 has_rope ? if_c.data_ptr<float>() : nullptr,
                 cnt_c.data_ptr<int64_t>(),
                 sq.data_ptr<float>(), sk.data_ptr<float>(), sv.data_ptr<float>(),
@@ -2896,6 +3222,114 @@ torch::Tensor delta_salted_route_fwd(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return out;
 }
+
+torch::Tensor static_kv_decode_fwd(
+    torch::Tensor q,               // [B, H, 1, D]
+    torch::Tensor k_buf,           // [B, H_kv, cap, D]
+    torch::Tensor v_buf,           // [B, H_kv, cap, D]
+    torch::Tensor write_pos,       // [1] or [] int64 on GPU
+    int64_t window_size,           // 0 for full GQA, >0 for SWA
+    torch::Tensor slot_pos,        // [cap] int64 or empty
+    torch::Tensor valid_mask_buf   // [B, cap] bool or empty
+) {
+    TORCH_CHECK(q.is_cuda() && k_buf.is_cuda() && v_buf.is_cuda(), "static_kv_decode requires CUDA tensors");
+    TORCH_CHECK(q.dim() == 4 && q.size(2) == 1, "static_kv_decode expects q [B, H, 1, D]");
+    TORCH_CHECK(k_buf.dim() == 4 && v_buf.dim() == 4, "static_kv_decode expects k_buf/v_buf [B, H_kv, cap, D]");
+    TORCH_CHECK(k_buf.scalar_type() == v_buf.scalar_type(), "k_buf and v_buf dtypes must match");
+    TORCH_CHECK(write_pos.is_cuda() && write_pos.scalar_type() == torch::kInt64 && write_pos.numel() >= 1,
+                "write_pos must be a non-empty CUDA int64 tensor");
+
+    const at::cuda::CUDAGuard device_guard(q.device());
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+
+    const int B = static_cast<int>(q.size(0));
+    const int H = static_cast<int>(q.size(1));
+    const int D = static_cast<int>(q.size(3));
+    const int H_kv = static_cast<int>(k_buf.size(1));
+    const int cap = static_cast<int>(k_buf.size(2));
+    TORCH_CHECK(H_kv > 0 && (H % H_kv) == 0, "H must be divisible by H_kv");
+    TORCH_CHECK(D >= 1 && D <= 256, "static_kv_decode supports 1 <= D <= 256");
+    TORCH_CHECK(window_size == 0 || (slot_pos.numel() >= cap && slot_pos.scalar_type() == torch::kInt64),
+                "SWA static_kv_decode requires slot_pos [cap] int64");
+
+    auto out = torch::empty_like(q);
+    if (B == 0 || H == 0 || cap == 0 || D == 0) {
+        out.zero_();
+        return out;
+    }
+
+    auto q_c = q.contiguous();
+    auto k_c = k_buf.contiguous();
+    auto v_c = v_buf.contiguous();
+    auto wp_c = write_pos.contiguous();
+    const bool has_sp = (window_size > 0) && (slot_pos.numel() > 0);
+    auto sp_c = has_sp ? slot_pos.contiguous() : slot_pos;
+    const bool has_vm = valid_mask_buf.numel() > 0;
+    auto vm_c = has_vm ? valid_mask_buf.to(torch::kBool).contiguous() : valid_mask_buf;
+
+    const int BH = B * H;
+    const int q_dt = scalar_type_to_tag(q_c.scalar_type());
+
+    // Static split-KV heuristic (independent of write_pos -> 100% CUDA-Graph-safe)
+    int num_splits = 1;
+    if (cap > 256) {
+        const int max_by_cap = std::min(32, (cap + 127) / 128);
+        const int want = (64 + BH - 1) / std::max(1, BH);
+        num_splits = std::max(1, std::min(max_by_cap, want));
+        if (cap >= 2048 && num_splits < 4) {
+            num_splits = std::min(max_by_cap, 4);
+        }
+    }
+
+    auto f32_opts = q_c.options().dtype(torch::kFloat32);
+    auto part_o = (num_splits > 1) ? torch::empty({BH, num_splits, D}, f32_opts) : torch::empty({0}, f32_opts);
+    auto part_m = (num_splits > 1) ? torch::empty({BH, num_splits}, f32_opts) : torch::empty({0}, f32_opts);
+    auto part_l = (num_splits > 1) ? torch::empty({BH, num_splits}, f32_opts) : torch::empty({0}, f32_opts);
+
+    const dim3 grid(BH, num_splits);
+    const int64_t* sp_ptr = has_sp ? sp_c.data_ptr<int64_t>() : nullptr;
+    const bool* vm_ptr = has_vm ? vm_c.data_ptr<bool>() : nullptr;
+    float* po_ptr = (num_splits > 1) ? part_o.data_ptr<float>() : nullptr;
+    float* pm_ptr = (num_splits > 1) ? part_m.data_ptr<float>() : nullptr;
+    float* pl_ptr = (num_splits > 1) ? part_l.data_ptr<float>() : nullptr;
+
+    AT_DISPATCH_FLOATING_TYPES_AND2(
+        at::ScalarType::Half, at::ScalarType::BFloat16, k_c.scalar_type(), "static_kv_decode_fwd", [&] {
+            if (D <= 64) {
+                static_kv_decode_split_kernel<scalar_t, 2><<<grid, 128, 0, stream>>>(
+                    q_c.data_ptr(), k_c.data_ptr<scalar_t>(), v_c.data_ptr<scalar_t>(),
+                    wp_c.data_ptr<int64_t>(), sp_ptr, vm_ptr,
+                    out.data_ptr(), po_ptr, pm_ptr, pl_ptr,
+                    H, H_kv, cap, D, static_cast<int>(window_size), num_splits, q_dt
+                );
+            } else if (D <= 128) {
+                static_kv_decode_split_kernel<scalar_t, 4><<<grid, 128, 0, stream>>>(
+                    q_c.data_ptr(), k_c.data_ptr<scalar_t>(), v_c.data_ptr<scalar_t>(),
+                    wp_c.data_ptr<int64_t>(), sp_ptr, vm_ptr,
+                    out.data_ptr(), po_ptr, pm_ptr, pl_ptr,
+                    H, H_kv, cap, D, static_cast<int>(window_size), num_splits, q_dt
+                );
+            } else {
+                static_kv_decode_split_kernel<scalar_t, 8><<<grid, 128, 0, stream>>>(
+                    q_c.data_ptr(), k_c.data_ptr<scalar_t>(), v_c.data_ptr<scalar_t>(),
+                    wp_c.data_ptr<int64_t>(), sp_ptr, vm_ptr,
+                    out.data_ptr(), po_ptr, pm_ptr, pl_ptr,
+                    H, H_kv, cap, D, static_cast<int>(window_size), num_splits, q_dt
+                );
+            }
+        }
+    );
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    if (num_splits > 1) {
+        const int red_threads = ((D + 31) / 32) * 32;
+        static_kv_decode_reduce_kernel<<<BH, red_threads, 0, stream>>>(
+            po_ptr, pm_ptr, pl_ptr, out.data_ptr(), num_splits, D, q_dt
+        );
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return out;
+}
 """
 
 _CPP_DECL = """
@@ -2956,6 +3390,11 @@ torch::Tensor delta_t1_post_fwd(
 torch::Tensor delta_salted_route_fwd(
     torch::Tensor base_dir, torch::Tensor salt, bool dual_hash, double scale
 );
+torch::Tensor static_kv_decode_fwd(
+    torch::Tensor q, torch::Tensor k_buf, torch::Tensor v_buf,
+    torch::Tensor write_pos, int64_t window_size,
+    torch::Tensor slot_pos, torch::Tensor valid_mask_buf
+);
 """
 
 
@@ -3009,7 +3448,7 @@ def get_delta_cuda_module():
         if os.name == "nt":
             extra_cuda.append("-allow-unsupported-compiler")
         return load_inline(
-            name="shrf_delta_cuda_v5_p3_w6",
+            name="shrf_delta_cuda_v6_audit",
             cpp_sources=[_CPP_DECL],
             cuda_sources=[_CUDA_SOURCE],
             functions=[
@@ -3025,6 +3464,7 @@ def get_delta_cuda_module():
                 "delta_t1_prep_fwd",
                 "delta_t1_post_fwd",
                 "delta_salted_route_fwd",
+                "static_kv_decode_fwd",
             ],
             extra_cuda_cflags=extra_cuda,
             verbose=False,
@@ -3538,6 +3978,35 @@ if _HAS_TORCH_LIBRARY_CUSTOM_OP:
         scale: float,
     ) -> torch.Tensor:
         return base_dir.new_empty((salt.shape[0], base_dir.shape[0], base_dir.shape[1], base_dir.shape[2]))
+
+    @torch.library.custom_op("shrf::static_kv_decode_op", mutates_args=())
+    def _static_kv_decode_op(
+        q: torch.Tensor,
+        k_buf: torch.Tensor,
+        v_buf: torch.Tensor,
+        write_pos: torch.Tensor,
+        window_size: int,
+        slot_pos: torch.Tensor,
+        valid_mask_buf: torch.Tensor,
+    ) -> torch.Tensor:
+        mod = get_delta_cuda_module()
+        if mod is None:
+            raise RuntimeError("CUDA delta module unavailable")
+        return mod.static_kv_decode_fwd(
+            q, k_buf, v_buf, write_pos, window_size, slot_pos, valid_mask_buf,
+        )
+
+    @_static_kv_decode_op.register_fake
+    def _(
+        q: torch.Tensor,
+        k_buf: torch.Tensor,
+        v_buf: torch.Tensor,
+        write_pos: torch.Tensor,
+        window_size: int,
+        slot_pos: torch.Tensor,
+        valid_mask_buf: torch.Tensor,
+    ) -> torch.Tensor:
+        return q.new_empty(q.shape)
 else:  # pragma: no cover - fallback for PyTorch < 2.4 without torch.library.custom_op
     class _DeltaScanFallbackFn(torch.autograd.Function):
         @staticmethod
@@ -3619,8 +4088,28 @@ def _cuda_module_available() -> bool:
     return get_delta_cuda_module() is not None
 
 
+_SM_COUNT_CACHE: dict[int, int] = {}
+
+
+def _cuda_sm_count(device: torch.device) -> int:
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return 16
+    idx = 0 if device.index is None else int(device.index)
+    cached = _SM_COUNT_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    if torch.compiler.is_compiling():
+        return 16
+    try:
+        cnt = int(torch.cuda.get_device_properties(idx).multi_processor_count)
+    except Exception:
+        cnt = 16
+    _SM_COUNT_CACHE[idx] = cnt
+    return cnt
+
+
 def _should_use_wy_scan(k: torch.Tensor, v: torch.Tensor, *, return_pred: bool = False) -> bool:
-    """Dispatch large-state long-sequence scans to Chunkwise WY GEMMs where strictly faster & lower VRAM."""
+    """Dispatch large-state or low-BH long-sequence scans to Chunkwise WY GEMMs where faster."""
     length = k.shape[2]
     r = k.shape[3]
     q_dim = v.shape[-1]
@@ -3628,7 +4117,42 @@ def _should_use_wy_scan(k: torch.Tensor, v: torch.Tensor, *, return_pred: bool =
         return length >= 2 and r <= 128
     if q_dim > 128 or r > 64:
         return length >= 2 and r <= 128
-    return r >= 32 and length >= 64
+    if r >= 32:
+        return length >= 64
+    bh = k.shape[0] * k.shape[1]
+    return length >= 256 and bh < _cuda_sm_count(k.device)
+
+
+def is_cuda_static_kv_decode_available() -> bool:
+    """Return True if the CUDA FlashDecoding static KV-cache kernel is compiled and ready."""
+    return _cuda_module_available()
+
+
+def cuda_static_kv_decode(
+    q: torch.Tensor,
+    k_buf: torch.Tensor,
+    v_buf: torch.Tensor,
+    write_pos: torch.Tensor,
+    window_size: int = 0,
+    slot_pos: torch.Tensor | None = None,
+    valid_mask_buf: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """CUDA-Graph-safe split-KV FlashDecoding over static GQA/SWA buffers with zero host syncs.
+
+    Args:
+        q: ``[B, H, 1, D]`` query tensor (``D <= 256``).
+        k_buf: ``[B, H_kv, cap, D]`` static key cache buffer.
+        v_buf: ``[B, H_kv, cap, D]`` static value cache buffer.
+        write_pos: ``[1]`` (or scalar) GPU ``int64`` tensor holding the newest written token index.
+        window_size: ``0`` for full causal GQA (`0..write_pos`), ``> 0`` for SWA ring buffer.
+        slot_pos: optional ``[cap]`` GPU ``int64`` ring-slot positions (required when ``window_size > 0``).
+        valid_mask_buf: optional ``[B, cap]`` GPU ``bool`` validity mask (for left-padded prompts).
+    """
+    sp = q.new_empty((0,), dtype=torch.long) if slot_pos is None else slot_pos
+    vm = q.new_empty((0,), dtype=torch.bool) if valid_mask_buf is None else valid_mask_buf
+    if _HAS_TORCH_LIBRARY_CUSTOM_OP:
+        return torch.ops.shrf.static_kv_decode_op(q, k_buf, v_buf, write_pos, int(window_size), sp, vm)
+    return get_delta_cuda_module().static_kv_decode_fwd(q, k_buf, v_buf, write_pos, int(window_size), sp, vm)
 
 
 def cuda_delta_scan_available(k: torch.Tensor, v: torch.Tensor, state: torch.Tensor | None = None) -> bool:

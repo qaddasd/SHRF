@@ -88,6 +88,31 @@
 \definecolor{codeCom}{HTML}{2E7D5B}
 \definecolor{codeStr}{HTML}{B45309}
 
+% ---- Shared Kimi Linear / Classic arXiv Pastel & Muted Editorial Palette ----
+\definecolor{kimiInk}{HTML}{1A1A1A}         % Crisp black outline & regular serif ink
+\definecolor{kimiBg}{HTML}{F3F3F3}          % Soft warm neutral gray rounded outer frame
+\definecolor{kimiNorm}{HTML}{FAF5CC}        % Soft butter-cream (Norm / Router)
+\definecolor{kimiAttn}{HTML}{E5B8B8}        % Dusty rose (GQA / MLA / FlashDecode)
+\definecolor{kimiDelta}{HTML}{FDEBD6}       % Warm peach/apricot (SHRF-Omega / KDA core)
+\definecolor{kimiMoE}{HTML}{CFE8FA}         % Powder sky-blue (MoE / Graph / Cache)
+\definecolor{kimiShared}{HTML}{D5EDD9}      % Soft sage-mint (Linear / Shared Expert / Output)
+\definecolor{kimiRouted}{HTML}{E3E5F5}      % Soft lavender-periwinkle (Conv / L2 / Routed Slots)
+\definecolor{kimiProj}{HTML}{F7D9D9}        % Soft blush (trapezoid projections)
+\definecolor{kimiProjGreen}{HTML}{DFEFE0}   % Pale mint (gate trapezoid)
+\definecolor{kimiBar}{HTML}{E6A56B}         % Soft warm orange (mini router histogram)
+\definecolor{acadBlue}{HTML}{4C78A8}        % Muted steel blue (primary editorial series)
+\definecolor{acadBlueLight}{HTML}{A6C2DF}   % Soft steel blue fill
+\definecolor{acadRose}{HTML}{C85A53}        % Muted dusty rose (highlight series)
+\definecolor{acadRoseLight}{HTML}{E8B6B3}   % Soft dusty rose fill
+\definecolor{acadTeal}{HTML}{4B9A85}        % Muted sage-teal (Rust / secondary series)
+\definecolor{acadTealLight}{HTML}{A9D4C8}   % Soft sage-teal fill
+\definecolor{acadAmber}{HTML}{D48A3B}       % Muted warm ochre
+\definecolor{acadAmberLight}{HTML}{F2D3A8}  % Soft warm ochre fill
+\definecolor{acadPlum}{HTML}{7E6BA8}        % Muted academic plum
+\definecolor{acadPlumLight}{HTML}{D0C7E6}   % Soft academic plum fill
+\definecolor{acadSlate}{HTML}{8C96A0}       % Muted neutral slate
+\definecolor{acadGrayLight}{HTML}{DCDFE4}   % Light neutral baseline fill
+
 % ---- TikZ & PGFPlots (Strictly Pure White Background) ----
 \usepackage{tikz}
 \usetikzlibrary{arrows.meta,positioning,calc,shapes.geometric,fit,backgrounds,patterns,decorations.pathreplacing}
@@ -101,7 +126,7 @@
   citecolor=manusBlueDeep,
   urlcolor=manusBlueDeep,
   pdfauthor={Manus Labs Research Team},
-  pdftitle={SHRF and SHRF-Omega v3: Dual-Mode Householder Delta-Forest, Randomized Associative Routing, and Zero-Dependency Native Rust Inference}
+  pdftitle={SHRF and SHRF-Omega v3/v4: Dual-Mode Householder Delta-Forest, Randomized Associative Routing, FlashDecoding v6, Numerical Hardening, and Native Rust Inference}
 ]{hyperref}
 
 % ---- Classic Kimi-Linear Serif Section Hierarchy ----
@@ -126,7 +151,7 @@
 \fancyhead[L]{%
   \raisebox{-0.22\height}{\includegraphics[height=9.2pt]{assets/manus_logo.png}}%
   \hspace{5pt}{\color{manusMuted}\rule[-2pt]{0.5pt}{10pt}}\hspace{5pt}%
-  {\small\color{manusInk}SHRF \& SHRF-Omega v3: Dual-Mode Householder Delta-Forest}%
+  {\small\color{manusInk}SHRF \& SHRF-Omega v3/v4: Dual-Mode Householder Delta-Forest}%
 }
 \fancyhead[R]{\small\scshape\color{manusInk}Technical Report}
 \fancyfoot[C]{\small\thepage}
@@ -265,7 +290,7 @@
   belowskip=2pt
 }
 
-% ---- SWE-2 Pure-White Plot Style & Direct Pill Badge Style ----
+% ---- SWE-2 Pure-White Plot Style & Direct Pill Badge Style (retained for legacy figures) ----
 \pgfplotsset{
   sweWhite/.style={
     axis background/.style={fill=white},
@@ -276,6 +301,20 @@
     label style={font=\sffamily\scriptsize\bfseries, color=manusInk},
     tick label style={font=\sffamily\scriptsize, color=manusSlate},
     title style={font=\sffamily\footnotesize\bfseries, color=manusInk, at={(0,1.03)}, anchor=south west},
+    clip=false
+  },
+  % ---- Classic arXiv / Kimi Academic Editorial Plot Style ----
+  arxivAcademic/.style={
+    axis background/.style={fill=white},
+    axis lines*=left,
+    axis line style={draw=kimiInk, line width=0.65pt},
+    tick style={draw=kimiInk, line width=0.55pt, major tick length=2.8pt},
+    major grid style={dotted, color=black!20, line width=0.5pt},
+    grid=major,
+    label style={font=\rmfamily\scriptsize, color=kimiInk},
+    tick label style={font=\rmfamily\scriptsize, color=kimiInk},
+    title style={font=\rmfamily\footnotesize, color=kimiInk, at={(0.5,1.02)}, anchor=south},
+    legend style={font=\rmfamily\scriptsize, draw=kimiInk!65, line width=0.45pt, fill=white, inner sep=2.5pt},
     clip=false
   }
 }
@@ -295,6 +334,58 @@
     rounded corners=1.2pt,
     fill=peerBot,
     text=manusSlate
+  },
+  % ---- Shared Kimi Linear Classic arXiv Circuit Diagram Styles ----
+  kimiFrame/.style={
+    draw=kimiInk,
+    line width=0.85pt,
+    fill=kimiBg,
+    rounded corners=8pt,
+    inner sep=7pt
+  },
+  kimiBox/.style={
+    draw=kimiInk,
+    line width=0.8pt,
+    rounded corners=3.5pt,
+    font=\rmfamily\fontsize{7.5}{9}\selectfont,
+    text=kimiInk,
+    align=center,
+    inner xsep=5.5pt,
+    inner ysep=3.0pt,
+    minimum height=14.5pt
+  },
+  kimiOp/.style={
+    circle,
+    draw=kimiInk,
+    line width=0.85pt,
+    fill=white,
+    inner sep=0.4pt,
+    minimum size=8.5pt,
+    font=\rmfamily\scriptsize,
+    text=kimiInk
+  },
+  kimiAct/.style={
+    circle,
+    draw=kimiInk,
+    line width=0.75pt,
+    fill=white,
+    inner sep=0.4pt,
+    minimum size=8.0pt,
+    font=\rmfamily\fontsize{6.2}{6.8}\selectfont,
+    text=kimiInk
+  },
+  kimiArrow/.style={
+    -{Stealth[length=4pt, width=2.8pt]},
+    line width=0.85pt,
+    draw=kimiInk,
+    rounded corners=3.5pt
+  },
+  kimiDash/.style={
+    densely dashed,
+    -{Stealth[length=4pt, width=2.8pt]},
+    line width=0.85pt,
+    draw=kimiInk,
+    rounded corners=4pt
   }
 }
 
@@ -359,9 +450,9 @@
   % Clean, straight, centered brand mark above the top rule (never drooping inline!)
   \includegraphics[height=20pt]{assets/manus_logo.png}\\[6pt]
   \rule{\linewidth}{1.5pt}\\[7pt]
-  {\Large\scshape SHRF \& SHRF-Omega v3:\\[2pt]
+  {\Large\scshape SHRF \& SHRF-Omega v3/v4:\\[2pt]
   Dual-Mode Householder Delta-Forest, Randomized Associative Routing,\\[1pt]
-  and Zero-Dependency Native Rust Inference}\\[6pt]
+  FlashDecoding v6, Numerical Hardening, and Native Rust Inference}\\[6pt]
   \rule{\linewidth}{1.5pt}\\[6pt]
   {\small\scshape Technical Report of Manus Labs}\\[6pt]
   {\normalsize\bfseries Manus Labs Research Team}\\[3pt]

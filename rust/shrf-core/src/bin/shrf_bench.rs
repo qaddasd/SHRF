@@ -54,10 +54,11 @@ fn bench_model(
 
     let mut last_logits = vec![0.0f32; vocab];
     let t_pf = Instant::now();
-    if !eng.prefill_hidden_batch(&prompt[..prompt.len() - 1])
-        || !eng.step_token(*prompt.last().unwrap(), &mut last_logits)
-    {
+    if prompt.len() > 1 && !eng.prefill_hidden_batch(&prompt[..prompt.len() - 1]) {
         return Err("prefill benchmark failed".into());
+    }
+    if !eng.step_token(*prompt.last().unwrap(), &mut last_logits) {
+        return Err("prefill benchmark step failed".into());
     }
     let dt_pf = t_pf.elapsed().as_secs_f64();
     let prefill_tok_s = (prefill_len as f64) / dt_pf.max(1e-9);
@@ -69,7 +70,9 @@ fn bench_model(
 
     // Measure single-token decode
     for t in 0..4usize {
-        eng.step_token(((t * 7 + 1) % vocab) as u32, &mut last_logits);
+        if !eng.step_token(((t * 7 + 1) % vocab) as u32, &mut last_logits) {
+            return Err("decode warmup step failed".into());
+        }
     }
     let t_dec = Instant::now();
     for t in 0..decode_steps {
@@ -83,10 +86,17 @@ fn bench_model(
 
     // Compute deterministic parity logits on fresh state for accurate F32 vs Q8/Q4 comparison
     eng.reset();
-    let parity_prompt = [3u32, 11, 29, 47, 5, 19, 37, 61];
-    eng.prefill_hidden_batch(&parity_prompt[..parity_prompt.len() - 1]);
+    let parity_prompt: Vec<u32> = [3u32, 11, 29, 47, 5, 19, 37, 61]
+        .iter()
+        .map(|&tok| tok % (vocab as u32))
+        .collect();
+    if !eng.prefill_hidden_batch(&parity_prompt[..parity_prompt.len() - 1]) {
+        return Err("parity prefill failed".into());
+    }
     let mut parity_logits = vec![0.0f32; vocab];
-    eng.step_token(*parity_prompt.last().unwrap(), &mut parity_logits);
+    if !eng.step_token(*parity_prompt.last().unwrap(), &mut parity_logits) {
+        return Err("parity step failed".into());
+    }
     let cos_parity = match ref_logits {
         Some(r) => cosine_sim(r, &parity_logits),
         None => cos_vs_f32,
@@ -250,6 +260,16 @@ fn bench_simd_recall(n_entries: usize, dim: usize, queries: usize) -> SimdRecall
     }
 }
 
+fn parse_pos_usize(flag: &str, raw: &str) -> usize {
+    match raw.parse::<usize>() {
+        Ok(v) if v >= 1 => v,
+        _ => {
+            eprintln!("Invalid {flag} value {raw:?} (expected integer >= 1)");
+            std::process::exit(2);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut layers = 8usize;
@@ -264,23 +284,23 @@ fn main() {
         match args[i].as_str() {
             "--layers" if i + 1 < args.len() => {
                 i += 1;
-                layers = args[i].parse().unwrap_or(8);
+                layers = parse_pos_usize("--layers", &args[i]);
             }
             "--d-model" if i + 1 < args.len() => {
                 i += 1;
-                d_model = args[i].parse().unwrap_or(512);
+                d_model = parse_pos_usize("--d-model", &args[i]);
             }
             "--vocab" if i + 1 < args.len() => {
                 i += 1;
-                vocab = args[i].parse().unwrap_or(4096);
+                vocab = parse_pos_usize("--vocab", &args[i]);
             }
             "--steps" if i + 1 < args.len() => {
                 i += 1;
-                steps = args[i].parse().unwrap_or(48);
+                steps = parse_pos_usize("--steps", &args[i]);
             }
             "--prefill" if i + 1 < args.len() => {
                 i += 1;
-                prefill = args[i].parse().unwrap_or(64);
+                prefill = parse_pos_usize("--prefill", &args[i]);
             }
             "--json" => json_mode = true,
             "--help" | "-h" => {

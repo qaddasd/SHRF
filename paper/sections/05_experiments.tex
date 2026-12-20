@@ -9,7 +9,7 @@ All primary benchmarks below were executed directly on merged \texttt{main} (com
 \begin{itemize}[leftmargin=16pt, itemsep=1.5pt, topsep=2pt]
   \item \textbf{GPU Platform:} NVIDIA GeForce GTX~1650 ($4{,}095.7$\,MiB GDDR5, Turing SM~7.5, no FP16 Tensor Cores), PyTorch~\texttt{2.6.0+cu124}, CUDA~\texttt{12.4}, Python~\texttt{3.10.11}.
   \item \textbf{CPU Platform:} Intel Core i5-10400F @ $2.90$\,GHz (6C/12T, AVX2+FMA), $16$\,GB RAM, Windows x86\_64, zero-dependency Rust \texttt{shrf-core} compiled with \texttt{--release} (\texttt{opt-level=3, lto=true, codegen-units=1}).
-  \item \textbf{Automated Verification Gates:} \textbf{479/479} \texttt{pytest} tests $+$ \textbf{161} subtests ($0$ failed, $0$ skipped), \textbf{37/37} \texttt{cargo test --release}, \textbf{0} \texttt{ruff} lint errors, \textbf{0} \texttt{cargo clippy -D warnings}, and green end-to-end self-tests on both \texttt{shrf-cli} (\texttt{f32\_vs\_q8\_cos=0.99993}, \texttt{f32\_vs\_q4\_cos=0.99299}) and \texttt{shrf-serve} (HTTP/1.1 + SSE streaming).
+  \item \textbf{Automated Verification Gates:} \textbf{479/479} pre-Wave-4 \texttt{pytest} tests expanded in Wave~4 (\S\ref{sec:exp_wave4}) to \textbf{545} CUDA / \textbf{481} CPU \texttt{pytest} tests $+$ \textbf{161} subtests ($0$ failed), \textbf{50/50} \texttt{cargo test --locked}, \textbf{36/36} adversarial stress probes ($27$ CPU $+$ $9$ CUDA), \textbf{0} \texttt{ruff} lint errors, \textbf{0} \texttt{cargo clippy -D warnings}, and green end-to-end self-tests on both \texttt{shrf-cli} (\texttt{f32\_vs\_q8\_cos=0.99991}, \texttt{f32\_vs\_q4\_cos=0.99346}) and \texttt{shrf-serve} (decoupled HTTP/1.1 + SSE streaming).
 \end{itemize}
 
 \subsection{Parameter-Matched Architecture Ablations (Benchmarks A--D)}
@@ -141,7 +141,7 @@ Benchmark~\textbf{C (Real-Code Packed LM)} trains on $133$ Python stdlib files a
     \node[anchor=north, font=\sffamily\scriptsize\bfseries, text=manusInk] at (1.59, -0.14) {(d) Code LM PPL ($\downarrow$)};
   \end{scope}
 \end{tikzpicture}
-\caption{\textbf{Parameter-matched 4L $d{=}128$ ablation breakdown} (pure-white MiniMax M4 style). Extending $\beta_t \in (0, 2]$ lifts unseen tail Mod-2 accuracy from $49.8\%$ to $99.6\%$; removing \texttt{write\_lag=1} and enabling \texttt{prior\_surprise} boosts Copy-6 Exact-6 by $>11\times$ over \texttt{omega\_v2} ($2.6\% \to 29.7\%$) and $>59\times$ over \texttt{gqa} ($0.5\% \to 29.7\%$) while improving held-out Code PPL ($6.63 \to 5.12$).}
+\caption{\textbf{Parameter-matched 4L $d{=}128$ ablation breakdown.} Extending $\beta_t \in (0, 2]$ lifts unseen tail Mod-2 accuracy from $49.8\%$ to $99.6\%$; removing \texttt{write\_lag=1} and enabling \texttt{prior\_surprise} boosts Copy-6 Exact-6 by $>11\times$ over \texttt{omega\_v2} ($2.6\% \to 29.7\%$) and $>59\times$ over \texttt{gqa} ($0.5\% \to 29.7\%$) while improving held-out Code PPL ($6.63 \to 5.12$).}
 \label{fig:ablation_bars}
 \end{figure}
 
@@ -258,7 +258,7 @@ Table~\ref{tab:scaling} and Figure~\ref{fig:scaling_swe} report single-layer for
     \node[swePill, fill=accentEmerald, anchor=south] at (axis cs:3.02, 420) {Omega-v2 (569\,MiB)};
   \end{axis}
 \end{tikzpicture}
-\caption{\textbf{Long-context training throughput and VRAM scaling} (pure-white SWE-2 style, FP16-AMP, 1L, $d{=}512, B{=}1$). Direct-labeled curves highlight SHRF-Omega v3/v2 against muted baselines: throughput stays flat to $T{=}32\text{K}$ ($7.8\times$--$18.7\times$ over quadratic GQA) while Broadcast Associative WY cuts peak $r{=}q{=}64$ VRAM by $3.61\times$.}
+\caption{\textbf{Long-context training throughput and VRAM scaling} (FP16-AMP, 1L, $d{=}512, B{=}1$). Throughput stays flat to $T{=}32\text{K}$ ($7.8\times$--$18.7\times$ over quadratic GQA) while Broadcast Associative WY cuts peak $r{=}q{=}64$ VRAM by $3.61\times$.}
 \label{fig:scaling_swe}
 \end{figure}
 
@@ -326,14 +326,14 @@ Table~\ref{tab:scaling} and Figure~\ref{fig:scaling_swe} report single-layer for
     \node[anchor=north, font=\sffamily\scriptsize\bfseries, text=manusInk] at (1.94, -0.14) {(c) Chunked CE VRAM (MiB $\downarrow$, 5.1$\times$)};
   \end{scope}
 \end{tikzpicture}
-\caption{\textbf{Systems kernel progression across Waves 1--3} (pure-white MiniMax M4 style). \textbf{(a)}~Broadcast Associative WY + packed layout + adaptive \texttt{\_FP32LinearFn} lifts $r{=}q{=}64$ $T{=}32\text{K}$ AMP speed $4.35\times$ ($8.4\text{K} \to 36.7\text{K}$\,tok/s). \textbf{(b)}~Batched \texttt{unfold} SWA accelerates $W{=}256$ sliding-window attention $3.18\times$ at $T{=}32\text{K}$. \textbf{(c)}~Custom autograd \texttt{chunked\_cross\_entropy} cuts logits VRAM $3.85\times$ (FP32) and $5.10\times$ (FP16).}
+\caption{\textbf{Systems kernel progression across Waves 1--3.} \textbf{(a)}~Broadcast Associative WY + packed layout + adaptive \texttt{\_FP32LinearFn} lifts $r{=}q{=}64$ $T{=}32\text{K}$ AMP speed $4.35\times$ ($8.4\text{K} \to 36.7\text{K}$\,tok/s). \textbf{(b)}~Batched \texttt{unfold} SWA accelerates $W{=}256$ sliding-window attention $3.18\times$ at $T{=}32\text{K}$. \textbf{(c)}~Custom autograd \texttt{chunked\_cross\_entropy} cuts logits VRAM $3.85\times$ (FP32) and $5.10\times$ (FP16).}
 \label{fig:wave_evolution}
 \end{figure}
 
 \subsection{Static-Cache Pinned-AMP CUDA Graph Decode (\texorpdfstring{$B{=}1$ and $B{=}4$}{B=1 and B=4})}
 \label{sec:exp_decode}
 
-Table~\ref{tab:decode} reports full 8-layer $d{=}512$ ($V{=}4{,}096$) autoregressive decode across all \textbf{30/30} \texttt{(model, precision, batch)} combinations---every single run verified \texttt{use\_cuda\_graph=True} and \textbf{100\% exact greedy token match} against eager decoding. Figure~\ref{fig:decode_stacked}(a) decomposes $B{=}1$ FP16-AMP latency in the pure-white SWE-2 horizontal stacked style, showing how eliminating CPU launch stalls and per-step AMP weight casts compresses \texttt{omega\_v2} latency from $18.66$\,ms ($53.6$\,tok/s) down to \textbf{2.31\,ms (432.5\,tok/s, 8.06$\times$ vs.\ eager and 11.6$\times$ vs.\ the $37.4$\,tok/s audit baseline)}, while Figure~\ref{fig:decode_stacked}(b) highlights $B{=}4$ FP32 batched throughput reaching \textbf{1,492.9\,tok/s}.
+Table~\ref{tab:decode} reports full 8-layer $d{=}512$ ($V{=}4{,}096$) autoregressive decode across all \textbf{30/30} \texttt{(model, precision, batch)} combinations---every single run verified \texttt{use\_cuda\_graph=True} and \textbf{100\% exact greedy token match} against eager decoding. Figure~\ref{fig:decode_stacked}(a) decomposes $B{=}1$ FP16-AMP latency, showing how eliminating CPU launch stalls and per-step AMP weight casts compresses \texttt{omega\_v2} latency from $18.66$\,ms ($53.6$\,tok/s) down to \textbf{2.31\,ms (432.5\,tok/s, 8.06$\times$ vs.\ eager and 11.6$\times$ vs.\ the $37.4$\,tok/s audit baseline)}, while Figure~\ref{fig:decode_stacked}(b) highlights $B{=}4$ FP32 batched throughput reaching \textbf{1,492.9\,tok/s}.
 
 \begin{table}[ht!]
 \centering
@@ -434,7 +434,7 @@ Table~\ref{tab:decode} reports full 8-layer $d{=}512$ ($V{=}4{,}096$) autoregres
     \node[anchor=north, font=\sffamily\tiny, text=manusSlate] at (2.80, -0.18) {All 30/30 GPU decode runs verified 100\% exact greedy token match};
   \end{scope}
 \end{tikzpicture}
-\caption{\textbf{Autoregressive CUDA Graph decode analysis on a pure-white canvas.} \textbf{(a)}~SWE-2 horizontal stacked latency breakdown showing how eliminating CPU launch stalls and per-step AMP weight recasts cuts $B{=}1$ \texttt{omega\_v2} latency $8.1\times$ ($18.7 \to 2.31$\,ms). \textbf{(b)}~Batched $B{=}4$ FP32 static CUDA Graph throughput reaches $1{,}133$--$1{,}493$\,tok/s across all SHRF presets ($4.88\times$--$5.85\times$ over eager).}
+\caption{\textbf{Autoregressive CUDA Graph decode analysis.} \textbf{(a)}~Horizontal stacked latency breakdown showing how eliminating CPU launch stalls and per-step AMP weight recasts cuts $B{=}1$ \texttt{omega\_v2} latency $8.1\times$ ($18.7 \to 2.31$\,ms). \textbf{(b)}~Batched $B{=}4$ FP32 static CUDA Graph throughput reaches $1{,}133$--$1{,}493$\,tok/s across all SHRF presets ($4.88\times$--$5.85\times$ over eager).}
 \label{fig:decode_stacked}
 \end{figure}
 
@@ -563,7 +563,7 @@ Tables~\ref{tab:bench_e}--\ref{tab:rust_bench} and Figures~\ref{fig:collision_ru
     \node[anchor=north, font=\sffamily\scriptsize\bfseries, text=manusInk] at (1.74, -0.14) {(c) \texttt{EpisodicStore} Collisions (6.44$\times$)};
   \end{scope}
 \end{tikzpicture}
-\caption{\textbf{Adversarial collision robustness and native Rust throughput} (pure-white MiniMax M4 style). \textbf{(a)}~Salted SORF lifts non-overwritten retention by $+66$--$68$\,pp under clustered keys. \textbf{(b)}~Zero-dep Rust \texttt{Q4\_0} achieves $720$--$1{,}265$\,tok/s on CPU. \textbf{(c)}~Keyed SipHash-1-3 delivers $10.04\text{M}$\,ops/s ($342\times$ shorter probes than FNV-1a).}
+\caption{\textbf{Adversarial collision robustness and native Rust throughput.} \textbf{(a)}~Salted SORF lifts non-overwritten retention by $+66$--$68$\,pp under clustered keys. \textbf{(b)}~Zero-dep Rust \texttt{Q4\_0} achieves $720$--$1{,}265$\,tok/s on CPU. \textbf{(c)}~Keyed SipHash-1-3 delivers $10.04\text{M}$\,ops/s ($342\times$ shorter probes than FNV-1a).}
 \label{fig:collision_rust}
 \end{figure}
 
@@ -645,7 +645,7 @@ Tables~\ref{tab:bench_e}--\ref{tab:rust_bench} and Figures~\ref{fig:collision_ru
     \node[font=\sffamily\tiny\bfseries, text=manusBlueDeep, anchor=south] at (axis cs:2.00, 46) {38.1\,$\mu$s};
   \end{axis}
 \end{tikzpicture}
-\caption{\textbf{Native Rust weight compression and AVX2+FMA episodic SIMD recall} (pure-white SWE-2 style). \textbf{(a)}~Block-32 \texttt{Q4\_0} cuts 8L $d{=}512$ \texttt{hybrid\_v3} resident weights $6.0\times$ ($105.7 \to 17.7$\,MiB) while retaining sensitive embeddings and gates at \texttt{Q8\_0}. \textbf{(b)}~Vectorized AVX2+FMA approximate top-$5$ recall over $N{=}256$--$4{,}096$ $128$-dim vectors stays strictly sub-$210\,\mu\text{s}$ on CPU.}
+\caption{\textbf{Native Rust weight compression and AVX2+FMA episodic SIMD recall.} \textbf{(a)}~Block-32 \texttt{Q4\_0} cuts 8L $d{=}512$ \texttt{hybrid\_v3} resident weights $6.0\times$ ($105.7 \to 17.7$\,MiB) while retaining sensitive embeddings and gates at \texttt{Q8\_0}. \textbf{(b)}~Vectorized AVX2+FMA approximate top-$5$ recall over $N{=}256$--$4{,}096$ $128$-dim vectors stays strictly sub-$210\,\mu\text{s}$ on CPU.}
 \label{fig:rust_mem_simd}
 \end{figure}
 
@@ -858,22 +858,22 @@ Synthetic Recall (Seed 73) & MQAR / Alias / Induction / Cluster / Needle & Query
 }
 \end{table}
 
-\subsection{End-to-End Engineering Evolution (\texorpdfstring{\texttt{705ec3d} $\to$ \texttt{bdc8aaa}}{705ec3d to bdc8aaa})}
+\subsection{End-to-End Engineering Evolution (\texorpdfstring{\texttt{705ec3d} $\to$ Wave~4 \texttt{v6}}{705ec3d to Wave 4 v6})}
 \label{sec:exp_evolution}
 
-Table~\ref{tab:evolution} summarizes the cumulative correctness, speed, memory, and architectural transformation achieved across all three audit-and-upgrade waves (closing all 16 P0 bugs documented in Appendix~\ref{app:p0_audit}).
+Table~\ref{tab:evolution} summarizes the cumulative correctness, speed, memory, and architectural transformation achieved across all four audit-and-upgrade waves (closing all 16 legacy P0 bugs in Appendix~\ref{app:p0_audit} plus the Wave-4 mathematical, systems, and Rust hardening ledger in Table~\ref{tab:wave4_audit_catalog}).
 
 \begin{table}[ht!]
 \centering
-\caption{\textbf{Before vs.\ after transformation ledger across all correctness, speed, memory, and architecture gates (\texttt{705ec3d} $\to$ \texttt{bdc8aaa}).}}
+\caption{\textbf{Before vs.\ after transformation ledger across all correctness, speed, memory, and architecture gates (\texttt{705ec3d} $\to$ Wave~4 \texttt{v6}).}}
 \label{tab:evolution}
 \scriptsize
 \resizebox{\linewidth}{!}{%
 \begin{tabular}{@{}llrrr@{}}
 \toprule
-\textbf{Category} & \textbf{Metric / Verification Gate} & \textbf{Baseline (\texttt{705ec3d})} & \textbf{Final (\texttt{bdc8aaa})} & \textbf{Verified Improvement} \\
+\textbf{Category} & \textbf{Metric / Verification Gate} & \textbf{Baseline (\texttt{705ec3d})} & \textbf{Wave~4 (\texttt{v6})} & \textbf{Verified Improvement} \\
 \midrule
-Correctness & \texttt{pytest} / \texttt{cargo test} / \texttt{ruff} & 325 / 12 / 11 errs & \textbf{479 / 37 / 0 errs} & 16/16 P0 bugs closed, 0 skipped \\
+Correctness & \texttt{pytest} / \texttt{cargo test} / \texttt{ruff} & 325 / 12 / 11 errs & \textbf{545 CUDA / 481 CPU / 50 Rust / 0 errs} & All P0/P1 + 36/36 adversarial green \\
 Correctness & CUDA stream race / \texttt{\_w\_cat\_cache} err & $6.835$ / stale weights & \textbf{0.0 / 0.0} & Bit-exact stream \& version safety \\
 Correctness & Packed \texttt{reset\_mask} logit / grad leak & unsupported & $\le \mathbf{9.54{\times}10^{-7}}$ / \textbf{0.0} & Exact cross-doc isolation \\
 GPU Decode & 8L $d{=}512$ \texttt{omega\_v2} $B{=}1$ FP16-AMP & 37.4\,tok/s & \textbf{432.5\,tok/s} & \textbf{11.6$\times$ speedup} (30/30 exact) \\
@@ -882,7 +882,647 @@ Loss / SWA & \texttt{chunked\_cross\_entropy} / SWA $T{=}32\text{K}$ & 2,056\,Mi
 CPU Native & Rust 8L $d{=}512$ \texttt{hybrid\_v3} (\texttt{Q4\_0}) & 143.5\,tok/s (F32) & \textbf{720.0\,tok/s} & \textbf{5.02$\times$ faster, 6.0$\times$ smaller} \\
 Architecture & Mod-2@128 / Copy-6 EM / Adv.\ Recall & 52.2\% / 2.6\% / 46.9\% & \textbf{99.8\% / 29.7\% / 94.7\%} & State tracking, copy, collision safety \\
 End-to-End 350M & Pretrain (A100/H100) / SFT / GGUF \texttt{Q8\_0} & 13.0K\,tok/s / 82.1\,GiB RAM & \textbf{38.4K\,tok/s (H100) / 368\,MiB} & $1.75\times$ A100, $3.7\times$ RAM cut, $1.89\text{B}$ tok \\
+\rowcolor{rowTint}
+Wave~4 (\texttt{v6}) & FlashDecode 8K / Left-Pad 8K / Episodic FFI / BPE & 10.8 / 20.6\,tok/s / 34.3\,ms & \textbf{134.7 / 186.5\,tok/s / 0.049\,ms} & \textbf{12.5$\times$ / 9.06$\times$ / 695$\times$ / 123--1600$\times$}, 0 compile breaks \\
 \bottomrule
 \end{tabular}%
 }
 \end{table}
+
+% ============================================================================
+\subsection{Wave-4 Full Technical Audit, FlashDecoding \texttt{v6}, Numerical Hardening, and Rust Ecosystem Verification}
+\label{sec:exp_wave4}
+
+Following the SHRF-350M training milestone, we conducted a comprehensive, instrumentally verified Wave-4 audit spanning mathematical stability, GPU training/inference hot paths, production pipelines, and Rust FFI memory safety. All GPU measurements below were captured with exclusive access on the NVIDIA GeForce GTX~1650 ($4{,}095.7$\,MiB GDDR5, SM~7.5 Turing without FP16 Tensor Cores, $14$ SMs, theoretical FP32 peak $2.984$\,TFLOPs, strict \texttt{memory\_fraction=0.95} $= 3.80$\,GiB cap to prevent Windows WDDM PCIe spillover) comparing the pre-audit \texttt{v5} baseline (\texttt{shrf\_delta\_cuda\_v5\_p3\_w6}) directly against our hardened \texttt{v6} build (\texttt{shrf\_delta\_cuda\_v6\_audit}) on identical $70\text{M}$-class ($12\text{L}, d{=}640, I{=}1{,}792, V{=}16{,}384$ tied: \texttt{70m\_hybrid\_v3} $69.96\text{M}$, \texttt{70m\_omega\_v3} $72.06\text{M}$, \texttt{70m\_gqa} $63.66\text{M}$) and $155.7\text{M}$ (\texttt{100m\_hybrid\_v3}, $14\text{L}, d{=}1{,}024$) models.
+
+\subsubsection{FlashDecoding Split-KV \texttt{v6} and Serving Regime Acceleration}
+\label{sec:exp_wave4_inf}
+
+Our profiler uncovered four compounding inference bottlenecks in \texttt{v5}: (i)~\texttt{\_StaticAttentionSlot} rounded \texttt{kv\_cap} to powers of two ($8{,}256 \to 16{,}384$) and ran dense boolean-masked FP16 SDPA over all unused slots, making $8\text{K}$ CUDA-Graph GQA decode $1.87\times$ \emph{slower} than eager ($92.56$ vs.\ $49.46$\,ms/tok); (ii)~any padded \texttt{attention\_mask} permanently banned CUDA Graphs and static KV buffers while repeating \texttt{compact\_mask}/\texttt{mask\_spans} host syncs across all layers; (iii)~$B{>}1$ generation polled EOS synchronously every token ($67$ \texttt{\_local\_scalar\_dense} syncs / $64$ tokens) and tore down the CUDA Graph upon the first row's EOS; and (iv)~\texttt{SHRFDeltaLayer} actively purged \texttt{\_w\_cat\_cache} and \texttt{\_route\_cache} under \texttt{@torch.inference\_mode()}.
+
+Replacing dense-masked static decode with our two-stage Split-KV FlashDecoding kernel (\texttt{shrf::\allowbreak static\_\allowbreak kv\_\allowbreak decode\_op} \cite{dao2023flashdecoding}, reading GPU \texttt{write\_pos}, \texttt{valid\_\allowbreak mask\_buf}, and SWA \texttt{slot\_pos} directly with $256$-token \texttt{kv\_cap} bucketing), enabling CUDA Graphs after left-padded prefill with hoisted \texttt{MaskPlan}, extending batched EOS polling (\texttt{interval=16}) $+$ device-side \texttt{active\_mask} to $B{>}1$, and materializing non-inference projection/route caches via \texttt{inference\_\allowbreak mode(False)} yields transformative end-to-end speedups across every regime (Table~\ref{tab:wave4_inference}, Figures~\ref{fig:wave4_decode_scaling}--\ref{fig:wave4_regimes}). At $B{=}1, \text{ctx}{=}8{,}192$, \texttt{70m\_gqa} jumps \textbf{12.11$\times$--12.47$\times$} ($10.8 \to 130.8$--$134.7$\,tok/s) while cutting static KV buffer memory \textbf{48.4\%} ($96.0 \to 49.5$\,MB, \texttt{kv\_cap} $16{,}384 \to 8{,}448$); \texttt{70m\_hybrid\_v3} accelerates \textbf{4.33$\times$--4.71$\times$} ($37.3 \to 161.2$--$175.6$\,tok/s) unpadded and \textbf{9.06$\times$} ($20.6 \to 186.5$\,tok/s) with left-padded $8\text{K}$ prompts (padded prefill $3{,}409 \to 1{,}366$\,ms, \textbf{2.50$\times$}). On $B{=}4$, \texttt{\_local\_scalar\_dense} host syncs drop \textbf{13.4$\times$} ($67 \to 5$) and early-EOS stays inside the captured graph at \textbf{391.6\,tok/s} ($\sim$\textbf{4.09$\times$} over the pre-audit teardown cliff). In manual eager FP16-AMP decode, non-inference weight caching cuts \texttt{aten::cat} CUDA time \textbf{9.88$\times$} ($342.1 \to 34.6$\,ms) and lifts throughput \textbf{2.20$\times$} ($16.2 \to 35.6$\,tok/s).
+
+\begin{table}[ht!]
+\centering
+\caption{\textbf{Wave-4 BEFORE vs.\ AFTER autoregressive inference benchmarks (\texttt{SHRFForCausalLM.generate()}, \texttt{max\_new=64}, FP16-AMP, GTX~1650).} Clean warmed-clock fresh-runner measurements; parenthetical values denote peak multi-run throughput.}
+\label{tab:wave4_inference}
+\scriptsize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}llrrrrrrl@{}}
+\toprule
+\textbf{Model} & \textbf{Workload ($B$, ctx, pad, mode)} & \textbf{BEFORE ms/tok} & \textbf{BEFORE tok/s} & \textbf{AFTER ms/tok} & \textbf{AFTER tok/s} & \textbf{Speedup} & \textbf{Peak MB} & \textbf{Verified Driver} \\
+\midrule
+\rowcolor{rowTint}
+\texttt{70m\_gqa} & $B{=}1$, 8192, CG & 92.562 & 10.8 & \textbf{7.643} (7.423) & \textbf{130.8} (134.7) & \textbf{12.11--12.47$\times$} & 707.4 & FlashDecode + \texttt{cap} 8448 ($-48.4\%$ KV) \\
+\texttt{70m\_gqa} & $B{=}1$, 2048, CG & 26.522 & 37.7 & \textbf{5.399} & \textbf{185.2} & \textbf{4.91$\times$} & 746.6$^\dagger$ & FlashDecode Split-KV \\
+\texttt{70m\_gqa} & $B{=}1$, 512, CG & 9.902 & 101.0 & \textbf{4.835} & \textbf{206.8} & \textbf{2.05$\times$} & 553.1 & FlashDecode Split-KV \\
+\texttt{70m\_gqa} & $B{=}1$, 8192, Eager & 49.460 & 20.2 & \textbf{25.824} & \textbf{38.7} & \textbf{1.92$\times$} & 656.5 & Eager wired to \texttt{static\_kv\_decode} \\
+\rowcolor{rowTint}
+\texttt{70m\_hybrid\_v3} & $B{=}1$, 8192, CG & 26.843 & 37.3 & \textbf{6.205} (5.695) & \textbf{161.2} (175.6) & \textbf{4.33--4.71$\times$} & 695.7 & 3 GQA layers on FlashDecode \\
+\texttt{70m\_hybrid\_v3} & $B{=}1$, 2048, CG & 10.453 & 95.7 & \textbf{5.269} & \textbf{189.8} & \textbf{1.98$\times$} & 664.0$^\dagger$ & FlashDecode Split-KV \\
+\texttt{70m\_hybrid\_v3} & $B{=}1$, 512, CG & 5.853 & 170.9 & \textbf{5.181} & \textbf{193.0} & \textbf{1.13$\times$} & 646.2 & Single-read \texttt{s\_reg} + FlashDecode \\
+\rowcolor{rowTint}
+\texttt{70m\_hybrid\_v3} & $B{=}1$, 8192, Left-Pad, CG & 48.580 (no CG) & 20.6 & \textbf{5.363} (CG) & \textbf{186.5} & \textbf{9.06$\times$} & 1040.3$^\dagger$ & Left-pad CG + hoisted \texttt{MaskPlan} (2.5$\times$ pre) \\
+\rowcolor{rowTint}
+\texttt{70m\_hybrid\_v3} & $B{=}1$, 512, Left-Pad, CG & 29.336 (no CG) & 34.1 & \textbf{5.259} (CG) & \textbf{190.1} & \textbf{5.58$\times$} & 640.9 & Left-pad CG (\texttt{valid\_mask\_buf}) \\
+\texttt{70m\_hybrid\_v3} & $B{=}4$, 512, CG + EOS & 12.676 & 315.6 & \textbf{10.577} & \textbf{378.2} & \textbf{1.20$\times$} & 746.0 & D2H syncs $67 \to 5$ ($13.4\times$ cut) \\
+\texttt{70m\_hybrid\_v3} & $B{=}4$, 512, Left-Pad, CG & 41.759 (no CG) & 95.8 & \textbf{11.002} (CG) & \textbf{363.6} & \textbf{3.80$\times$} & 711.1 & Batched left-pad CG \\
+\rowcolor{rowTint}
+\texttt{70m\_hybrid\_v3} & $B{=}4$, 512, Early-EOS (row 0) & $\sim$41.8 (no CG) & $\sim$95.8 & \textbf{10.215} (CG) & \textbf{391.6} & \textbf{$\sim$4.09$\times$} & 746.0 & \texttt{active\_mask} preserves CG on EOS \\
+\texttt{70m\_hybrid\_v3} & $B{=}1$, 512, Manual Eager AMP & 61.740 & 16.2 & \textbf{28.125} & \textbf{35.6} & \textbf{2.20$\times$} & 454.3 & \texttt{\_w\_cat\_cache} under \texttt{inference\_mode} \\
+\texttt{70m\_hybrid\_v3} & $B{=}1$, 512, Strict (\texttt{fast=False}) & 113.001 & 8.8 & \textbf{87.462} & \textbf{11.4} & \textbf{1.29$\times$} & 741.4$^\dagger$ & Cached \texttt{\_binding\_tensor\_dicts} \\
+\texttt{70m\_omega\_v3} & $B{=}1$, 512 / 8192, CG & 4.71 / 4.64 & 212 / 216 & 5.07 / 5.01 & 197 / 200 & $0.93\times$ & 679.4 & Flat $O(1)$ w/ pair-tied RoPE + unbiased route \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{1pt}
+{\raggedright\tiny $^\dagger$Measured on a shared multi-context model instance caching earlier CUDA Graphs; fresh single-runner peak VRAM is $640.9$--$707.4$\,MB.\par}
+\end{table}
+
+% ---- WAVE-4 FIGURE 1: Long-Context Decode Scaling & KV/Prefill Efficiency ----
+\begin{figure}[t!]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}
+  % Panel (a): Long-Context CUDA-Graph Decode Scaling (512 -> 8192)
+  \begin{axis}[
+    arxivAcademic,
+    name=axW1,
+    width=0.50\textwidth,
+    height=4.45cm,
+    xmin=-0.20, xmax=2.48,
+    ymin=0, ymax=244,
+    xtick={0, 1, 2},
+    xticklabels={512, 2{,}048, 8{,}192},
+    ytick={0, 50, 100, 150, 200},
+    xlabel={Prefill context length (tokens)},
+    ylabel={Decode throughput (tok/s $\uparrow$)},
+    title={(a) CUDA-Graph decode scaling ($B{=}1$, FP16-AMP)},
+    legend style={at={(0.03,0.04)}, anchor=south west, font=\rmfamily\fontsize{5.8}{6.6}\selectfont,
+                  draw=kimiInk!65, line width=0.45pt, fill=white, inner sep=2pt, row sep=0.5pt},
+    legend cell align=left,
+  ]
+    \addplot[color=acadPlum, line width=1.2pt, dashdotted, mark=diamond*, mark size=2.0pt,
+             mark options={draw=kimiInk, line width=0.35pt}]
+      coordinates {(0, 197.3) (1, 198.5) (2, 199.7)};
+    \addlegendentry{\texttt{70m\_omega\_v3} ($O(1)$)}
+
+    \addplot[color=acadBlue, line width=1.5pt, mark=*, mark size=2.1pt,
+             mark options={draw=kimiInk, line width=0.35pt}]
+      coordinates {(0, 193.0) (1, 189.8) (2, 175.6)};
+    \addlegendentry{\texttt{70m\_hybrid\_v3} (after)}
+
+    \addplot[color=acadBlue, line width=1.0pt, dashed, mark=o, mark size=1.8pt,
+             mark options={fill=white, draw=acadBlue, line width=0.6pt}]
+      coordinates {(0, 170.9) (1, 95.7) (2, 37.3)};
+    \addlegendentry{\texttt{70m\_hybrid\_v3} (before)}
+
+    \addplot[color=acadTeal, line width=1.5pt, mark=square*, mark size=1.9pt,
+             mark options={draw=kimiInk, line width=0.35pt}]
+      coordinates {(0, 206.8) (1, 185.2) (2, 134.7)};
+    \addlegendentry{\texttt{70m\_gqa} (after, FlashDec)}
+
+    \addplot[color=acadRose, line width=1.1pt, dashed, mark=square, mark size=1.8pt,
+             mark options={fill=white, draw=acadRose, line width=0.6pt}]
+      coordinates {(0, 101.0) (1, 37.7) (2, 10.8)};
+    \addlegendentry{\texttt{70m\_gqa} (before)}
+
+    \node[font=\rmfamily\tiny, text=acadPlum, anchor=south] at (axis cs:2.0, 207) {199.7};
+    \node[font=\rmfamily\tiny, text=acadBlue, anchor=north east] at (axis cs:1.96, 171) {175.6};
+    \node[font=\rmfamily\tiny, text=acadTeal, anchor=west] at (axis cs:2.08, 136) {134.7};
+    \node[font=\rmfamily\tiny, text=acadRose, anchor=west] at (axis cs:2.08, 11) {10.8};
+    \node[font=\rmfamily\tiny, text=acadSlate, anchor=west] at (axis cs:2.08, 38) {37.3};
+
+    \draw[<->, >=Stealth, acadTeal, line width=0.7pt] (axis cs:1.86, 15) -- (axis cs:1.86, 130);
+    \node[font=\rmfamily\fontsize{5.8}{6.4}\selectfont, text=acadTeal, align=right, anchor=east]
+      at (axis cs:1.82, 95) {$12.5\times$\\GQA};
+    \draw[<->, >=Stealth, acadBlue, line width=0.7pt] (axis cs:2.10, 43) -- (axis cs:2.10, 170);
+    \node[font=\rmfamily\fontsize{5.8}{6.4}\selectfont, text=acadBlue, anchor=west]
+      at (axis cs:2.13, 104) {$4.7\times$};
+  \end{axis}
+
+  % Panel (b): KV-Cache Buffer & 8K Prefill Latency Reductions
+  \begin{axis}[
+    arxivAcademic,
+    at={($(axW1.east)+(1.85cm,0)$)},
+    anchor=west,
+    width=0.44\textwidth,
+    height=4.45cm,
+    ybar=3pt,
+    bar width=0.36cm,
+    xmin=0.4, xmax=3.70,
+    ymin=0, ymax=130,
+    xtick={1, 2, 3},
+    xticklabels={GQA 8K\\KV buf, GQA 8K\\prefill, Left-Pad 8K\\prefill},
+    xticklabel style={align=center, font=\rmfamily\fontsize{6.2}{7.0}\selectfont},
+    ytick={0, 25, 50, 75, 100},
+    ylabel={Relative cost (\% of before $\downarrow$)},
+    title={(b) 8K KV memory \& prefill reductions},
+    legend style={at={(0.98,0.98)}, anchor=north east, font=\rmfamily\fontsize{5.8}{6.6}\selectfont,
+                  draw=kimiInk!65, line width=0.45pt, fill=white, inner sep=2pt},
+  ]
+    \addplot[fill=acadGrayLight, draw=kimiInk, line width=0.55pt]
+      coordinates {(1, 100) (2, 100) (3, 100)};
+    \addlegendentry{Before (\texttt{v5})}
+    \addplot[fill=acadTealLight, draw=kimiInk, line width=0.55pt]
+      coordinates {(1, 51.6) (2, 57.7) (3, 40.1)};
+    \addlegendentry{After (\texttt{v6})}
+
+    \node[font=\rmfamily\tiny, text=acadSlate] at (axis cs:0.86, 106) {96\,MB};
+    \node[font=\rmfamily\tiny, text=kimiInk, align=left, anchor=south west, inner xsep=1pt]
+      at (axis cs:1.05, 53.5) {49.5\,MB\\($-48.4\%$)};
+
+    \node[font=\rmfamily\tiny, text=acadSlate] at (axis cs:1.86, 106) {3.05\,s};
+    \node[font=\rmfamily\tiny, text=kimiInk, align=left, anchor=south west, inner xsep=1pt]
+      at (axis cs:2.05, 59.5) {1.76\,s\\($1.73\times$)};
+
+    \node[font=\rmfamily\tiny, text=acadSlate] at (axis cs:2.86, 106) {3.41\,s};
+    \node[font=\rmfamily\tiny, text=kimiInk, align=left, anchor=south west, inner xsep=1pt]
+      at (axis cs:3.05, 42.0) {1.37\,s\\($2.50\times$)};
+  \end{axis}
+\end{tikzpicture}%
+}
+\caption{\textbf{Wave-4 FlashDecoding Split-KV \texttt{v6} long-context scaling and 8K memory/prefill reductions (GTX~1650, FP16-AMP).} \textbf{(a)}~Replacing dense bool-masked SDPA with \texttt{shrf::static\_kv\_decode\_op} eliminates the $8\text{K}$ throughput collapse, accelerating \texttt{70m\_gqa} \textbf{12.5$\times$} ($10.8 \to 134.7$\,tok/s) and \texttt{70m\_hybrid\_v3} \textbf{4.71$\times$} ($37.3 \to 175.6$\,tok/s) while \texttt{70m\_omega\_v3} stays flat $O(1)$. \textbf{(b)}~Tight $256$-token \texttt{kv\_cap} bucketing cuts static KV memory by $48.4\%$ ($16{,}384 \to 8{,}448$ slots), while FP32 SDPA guards and hoisted \texttt{MaskPlan} speed up $8\text{K}$ unpadded and left-padded prefill by $1.73\times$ and $2.50\times$.}
+\label{fig:wave4_decode_scaling}
+\end{figure}
+
+% ---- WAVE-4 FIGURE 2: Serving Regimes & Profiler Sync/Copy Reductions ----
+\begin{figure}[t!]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}
+  % Panel (a): Serving Regimes BEFORE vs AFTER (horizontal grouped bars)
+  \begin{axis}[
+    arxivAcademic,
+    name=axW2,
+    width=0.56\textwidth,
+    height=4.75cm,
+    xbar=1.8pt,
+    bar width=0.19cm,
+    xmin=0, xmax=565,
+    ymin=0.35, ymax=6.65,
+    ytick={1, 2, 3, 4, 5, 6},
+    yticklabels={CG+EOS ($B{=}4$), Eager AMP ($B{=}1$), Left-Pad 512 ($B{=}4$), Early-EOS ($B{=}4$), Left-Pad 512 ($B{=}1$), Left-Pad 8K ($B{=}1$)},
+    yticklabel style={font=\rmfamily\fontsize{6.3}{7.1}\selectfont, color=kimiInk},
+    xtick={0, 100, 200, 300, 400, 500},
+    xlabel={Decode throughput (tok/s $\uparrow$, \texttt{70m\_hybrid\_v3})},
+    title={(a) Serving regimes: padding, partial-batch EOS \& eager cache},
+    legend style={at={(0.98,0.96)}, anchor=north east, font=\rmfamily\fontsize{5.8}{6.6}\selectfont,
+                  draw=kimiInk!65, line width=0.45pt, fill=white, inner sep=2pt},
+  ]
+    \addplot[fill=acadGrayLight, draw=kimiInk, line width=0.55pt]
+      coordinates {(315.6, 1) (16.2, 2) (95.8, 3) (95.8, 4) (34.1, 5) (20.6, 6)};
+    \addlegendentry{Before (\texttt{v5})}
+    \addplot[fill=acadBlueLight, draw=kimiInk, line width=0.55pt]
+      coordinates {(378.2, 1) (35.6, 2) (363.6, 3) (391.6, 4) (190.1, 5) (186.5, 6)};
+    \addlegendentry{After (\texttt{v6})}
+
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:384, 1.16) {378.2 ($1.20\times$)};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:42, 2.16) {35.6 ($2.20\times$)};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:370, 3.16) {363.6 ($3.80\times$)};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:398, 4.16) {391.6 ($4.09\times$)};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:196, 5.16) {190.1 ($5.58\times$)};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:192, 6.16) {186.5 ($9.06\times$)};
+  \end{axis}
+
+  % Panel (b): Profiler Overhead Reductions (Syncs, aten::cat, aten::copy_)
+  \begin{axis}[
+    arxivAcademic,
+    at={($(axW2.east)+(1.75cm,0)$)},
+    anchor=west,
+    width=0.36\textwidth,
+    height=4.75cm,
+    ybar=3pt,
+    bar width=0.30cm,
+    xmin=0.4, xmax=3.6,
+    ymin=0, ymax=122,
+    xtick={1, 2, 3},
+    xticklabels={$B{=}4$ EOS\\D2H syncs, Eager \texttt{cat}\\CUDA ms, Eager \texttt{copy\_}\\CUDA ms},
+    xticklabel style={align=center, font=\rmfamily\fontsize{6.0}{6.8}\selectfont},
+    ytick={0, 25, 50, 75, 100},
+    ylabel={\% of before overhead $\downarrow$},
+    title={(b) Profiler bottleneck cuts},
+  ]
+    \addplot[fill=acadRoseLight, draw=kimiInk, line width=0.55pt]
+      coordinates {(1, 100) (2, 100) (3, 100)};
+    \addplot[fill=acadTealLight, draw=kimiInk, line width=0.55pt]
+      coordinates {(1, 7.5) (2, 10.1) (3, 32.2)};
+
+    \node[font=\rmfamily\tiny, text=acadRose] at (axis cs:0.83, 106) {67};
+    \node[font=\rmfamily\tiny, text=acadTeal, align=center, anchor=south] at (axis cs:1.20, 10) {5\\($13.4\times$)};
+
+    \node[font=\rmfamily\tiny, text=acadRose] at (axis cs:1.83, 106) {342\,ms};
+    \node[font=\rmfamily\tiny, text=acadTeal, align=center, anchor=south] at (axis cs:2.20, 13) {34.6\\($9.9\times$)};
+
+    \node[font=\rmfamily\tiny, text=acadRose] at (axis cs:2.83, 106) {422\,ms};
+    \node[font=\rmfamily\tiny, text=acadTeal, align=center, anchor=south] at (axis cs:3.20, 35) {136\\($3.1\times$)};
+  \end{axis}
+\end{tikzpicture}%
+}
+\caption{\textbf{Wave-4 serving regime gains and \texttt{torch.profiler} bottleneck elimination on \texttt{70m\_hybrid\_v3}.} \textbf{(a)}~Enabling left-padded CUDA Graphs (\textbf{3.80$\times$--9.06$\times$}), device-side \texttt{active\_mask} on partial-batch EOS (\textbf{4.09$\times$}), and non-inference \texttt{\_w\_cat\_cache} (\textbf{2.20$\times$} eager AMP). \textbf{(b)}~Direct profiler verification: $B{=}4$ EOS host syncs fall $67 \to 5$, while $20$-step eager \texttt{aten::cat} and \texttt{aten::copy\_} CUDA times drop $9.88\times$ and $3.10\times$.}
+\label{fig:wave4_regimes}
+\end{figure}
+
+\subsubsection{Layer Scaling, Non-Tensor-Core FP16-AMP Hardening, and Full 70M--156M Training}
+\label{sec:exp_wave4_train}
+
+On GPUs lacking FP16 Tensor Cores (GTX~1650 TU117: $1024^3$ GEMM measures $1.926$\,TFLOPs FP32 vs.\ $0.288$\,TFLOPs FP16---a $6.70\times$ cliff), missing \texttt{cuda\_fp16\_gemm\_faster()} guards previously caused \texttt{gated\_local} to run $4.39\times$ slower under FP16-AMP, \texttt{gqa} $1.47\times$--$2.10\times$ slower, and native \texttt{.half()} \texttt{omega\_v3} $1.77\times$ slower. Extending centralized FP32 bypass guards across \texttt{LocalLayer}, \texttt{AttentionLayer} (\texttt{\_qkv\_proj}, \texttt{\_sdpa}, \texttt{gate\_proj}, \texttt{o\_proj}), \texttt{CausalLocalMixer}, and native \texttt{.half()} \texttt{SHRFDeltaLayer}---combined with SM-aware \texttt{\_should\_use\_wy\_scan} (\texttt{BH < sm\_count}), $12$\,KiB \texttt{wy\_stage1\_bwd\_kernel} shared memory ($40 \to 12$\,KiB, $4\times$ SM occupancy), and pre-allocated WY superchunk workspaces---completely eliminates these regressions (Table~\ref{tab:wave4_layers_training}, Figure~\ref{fig:wave4_layer_amp}). Specifically, \texttt{gated\_local} accelerates \textbf{4.07$\times$--4.78$\times$} in FP16-AMP ($163.8 \to 34.2$\,ms at $T{=}8\text{K}$), \texttt{gqa} gains \textbf{1.43$\times$} AMP / \textbf{2.10$\times$} native FP16, \texttt{omega\_v2} gains \textbf{1.28$\times$--1.38$\times$} in FP32 via SM-aware WY dispatch, and full \texttt{70m\_hybrid\_v3} $T{=}8{,}192$ FP16-AMP training improves \textbf{+12.4\%} ($7{,}736 \to 6{,}885$\,ms, MFU $18.25\% \to 20.50\%$), collapsing the GTX~1650 AMP vs.\ FP32 gap from $29.4\%$ down to $4.4\%$.
+
+\noindent\textbf{Transparent Engineering Trade-Offs.} Two honest trade-offs remain documented in Table~\ref{tab:wave4_layers_training}: (1)~pure FP32 \texttt{70m\_omega\_v3}/\texttt{70m\_hybrid\_v3} training pays a ${\sim}8$--$10\%$ step-time delta on TU117 (which has $1/32$-rate FP64 ALUs) specifically to compute exact FP64 $32{\times}32$ \texttt{T\_inv} triangular inversions (Proposition~\ref{prop:wy_cond}, eliminating the $0.881$ divergence at $T{=}16\text{K}$); on data-center GPUs with $1/2$-rate FP64 this overhead vanishes; (2)~at $T{=}32\text{K}$, a single \texttt{omega\_v3} layer allocates $1{,}309$\,MB vs.\ $928$\,MB for \texttt{gqa} (flash recomputation), and \texttt{100m\_hybrid\_v3} ($155.7\text{M}$) still OOMs by $68$\,MiB at $T{=}8\text{K}$ under the $3.80$\,GiB cap because full custom-backward activation recomputation inside \texttt{\_span} was intentionally deferred to Wave~5 to avoid autograd risk.
+
+\begin{table}[ht!]
+\centering
+\caption{\textbf{Wave-4 single-layer microbenchmarks ($B{=}1, d{=}512$) and subprocess-isolated full decoder training (\texttt{ckpt=True}, $3.80$\,GiB VRAM cap, GTX~1650).}}
+\label{tab:wave4_layers_training}
+\scriptsize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}llrrrrrrrr@{}}
+\toprule
+\multicolumn{10}{l}{\textbf{Part A: Single-Layer Fwd+Bwd Latency ($B{=}1, d{=}512$, CUDA ms $\downarrow$)}} \\
+\midrule
+\textbf{Layer} & \textbf{$T$} & \textbf{Bef.\ FP32} & \textbf{Aft.\ FP32} & \textbf{FP32 Gain} & \textbf{Bef.\ AMP} & \textbf{Aft.\ AMP} & \textbf{AMP Gain} & \textbf{Bef.\ Nat16} & \textbf{Aft.\ Nat16 (Gain)} \\
+\midrule
+\rowcolor{rowTint}
+\texttt{gated\_local} & 512 / 2048 / 8192 & 2.59 / 9.16 / 37.41 & 2.64 / 9.37 / 39.33 & $0.95$--$0.98\times$ & 10.87 / 40.23 / 163.78 & \textbf{2.67 / 12.30 / 34.23} & \textbf{4.07 / 3.27 / 4.78$\times$} & 10.33 / 40.91 / 166.51 & \textbf{2.76 / 10.25 / 35.13} (\textbf{4.74$\times$}) \\
+\rowcolor{rowTint}
+\texttt{gqa} & 2048 / 8192 & 27.51 / 309.47 & 27.23 / 314.17 & $0.99$--$1.01\times$ & 37.69 / 455.84 & \textbf{28.74 / 319.14} & \textbf{1.31 / 1.43$\times$} & 60.04 / 535.70 & \textbf{28.55 / 316.66} (\textbf{2.10$\times$}) \\
+\rowcolor{rowTint}
+\texttt{omega\_v2} & 2048 / 8192 & 26.77 / 95.46 & \textbf{19.38 / 74.85} & \textbf{1.38 / 1.28$\times$} & 24.84 / 93.22 & \textbf{20.00 / 77.88} & \textbf{1.24 / 1.20$\times$} & 28.05 / 111.12 & \textbf{23.31 / 79.90} (\textbf{1.39$\times$}) \\
+\texttt{omega\_v3} & 2048 / 8192 & 42.86 / 167.02 & 47.90 / 186.03 & $0.89$--$0.90\times$ & 43.69 / 167.79 & 48.00 / 187.96 & $0.89$--$0.91\times$ & 80.18 / 323.73 & \textbf{55.84 / 217.59} (\textbf{1.49$\times$}) \\
+\midrule
+\multicolumn{10}{l}{\textbf{Part B: Full Decoder Training (\texttt{checkpoint\_blocks=True}, Subprocess-Isolated, 3.80\,GiB Cap)}} \\
+\midrule
+\textbf{Model} & \textbf{Mode / $T$} & \textbf{Bef.\ ms} & \textbf{Bef.\ tok/s} & \textbf{Aft.\ ms} & \textbf{Aft.\ tok/s} & \textbf{Gain} & \textbf{Bef.\ Alloc} & \textbf{Aft.\ Alloc} & \textbf{Aft.\ MFU (\%)} \\
+\midrule
+\texttt{70m\_hybrid\_v3} & \texttt{fp32} / 2048 / 8192 & 1,281.9 / 5,976.4 & 1,598 / 1,371 & 1,382.7 / 6,594.5 & 1,481 / 1,242 & $0.93 / 0.91\times$ & 1,070 / 2,465\,MB & 1,075 / 2,488\,MB & 22.01 / 21.40\% \\
+\texttt{70m\_hybrid\_v3} & \texttt{strict} / 2048 & 1,548.9 & 1,322 & \textbf{1,510.4} & \textbf{1,356} & \textbf{1.03$\times$} & 754.9\,MB & 754.9\,MB & 20.15\% \\
+\rowcolor{rowTint}
+\texttt{70m\_hybrid\_v3} & \texttt{fp16\_amp} / 2048 & 1,542.9 & 1,327 & \textbf{1,457.1} & \textbf{1,405} & \textbf{1.06$\times$} & 928.0\,MB & 1,074.0\,MB & 20.88\% \\
+\rowcolor{rowTint}
+\texttt{70m\_hybrid\_v3} & \texttt{fp16\_amp} / 8192 & 7,736.2 & 1,059 & \textbf{6,885.2} & \textbf{1,190} & \textbf{1.12$\times$} & 1,910.2\,MB & 2,471.9\,MB & \textbf{20.50\%} \\
+\texttt{70m\_omega\_v3} & \texttt{fp32} / 2048 / 8192 & 1,434.4 / 5,787.7 & 1,428 / 1,415 & 1,459.9 / 6,611.1 & 1,403 / 1,239 & $0.98 / 0.88\times$ & 1,205 / 2,915\,MB & 1,209 / 2,935\,MB & 20.33 / 17.96\% \\
+\texttt{100m\_hybrid\_v3} & \texttt{fp16\_amp} / 2048 & 2,865.0 & 715 & \textbf{2,713.4} & \textbf{755} & \textbf{1.06$\times$} & 1,928.1\,MB & 2,209.5\,MB & 24.59\% \\
+\texttt{100m\_hybrid\_v3} & \texttt{fp16\_amp} / 8192 & OOM & --- & OOM ($+68$\,MiB) & --- & --- & $>3{,}400$\,MB & $>3{,}800$\,MB & Wave-5 \texttt{\_span} recomp. \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+% ---- WAVE-4 FIGURE 3: Layer Scaling Crossover & Non-TC AMP/Kernel Gains ----
+\begin{figure}[t!]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}
+  % Panel (a): 1L d=512 Fwd+Bwd Log-Log Scaling + Crossover
+  \begin{axis}[
+    arxivAcademic,
+    name=axW3,
+    width=0.45\textwidth,
+    height=4.45cm,
+    xmode=log,
+    ymode=log,
+    log basis x=2,
+    xmin=380, xmax=48000,
+    ymin=5, ymax=420,
+    xtick={512, 2048, 8192, 32768},
+    xticklabels={512, 2K, 8K, 32K},
+    ytick={5, 10, 20, 50, 100, 200},
+    yticklabels={5K, 10K, 20K, 50K, 100K, 200K},
+    xlabel={Sequence length $T$ ($\log_2$, $B{=}1, d{=}512$)},
+    ylabel={Fwd+Bwd (tok/s $\uparrow$, log)},
+    title={(a) Single-layer scaling \& crossover},
+    legend style={at={(0.03,0.04)}, anchor=south west, font=\rmfamily\fontsize{5.6}{6.4}\selectfont,
+                  draw=kimiInk!65, line width=0.45pt, fill=white, inner sep=2pt},
+    legend cell align=left,
+  ]
+    \addplot[color=acadAmber, line width=1.2pt, dashdotted, mark=triangle*, mark size=2.0pt,
+             mark options={draw=kimiInk, line width=0.35pt}]
+      coordinates {(512, 197.7) (2048, 223.6) (8192, 219.0) (32768, 140.3)};
+    \addlegendentry{\texttt{gated\_local}}
+
+    \addplot[color=acadTeal, line width=1.4pt, mark=diamond*, mark size=2.0pt,
+             mark options={draw=kimiInk, line width=0.35pt}]
+      coordinates {(512, 43.0) (2048, 105.7) (8192, 109.4) (32768, 86.4)};
+    \addlegendentry{\texttt{omega\_v2} (SM-WY)}
+
+    \addplot[color=acadBlue, line width=1.5pt, mark=*, mark size=2.0pt,
+             mark options={draw=kimiInk, line width=0.35pt}]
+      coordinates {(512, 42.2) (2048, 47.8) (8192, 49.0) (32768, 45.2)};
+    \addlegendentry{\texttt{omega\_v3} (WY)}
+
+    \addplot[color=acadRose, line width=1.4pt, mark=square*, mark size=1.9pt,
+             mark options={draw=kimiInk, line width=0.35pt}]
+      coordinates {(512, 95.2) (2048, 74.5) (8192, 26.5) (32768, 7.33)};
+    \addlegendentry{\texttt{gqa} ($O(T^2)$)}
+
+    \draw[dashed, acadSlate, line width=0.65pt] (axis cs:3500, 5) -- (axis cs:3500, 380);
+    \node[font=\rmfamily\fontsize{5.8}{6.4}\selectfont, text=acadSlate, anchor=west]
+      at (axis cs:3900, 152) {$T{\approx}3.5\text{K}$};
+    \draw[<->, >=Stealth, acadBlue, line width=0.7pt] (axis cs:32768, 8.5) -- (axis cs:32768, 41);
+    \node[font=\rmfamily\fontsize{5.8}{6.4}\selectfont, text=acadBlue, anchor=east]
+      at (axis cs:27000, 18.5) {$6.16\times$};
+  \end{axis}
+
+  % Panel (b): Non-TC FP16-AMP / Native-16 & SM-WY Speedup Bars
+  \begin{axis}[
+    arxivAcademic,
+    at={($(axW3.east)+(2.95cm,0)$)},
+    anchor=west,
+    width=0.43\textwidth,
+    height=4.45cm,
+    xbar,
+    bar width=0.28cm,
+    xmin=0, xmax=6.3,
+    ymin=0.4, ymax=6.6,
+    ytick={1, 2, 3, 4, 5, 6},
+    yticklabels={\texttt{omega\_v2} FP32 (2K), \texttt{gqa} AMP (8K), \texttt{omega\_v3} Nat16 (8K), \texttt{gqa} Nat16 (2K), \texttt{gated\_local} Nat16 (8K), \texttt{gated\_local} AMP (8K)},
+    yticklabel style={font=\rmfamily\fontsize{6.0}{6.8}\selectfont, color=kimiInk},
+    xtick={0, 1, 2, 3, 4, 5},
+    xlabel={Fwd+Bwd speedup vs.\ before ($\times\,\uparrow$)},
+    title={(b) Non-TC AMP / Nat16 \& SM-WY gains},
+  ]
+    \draw[dashed, acadSlate, line width=0.65pt] (axis cs:1.0, 0.4) -- (axis cs:1.0, 6.6);
+    \addplot[fill=acadBlueLight, draw=kimiInk, line width=0.55pt]
+      coordinates {(1.38, 1) (1.43, 2) (1.49, 3) (2.10, 4) (4.74, 5) (4.78, 6)};
+
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:1.46, 1) {$1.38\times$};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:1.51, 2) {$1.43\times$};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:1.57, 3) {$1.49\times$};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:2.18, 4) {$2.10\times$};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:4.82, 5) {$4.74\times$};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:4.86, 6) {$4.78\times$};
+
+    \node[font=\rmfamily\fontsize{5.8}{6.8}\selectfont, text=kimiInk, draw=kimiInk!65,
+          line width=0.45pt, fill=white, inner sep=2.8pt, align=left, anchor=east]
+      at (axis cs:6.18, 2.0) {70M 8K AMP gap:\\$29.4\% \to 4.4\%$};
+  \end{axis}
+\end{tikzpicture}%
+}
+\caption{\textbf{Single-layer training scaling and non-Tensor-Core FP16-AMP/kernel speedups (GTX~1650).} \textbf{(a)}~\texttt{omega\_v3} crosses \texttt{gqa} at $T{\approx}3.5\text{K}$ and reaches $6.16\times$ at $T{=}32\text{K}$ (honest $32\text{K}$ VRAM: \texttt{omega\_v3} $1{,}309$\,MB vs.\ \texttt{gqa} $928$\,MB vs.\ \texttt{omega\_v2} $541$\,MB). \textbf{(b)}~Centralized FP32 bypass guards eliminate up to $4.78\times$ AMP slowdowns on \texttt{gated\_local} and collapse the full \texttt{70m\_hybrid\_v3} $8\text{K}$ AMP overhead from $29.4\%$ to $4.4\%$.}
+\label{fig:wave4_layer_amp}
+\end{figure}
+
+\subsubsection{Numerical Hardening, Aux-Loss-Free Safety, and \texttt{SHRF-v4} Verification}
+\label{sec:exp_wave4_num}
+
+Table~\ref{tab:wave4_numerical} and Figure~\ref{fig:wave4_numerical_proof} verify every mathematical and correctness fix derived in Section~\ref{sec:omega_v4} (Propositions~\ref{prop:rope_decay_comm}--\ref{prop:fp16_ce}). Pair-tying RoPE semantic decay reduces shift-invariance spread by \textbf{4.5$\times 10^6\times$} ($0.0837 \to 1.86{\times}10^{-8}$); FP64 $32{\times}32$ \texttt{T\_inv} inversion cuts $T{=}16{,}384$ WY state error by \textbf{527$\times$} ($0.881 \to 1.67{\times}10^{-3}$); scale-factored chunked CE/KL backward restores FP16 gradient cosine from $0.691/0.496 \to \mathbf{0.999999}$ and survives \texttt{GradScaler=65536}; true $53$-bit FP64 RoPE phase computation \cite{su2024roformer} cuts $1\text{M}$-token trig drift by \textbf{122,500$\times$} ($2.92{\times}10^{-2} \to 2.38{\times}10^{-7}$); post-backward queued + DDP-synced aux-loss-free updates \cite{deepseek2025v3,wang2024auxfree} eliminate \texttt{CheckpointError} and cross-rank drift (\texttt{0.00e+00}); and precomputing \texttt{\_cfg\_stamp} + compile guards reduces strict-mode \texttt{SHRFDeltaLayer} \texttt{torch.compile} graph breaks from $3 \to \mathbf{0}$. All five opt-in \texttt{SHRF-v4} knobs (\texttt{log\_space} decay, \texttt{silu} norm gate, \texttt{norm} surprise \cite{behrouz2024titans}, \texttt{conv\_all\_proj}, and \texttt{n\_householder=2} DeltaProduct \cite{siems2025deltaproduct}) pass exact prefill/chunk/step parity ($\le 2{\times}10^{-4}$), document isolation under \texttt{reset\_mask}, and \texttt{snapshot\_stream}/\texttt{restore\_stream}.
+
+\begin{table}[ht!]
+\centering
+\caption{\textbf{Wave-4 mathematical, numerical, and systems correctness verification ledger (all reproduced by \texttt{tests/test\_audit\_comprehensive\_fixes.py}).}}
+\label{tab:wave4_numerical}
+\scriptsize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}llllr@{}}
+\toprule
+\textbf{ID} & \textbf{Failure Mode Audited} & \textbf{BEFORE (Observed)} & \textbf{AFTER (Verified \texttt{v6})} & \textbf{Factor / Status} \\
+\midrule
+\rowcolor{rowTint}
+P0-1 & FP16 Chunked CE ($V{=}32\text{K}, N{=}2048$) & $\cos{=}0.691$, rel $1.028$, Scaler NaN & \textbf{$\cos{=}0.999999$, rel $2.0{\times}10^{-4}$, finite} & \textbf{5,140$\times$ err cut} \\
+\rowcolor{rowTint}
+P0-1 & FP16 Chunked KL ($T{=}2, N{=}1024$) & $\cos{=}0.496$, rel $0.985$, Scaler NaN & \textbf{$\cos{=}0.999999$, rel $3.62{\times}10^{-4}$, finite} & \textbf{2,720$\times$ err cut} \\
+P0-2 & Aux-free routing + \texttt{checkpoint\_blocks} / DDP & \texttt{CheckpointError} / $\cos{=}0.011$ / $0.20$ drift & \textbf{Exact parity ($\le 10^{-6}$), $0.00$ DDP diff} & Post-bwd + zero-center \\
+\rowcolor{rowTint}
+P0-3 & RoPE $\times$ per-channel decay ($\Delta{=}10$) & Oscillating spread $= 0.0837$ & \textbf{Flat spread $= 1.86{\times}10^{-8}$} & \textbf{4.5M$\times$ cut} \\
+P0-4/P1-3 & \texttt{EpisodicBridge} FIFO / dup-key / dead STE & $1.851$ / $1.239$ logit err; $0.0$ grad & \textbf{$\le 10^{-4}$ parity; active \texttt{ep\_wgate} grad} & Sequence-tagged + STE \\
+P0-5 & \texttt{prefill()} $\to$ \texttt{no\_grad()} decode (\texttt{fast=True}) & In-place inference-tensor crash & \textbf{Bit-exact CPU \& CUDA (all 5 presets)} & \texttt{\_ensure\_mutable\_state} \\
+\rowcolor{rowTint}
+P1-1 & WY triangular solve ($C{=}32, \beta{=}2, T{=}16\text{K}$) & $\kappa_2{=}1{,}660$, rel \texttt{err\_s} $= 0.881$ & \textbf{FP64 $T_{\mathrm{inv}}$: rel \texttt{err\_s} $= 1.67{\times}10^{-3}$} & \textbf{527$\times$ err cut} \\
+P1-4/P1-5 & \texttt{EpisodicTier} near-parallel / Ponder KL & Wrong top-1 / $5.22\%$ grad err & \textbf{Exact top-1 (F32/F64) / $<10^{-3}$ rel err} & FP64 rescore / log-KL \\
+\rowcolor{rowTint}
+P2-1/P2-2 & \texttt{RotaryEmbedding} at $\text{pos}{=}10^6$ \& CG clamp & Err $2.92{\times}10^{-2}$; silent clamp & \textbf{Err $2.38{\times}10^{-7}$ (1 ULP); exact GPU trig} & \textbf{122,500$\times$ err cut} \\
+Perf \#8 & Strict \texttt{SHRFDeltaLayer} \texttt{torch.\_dynamo.explain} & 3 graph breaks (4 graphs) & \textbf{0 graph breaks (1 single graph)} & Precomputed stamp \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+% ---- WAVE-4 FIGURE 4: 2x2 Mathematical Hardening Proof Suite ----
+\begin{figure}[t!]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}
+  % (a) RoPE x Decay Commutation (lag=10)
+  \begin{axis}[
+    arxivAcademic,
+    name=axN1,
+    width=0.46\textwidth,
+    height=3.55cm,
+    xmin=-0.3, xmax=5.3,
+    ymin=-0.105, ymax=0.014,
+    xtick={0, 1, 2, 3, 4, 5},
+    xticklabels={0, 1, 2, 5, 10, 50},
+    ytick={-0.10, -0.06, -0.02, 0.00},
+    xlabel={Position $t$ (fixed lag $\Delta{=}10$)},
+    ylabel={Inner product},
+    title={(a) RoPE $\times$ decay commutation (P0-3)},
+  ]
+    \addplot[color=acadRose, line width=1.2pt, dashed, mark=o, mark size=1.8pt,
+             mark options={fill=white, draw=acadRose, line width=0.6pt}]
+      coordinates {(0,-0.03604) (1,-0.01329) (2,-0.06348) (3,-0.08787) (4,-0.00412) (5,-0.05057)};
+    \addplot[color=acadBlue, line width=1.5pt, mark=square*, mark size=1.8pt,
+             mark options={draw=kimiInk, line width=0.35pt}]
+      coordinates {(0,-0.04327) (1,-0.04327) (2,-0.04327) (3,-0.04327) (4,-0.04327) (5,-0.04327)};
+    \node[font=\rmfamily\fontsize{5.8}{6.4}\selectfont, text=acadRose]
+      at (axis cs:2.5, -0.006) {Untied spread $= 0.0837$};
+    \node[font=\rmfamily\fontsize{5.8}{6.4}\selectfont, text=acadBlue]
+      at (axis cs:2.55, -0.031) {Pair-tied $= 1.86{\times}10^{-8}$};
+  \end{axis}
+
+  % (b) WY Conditioning kappa_2(L) & T=16K FP64 T_inv Fix
+  \begin{axis}[
+    arxivAcademic,
+    name=axN2,
+    at={($(axN1.east)+(1.85cm,0)$)},
+    anchor=west,
+    width=0.46\textwidth,
+    height=3.55cm,
+    ybar,
+    bar width=0.46cm,
+    xmin=0.4, xmax=3.6,
+    ymin=0, ymax=2120,
+    xtick={1, 2, 3},
+    xticklabels={$C{=}8$, $C{=}16$, $C{=}32$},
+    ytick={0, 500, 1000, 1500, 2000},
+    xlabel={Chunk size $C$ ($\beta{=}2.0$)},
+    ylabel={$\kappa_2(L) = \Theta(C^2)$},
+    title={(b) WY conditioning \& FP64 $T_{\mathrm{inv}}$ (P1-1)},
+    nodes near coords,
+    every node near coord/.append style={font=\rmfamily\tiny, color=kimiInk, yshift=1pt},
+  ]
+    \addplot[fill=acadBlueLight, draw=kimiInk, line width=0.55pt]
+      coordinates {(1, 103) (2, 414) (3, 1660)};
+    \node[font=\rmfamily\fontsize{5.6}{6.6}\selectfont, text=kimiInk, draw=kimiInk!65,
+          line width=0.45pt, fill=white, inner sep=2.5pt, align=left, anchor=north west]
+      at (axis cs:0.48, 2000) {$T{=}16\text{K}$ \texttt{err\_s}:\\$0.881 \to 1.67{\times}10^{-3}$ ($527\times\downarrow$)};
+  \end{axis}
+
+  % (c) FP16 Chunked CE & KL Gradient Cosine & Rel Error
+  \begin{axis}[
+    arxivAcademic,
+    name=axN3,
+    at={($(axN1.south)-(0,1.80cm)$)},
+    anchor=north,
+    width=0.46\textwidth,
+    height=3.55cm,
+    ybar=2pt,
+    bar width=0.28cm,
+    xmin=0.4, xmax=4.6,
+    ymin=0, ymax=1.28,
+    xtick={1, 2, 3, 4},
+    xticklabels={CE $\cos\uparrow$, KL $\cos\uparrow$, CE rel$\downarrow$, KL rel$\downarrow$},
+    xticklabel style={font=\rmfamily\fontsize{6.1}{6.9}\selectfont},
+    ytick={0.0, 0.5, 1.0},
+    xlabel={Chunked loss metric ($V{=}32\text{K}$)},
+    ylabel={Value},
+    title={(c) FP16 chunked CE \& KL fidelity (P0-1)},
+    legend style={at={(0.98,0.98)}, anchor=north east, font=\rmfamily\fontsize{5.6}{6.4}\selectfont,
+                  draw=kimiInk!65, line width=0.45pt, fill=white, inner sep=1.8pt},
+  ]
+    \addplot[fill=acadRoseLight, draw=kimiInk, line width=0.55pt]
+      coordinates {(1, 0.691) (2, 0.496) (3, 1.028) (4, 0.985)};
+    \addlegendentry{Before}
+    \addplot[fill=acadTealLight, draw=kimiInk, line width=0.55pt]
+      coordinates {(1, 1.000) (2, 1.000) (3, 0.0002) (4, 0.00036)};
+    \addlegendentry{After}
+    \node[font=\rmfamily\tiny, text=acadRose] at (axis cs:0.83, 0.77) {0.69};
+    \node[font=\rmfamily\tiny, text=acadTeal] at (axis cs:1.19, 1.08) {1.00};
+    \node[font=\rmfamily\tiny, text=acadRose] at (axis cs:1.83, 0.57) {0.50};
+    \node[font=\rmfamily\tiny, text=acadTeal] at (axis cs:2.19, 1.08) {1.00};
+    \node[font=\rmfamily\tiny, text=acadTeal] at (axis cs:3.22, 0.11) {$2\text{e-}4$};
+    \node[font=\rmfamily\tiny, text=acadTeal] at (axis cs:4.22, 0.11) {$3.6\text{e-}4$};
+  \end{axis}
+
+  % (d) RoPE Phase Precision 10^3 .. 10^6 (log-log)
+  \begin{axis}[
+    arxivAcademic,
+    name=axN4,
+    at={($(axN2.south)-(0,1.80cm)$)},
+    anchor=north,
+    width=0.46\textwidth,
+    height=3.55cm,
+    xmode=log,
+    ymode=log,
+    xmin=650, xmax=2000000,
+    ymin=8e-8, ymax=0.28,
+    xtick={1000, 10000, 100000, 1000000},
+    xticklabels={$10^3$, $10^4$, $10^5$, $10^6$},
+    ytick={1e-7, 1e-5, 1e-3, 1e-1},
+    xlabel={Token position (log scale)},
+    ylabel={Max trig err $\downarrow$},
+    title={(d) RoPE phase precision to $1\text{M}$ tokens},
+  ]
+    \addplot[color=acadRose, line width=1.2pt, dashed, mark=o, mark size=1.8pt,
+             mark options={fill=white, draw=acadRose, line width=0.6pt}]
+      coordinates {(1024, 1.58e-5) (32768, 5.065e-4) (131072, 1.765e-3) (1000000, 2.917e-2)};
+    \addplot[color=acadBlue, line width=1.5pt, mark=square*, mark size=1.8pt,
+             mark options={draw=kimiInk, line width=0.35pt}]
+      coordinates {(1024, 2.38e-7) (32768, 2.38e-7) (131072, 2.38e-7) (1000000, 2.38e-7)};
+    \node[font=\rmfamily\tiny, text=acadRose, anchor=east] at (axis cs:720000, 5.8e-2) {$2.92{\times}10^{-2}$};
+    \node[font=\rmfamily\tiny, text=acadBlue] at (axis cs:22000, 9.5e-7) {$2.38{\times}10^{-7}$ (1 ULP)};
+    \draw[<->, >=Stealth, acadPlum, line width=0.7pt] (axis cs:1000000, 3.8e-7) -- (axis cs:1000000, 2.0e-2);
+    \node[font=\rmfamily\fontsize{5.8}{6.4}\selectfont, text=acadPlum, anchor=east]
+      at (axis cs:780000, 2.8e-5) {$122{,}500\times\downarrow$};
+  \end{axis}
+\end{tikzpicture}%
+}
+\caption{\textbf{Wave-4 mathematical hardening verification suite.} \textbf{(a)}~Complex-pair decay tying restores RoPE shift invariance ($0.0837 \to 1.86{\times}10^{-8}$). \textbf{(b)}~Chunkwise WY condition number scales as $\kappa_2(L){=}\Theta(C^2)$ ($1{,}660$ at $C{=}32$), resolved via FP64 $T_{\mathrm{inv}}$ ($527\times$ lower $16\text{K}$ error). \textbf{(c)}~Scale-factored FP16 CE/KL backward restores $\cos{=}0.999999$. \textbf{(d)}~True $53$-bit FP64 RoPE phase eliminates $1\text{M}$-token trig drift ($122{,}500\times$ reduction).}
+\label{fig:wave4_numerical_proof}
+\end{figure}
+
+\subsubsection{Hardened Zero-Dependency Rust \texttt{shrf-core v6} and Python FFI Benchmarks}
+\label{sec:exp_wave4_rust}
+
+All $26$ Rust audit findings (\texttt{F-01}--\texttt{F-26}) were closed with \textbf{50/50} \texttt{cargo test --locked} passing ($0$ warnings) and all \textbf{71} \texttt{extern "C"} exports hardened (\textbf{64} \texttt{ffi\_guard!} \texttt{catch\_unwind} $+$ pointer/span/aliasing/OOM entry points in \texttt{src/ffi.rs} $+$ \textbf{7} constant ABI getters). Replacing the $512$-call Python loop in \texttt{RustEpisodicTier.\allowbreak export\_bank(256, 64)} with a single bulk C-ABI call (\texttt{shrf\_\allowbreak episodic\_\allowbreak export\_\allowbreak bank\_f32}) delivers a \textbf{695$\times$} speedup ($34.33 \to 0.0494$\,ms); rewriting \texttt{RustBpeTokenizer} into an $O(L\log L)$ doubly-linked-list $+$ min-heap engine with bounded cache speeds up $512$-character merge chains \textbf{123$\times$ cold / 1,600$\times$ warm} ($0.196$\,ms / $0.0146$\,ms); zero-allocation \texttt{step\_into} cuts \texttt{RustOmega} \texttt{omega\_v3} step latency \textbf{2.32$\times$} ($272.5 \to 117.3\,\mu\text{s}$); and promoting sensitive Omega recurrent key/value/decay projections to \texttt{Q8\_0} inside \texttt{Q4\_0} lifts $20$-seed \texttt{hybrid\_v3} Q4 logit cosine from $0.939$--$0.952$ to \textbf{median $0.9949$, min $0.9864$, max $0.9964$} ($20/20$ seeds $>0.985$) while sustaining \textbf{514.5\,tok/s} via Python FFI (Table~\ref{tab:wave4_rust_ffi}, Figure~\ref{fig:wave4_rust_speedups}).
+
+\begin{table}[ht!]
+\centering
+\caption{\textbf{Wave-4 Rust \texttt{shrf-core v6} Python FFI, BPE, Episodic, and Quantization benchmarks (Intel Core i5-10400F, 6C/12T, AVX2+FMA).}}
+\label{tab:wave4_rust_ffi}
+\scriptsize
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}llrrrl@{}}
+\toprule
+\textbf{Component} & \textbf{Benchmark / Workload} & \textbf{BEFORE} & \textbf{AFTER (\texttt{v6})} & \textbf{Speedup / Metric} & \textbf{Hardening Detail} \\
+\midrule
+\rowcolor{rowTint}
+\texttt{RustEpisodicTier} & \texttt{export\_bank(256, 64)} & 34.33\,ms & \textbf{0.0494\,ms} ($49.4\,\mu\text{s}$) & \textbf{694.9$\times$} & Bulk \texttt{shrf\_episodic\_export\_bank\_f32} \\
+\texttt{RustEpisodicTier} & \texttt{nearest(k=5, 256$\times$64)} & $601.9\,\mu\text{s}$ & \textbf{$266.9\,\mu\text{s}$} & \textbf{2.26$\times$} & Bulk \texttt{get\_latest\_f32\_batch} + SIMD \\
+\rowcolor{rowTint}
+\texttt{RustBpeTokenizer} & 512-char merge chain (cold / warm) & ${\sim}24.1$ / ${\sim}23.4$\,ms & \textbf{0.196 / 0.0146\,ms} & \textbf{123$\times$ / 1,600$\times$} & $O(L\log L)$ DLL + min-heap + cache \\
+\texttt{RustOmega} & \texttt{omega\_v2} ($d{=}512$) \texttt{step} / \texttt{step\_into} & $51.88\,\mu\text{s}$ & $52.14$ / \textbf{$37.49\,\mu\text{s}$} & \textbf{1.38$\times$} & Zero-alloc \texttt{step\_into} + pair-tied RoPE \\
+\rowcolor{rowTint}
+\texttt{RustOmega} & \texttt{omega\_v3} ($d{=}512$) \texttt{step} / \texttt{step\_into} & $272.53\,\mu\text{s}$ & $164.50$ / \textbf{$117.25\,\mu\text{s}$} & \textbf{2.32$\times$} & Zero-alloc \texttt{step\_into} + AVX2 cleanup \\
+\texttt{RustDecoderEngine} & 8L \texttt{hybrid\_v3} \texttt{f32} / \texttt{q8\_0} (\texttt{step\_into}) & 132.7 / 344.6\,tok/s & \textbf{138.8 / 377.5\,tok/s} & \textbf{1.05$\times$ / 1.10$\times$} & Reusable logits buf + \texttt{SwiGLUMoE} parity \\
+\texttt{RustDecoderEngine} & 8L \texttt{hybrid\_v3} \texttt{q4\_0} (\texttt{gen} / 20-seed cos) & 516\,tok/s (cos $0.939$) & \textbf{514.5\,tok/s (med.\ 0.995)} & \textbf{20/20 $>0.985$ cos} & Recurrent projections promoted to \texttt{Q8\_0} \\
+\texttt{shrf-serve} + \texttt{ffi.rs} & Stalled SSE client / 71 \texttt{extern "C"} & Head-of-line block & \textbf{0.016\,s unblocked} & \textbf{64 \texttt{ffi\_guard!} + 7 const} & Bounded \texttt{mpsc::sync\_channel} + 50/50 tests \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+% ---- WAVE-4 FIGURE 5: Rust v6 FFI Speedups & CPU Throughput + Q4 Fidelity ----
+\begin{figure}[t!]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}
+  % Panel (a): Log-Scale Rust FFI & BPE Speedups
+  \begin{axis}[
+    arxivAcademic,
+    name=axR1,
+    width=0.49\textwidth,
+    height=4.35cm,
+    xmode=log,
+    xbar,
+    bar width=0.27cm,
+    xmin=1, xmax=9500,
+    ymin=0.4, ymax=6.6,
+    ytick={1, 2, 3, 4, 5, 6},
+    yticklabels={\texttt{RustOmega v2} \texttt{into}, \texttt{Episodic} \texttt{nearest}, \texttt{RustOmega v3} \texttt{into}, \texttt{BPE 512} (cold), \texttt{Episodic} \texttt{export}, \texttt{BPE 512} (warm)},
+    yticklabel style={font=\rmfamily\fontsize{6.0}{6.8}\selectfont, color=kimiInk},
+    xtick={1, 10, 100, 1000},
+    xticklabels={$1\times$, $10\times$, $100\times$, $1{,}000\times$},
+    xlabel={Speedup vs.\ pre-audit baseline (log $\uparrow$)},
+    title={(a) Bulk C-ABI \& $O(L\log L)$ BPE gains},
+  ]
+    \addplot[fill=acadPlumLight, draw=kimiInk, line width=0.55pt]
+      coordinates {(1.38, 1) (2.26, 2) (2.32, 3) (123, 4) (695, 5) (1600, 6)};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:1.7, 1) {$1.38\times$};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:2.8, 2) {$2.26\times$};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:2.9, 3) {$2.32\times$};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:150, 4) {$123\times$};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:840, 5) {$695\times$};
+    \node[font=\rmfamily\tiny, text=kimiInk, anchor=west] at (axis cs:1950, 6) {$1{,}600\times$};
+  \end{axis}
+
+  % Panel (b): 8L d=512 V=4096 CPU Decode Throughput & Q4 Fidelity Lift
+  \begin{axis}[
+    arxivAcademic,
+    at={($(axR1.east)+(1.85cm,0)$)},
+    anchor=west,
+    width=0.44\textwidth,
+    height=4.35cm,
+    ybar,
+    bar width=0.52cm,
+    xmin=0.4, xmax=4.6,
+    ymin=0, ymax=625,
+    xtick={1, 2, 3, 4},
+    xticklabels={PyTorch\\FP32, Rust \texttt{v6}\\F32, Rust \texttt{v6}\\Q8\_0, Rust \texttt{v6}\\Q4\_0*},
+    xticklabel style={align=center, font=\rmfamily\fontsize{6.2}{7.0}\selectfont},
+    ytick={0, 150, 300, 450, 600},
+    ylabel={CPU decode (tok/s $\uparrow$)},
+    title={(b) 8L CPU decode \& Q4\_0 fidelity},
+    nodes near coords,
+    every node near coord/.append style={font=\rmfamily\tiny, color=kimiInk, yshift=1pt},
+  ]
+    \addplot[fill=acadTealLight, draw=kimiInk, line width=0.55pt]
+      coordinates {(1, 37.2) (2, 138.8) (3, 377.5) (4, 514.5)};
+    \node[font=\rmfamily\fontsize{5.6}{6.6}\selectfont, text=kimiInk, draw=kimiInk!65,
+          line width=0.45pt, fill=white, inner sep=2.5pt, align=left, anchor=north west]
+      at (axis cs:0.48, 595) {*Q4\_0 (20 seeds):\\med.\ $\cos{=}0.995$ (min $0.986$)\\20/20 $>0.985$; $13.8\times$ vs.\ PyTorch};
+  \end{axis}
+\end{tikzpicture}%
+}
+\caption{\textbf{Hardened Rust \texttt{shrf-core v6} FFI speedups and CPU inference throughput.} \textbf{(a)}~Bulk C-ABI exports and $O(L\log L)$ min-heap BPE yield $123\times$--$1{,}600\times$ speedups over pre-audit baselines. \textbf{(b)}~Python-driven \texttt{RustDecoderEngine} reaches $514.5$\,tok/s ($13.8\times$ over PyTorch CPU FP32) while Q8\_0 recurrent promotion raises $20$-seed Q4\_0 logit cosine from $0.939$ to median $0.995$.}
+\label{fig:wave4_rust_speedups}
+\end{figure}

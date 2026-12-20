@@ -16,12 +16,19 @@ from . import _snapshot
 from ._cuda_ops import cuda_fp16_gemm_faster
 from ._stream import (
     fast_mode,
+    hoisted_mask_plan,
     is_fast_mode,
     normalize_mask,
     stream_transaction,
     tensor_stamp,
 )
-from .attention import AttentionConfig, AttentionLayer, LocalConfig, build_doc_block_mask, _HAS_TRITON
+from .attention import (
+    _HAS_TRITON,
+    AttentionConfig,
+    AttentionLayer,
+    LocalConfig,
+    build_doc_block_mask,
+)
 from .cache import RecurrentCache, _memory_state
 from .config import SHRFConfig
 from .delta import SHRFDeltaConfig, SHRFDeltaLayer
@@ -101,6 +108,29 @@ def omega_v3_defaults(
     }
 
 
+def omega_v4_defaults(
+    width: int,
+    *,
+    randomized_routing: bool = False,
+    dual_hash_routing: bool = False,
+) -> dict[str, Any]:
+    """Return SHRF-v4 SHRFDeltaConfig overrides (log-space decay, SiLU gate, norm surprise, DeltaProduct)."""
+    base = omega_v3_defaults(
+        width,
+        randomized_routing=randomized_routing,
+        dual_hash_routing=dual_hash_routing,
+    )
+    base.update({
+        "decay_mode": "log_space",
+        "output_gate_act": "silu",
+        "surprise_mode": "norm",
+        "conv_all_proj": True,
+        "n_householder": 2,
+        "aux_loss_free_balance": True,
+    })
+    return base
+
+
 def resolve_layer_types(layer_types: Sequence[str] | str | None, layers: int,
                         memory_mode: str = "shrf") -> tuple[str, ...]:
     """Resolve a preset string or per-layer list into normalized block types."""
@@ -112,9 +142,9 @@ def resolve_layer_types(layer_types: Sequence[str] | str | None, layers: int,
         key = layer_types.lower()
         if key in _LAYER_ALIASES:
             return (_LAYER_ALIASES[key],) * layers
-        if key in ("omega_v2", "omega_v3"):
+        if key in ("omega_v2", "omega_v3", "omega_v4"):
             return ("omega",) * layers
-        if key in ("hybrid", "hybrid_4_1", "hybrid_v3"):
+        if key in ("hybrid", "hybrid_4_1", "hybrid_v3", "hybrid_v4"):
             if layers == 1:
                 return ("omega",)
             return tuple("gqa" if (i + 1) % 4 == 0 or (layers < 4 and i == layers - 1) else "omega"
@@ -188,11 +218,11 @@ def _ce_fwd_chunk_eager(logits_raw: Tensor, targets: Tensor, ignore_index: int) 
     return F.cross_entropy(logits_raw.float(), targets, ignore_index=ignore_index, reduction="sum")
 
 
-def _ce_bwd_chunk_eager(logits_raw: Tensor, safe_t: Tensor, tok_scale: Tensor) -> Tensor:
+def _ce_bwd_chunk_eager(logits_raw: Tensor, safe_t: Tensor, tok_w_norm: Tensor) -> Tensor:
     lf = logits_raw.float()
     probs = torch.softmax(lf, dim=-1)
     target_mask = torch.arange(lf.shape[-1], device=lf.device).unsqueeze(0) == safe_t.unsqueeze(1)
-    return ((probs - target_mask.to(lf.dtype)) * tok_scale).to(logits_raw.dtype)
+    return ((probs - target_mask.to(lf.dtype)) * tok_w_norm).to(logits_raw.dtype)
 
 
 _CE_FWD_COMPILED = None
@@ -304,6 +334,14 @@ class _ChunkedCrossEntropyFn(torch.autograd.Function):
             if (need_tw and flat_w is not None and ctx.reduction == "mean")
             else None
         )
+        if flat_w is not None:
+            global_w_max = (flat_w.to(acc_dtype) * valid.to(acc_dtype)).abs().amax()
+            global_w_scale = torch.where(global_w_max > 0, global_w_max, torch.ones_like(global_w_max))
+        else:
+            global_w_scale = None
+        # Keep unscaled FP16 grad_w accumulation safely below 65504 even for huge N without
+        # allocating an extra [V, D] FP32 buffer.
+        w_accum_div = float(max(1.0, n_tok / 4096.0)) if (grad_w is not None and grad_w.dtype == torch.float16) else 1.0
 
         use_fused_ce_bwd = (
             _HAS_TRITON
@@ -322,14 +360,22 @@ class _ChunkedCrossEntropyFn(torch.autograd.Function):
             t_c = flat_t[start:end]
             v_c = valid[start:end]
             safe_t = t_c.masked_fill(~v_c, 0)
+            # Factor g_scale (and per-chunk token weight scale) OUTSIDE the FP16 cast/GEMM
+            # so dlogits stays in [-1, 1]: prevents large-N FP16 underflow and GradScaler overflow.
             if flat_w is None:
-                tok_scale = v_c.to(acc_dtype).unsqueeze(-1) * g_scale
+                tok_w_norm = v_c.to(acc_dtype).unsqueeze(-1)
+                chunk_scale = None
+                post_scale = g_scale
             else:
-                tok_scale = (v_c.to(acc_dtype) * flat_w[start:end].to(acc_dtype)).unsqueeze(-1) * g_scale
+                tok_w = v_c.to(acc_dtype) * flat_w[start:end].to(acc_dtype)
+                tok_w_max = tok_w.abs().amax()
+                chunk_scale = torch.where(tok_w_max > 0, tok_w_max, torch.ones_like(tok_w_max))
+                tok_w_norm = (tok_w / chunk_scale).unsqueeze(-1)
+                post_scale = g_scale * chunk_scale
 
             if ce_bwd_fn is not None:
                 logits_raw = F.linear(h_mm, w_mm)
-                dlogits_mm = ce_bwd_fn(logits_raw, safe_t, tok_scale)
+                dlogits_mm = ce_bwd_fn(logits_raw, safe_t, tok_w_norm)
                 del logits_raw
             else:
                 logits = F.linear(h_mm, w_mm).to(acc_dtype)
@@ -348,18 +394,38 @@ class _ChunkedCrossEntropyFn(torch.autograd.Function):
                         grad_tw[start:end] = (g_scale * eff_ce * v_c.to(acc_dtype)).to(flat_w.dtype)
                 logits.div_(sum_exp)
                 logits[row_idx, safe_t] -= 1.0
-                logits.mul_(tok_scale)
+                logits.mul_(tok_w_norm)
                 dlogits_mm = logits if logits.dtype == gemm_dtype else logits.to(gemm_dtype)
                 del logits
             if grad_h is not None:
-                gh_c = torch.mm(dlogits_mm, w_mm)
+                gh_c = torch.mm(dlogits_mm, w_mm).to(acc_dtype) * post_scale
                 grad_h[start:end] = gh_c if gh_c.dtype == flat_h.dtype else gh_c.to(flat_h.dtype)
             if grad_w is not None:
-                if grad_w.dtype == gemm_dtype:
-                    grad_w.addmm_(dlogits_mm.T, h_mm)
+                if chunk_scale is not None or w_accum_div != 1.0:
+                    h_scale = (chunk_scale / global_w_scale) if chunk_scale is not None else 1.0
+                    h_w = (h_c.to(acc_dtype) * (h_scale / w_accum_div)).to(gemm_dtype)
                 else:
-                    grad_w.add_(torch.mm(dlogits_mm.T, h_mm))
+                    h_w = h_mm
+                if grad_w.dtype == gemm_dtype:
+                    grad_w.addmm_(dlogits_mm.T, h_w)
+                else:
+                    grad_w.add_(torch.mm(dlogits_mm.T, h_w))
             del dlogits_mm
+
+        if grad_w is not None:
+            final_w_scale = g_scale if global_w_scale is None else (g_scale * global_w_scale)
+            if w_accum_div != 1.0:
+                final_w_scale = final_w_scale * w_accum_div
+            if grad_w.dtype == acc_dtype:
+                grad_w.mul_(final_w_scale)
+            else:
+                # Row-strip scale in acc_dtype to preserve FP32 precision with O(strip * D) VRAM.
+                strip = 4096
+                for v_start in range(0, grad_w.shape[0], strip):
+                    v_end = min(v_start + strip, grad_w.shape[0])
+                    grad_w[v_start:v_end] = (
+                        grad_w[v_start:v_end].to(acc_dtype) * final_w_scale
+                    ).to(grad_w.dtype)
 
         return grad_h, grad_w, None, grad_tw, None, None, None
 
@@ -460,6 +526,13 @@ class _ChunkedKLDivergenceFn(torch.autograd.Function):
         grad_sw = torch.zeros_like(student_weight) if need_sw else None
         # d(T^2 * KL(p_t || p_s)) / d(z_s) = T * (p_s - p_t)
         g_scale = grad_output.to(acc_dtype) * ctx.temperature * inv_denom
+        w_accum_div = float(max(1.0, n_tok / 4096.0)) if (grad_sw is not None and grad_sw.dtype == torch.float16) else 1.0
+        use_kl_rescaling = s_gemm == torch.float16
+        w_ref_scale = (
+            torch.zeros((), device=flat_s.device, dtype=acc_dtype)
+            if (use_kl_rescaling and grad_sw is not None)
+            else None
+        )
 
         for start in range(0, n_tok, ctx.chunk_tokens):
             end = min(start + ctx.chunk_tokens, n_tok)
@@ -482,22 +555,55 @@ class _ChunkedKLDivergenceFn(torch.autograd.Function):
 
             s_buf.sub_(t_buf)
             del t_buf
-            if flat_m is None:
-                s_buf.mul_(g_scale)
-            else:
-                s_buf.mul_(flat_m[start:end].to(acc_dtype).unsqueeze(-1) * g_scale)
+            if flat_m is not None:
+                s_buf.mul_(flat_m[start:end].to(acc_dtype).unsqueeze(-1))
 
-            dlogits_mm = s_buf if s_buf.dtype == s_gemm else s_buf.to(s_gemm)
+            # Factor g_scale (and for FP16, per-chunk amax of p_s - p_t, which is O(1/(V*T)) and
+            # otherwise falls into FP16 subnormals for large vocabularies) outside the FP16 cast/GEMM.
+            if use_kl_rescaling:
+                buf_max = s_buf.abs().amax()
+                kl_scale = torch.where(buf_max > 0, buf_max, torch.ones_like(buf_max))
+                s_buf.div_(kl_scale)
+                dlogits_mm = s_buf.to(s_gemm)
+                sh_scale = g_scale * kl_scale
+            else:
+                buf_max = None
+                dlogits_mm = s_buf if s_buf.dtype == s_gemm else s_buf.to(s_gemm)
+                sh_scale = g_scale
             del s_buf
             if grad_sh is not None:
-                gsh_c = torch.mm(dlogits_mm, sw_mm)
+                gsh_c = torch.mm(dlogits_mm, sw_mm).to(acc_dtype) * sh_scale
                 grad_sh[start:end] = gsh_c if gsh_c.dtype == flat_s.dtype else gsh_c.to(flat_s.dtype)
             if grad_sw is not None:
-                if grad_sw.dtype == s_gemm:
-                    grad_sw.addmm_(dlogits_mm.T, s_mm)
+                if w_ref_scale is not None and buf_max is not None:
+                    is_first_active = (w_ref_scale == 0) & (buf_max > 0)
+                    w_ref_scale = torch.where(is_first_active, buf_max, w_ref_scale)
+                    safe_ref = torch.where(w_ref_scale > 0, w_ref_scale, torch.ones_like(w_ref_scale))
+                    ratio = torch.where(buf_max > 0, buf_max / safe_ref, torch.zeros_like(buf_max))
+                    s_w = (s_c.to(acc_dtype) * (ratio / w_accum_div)).to(s_gemm)
+                elif w_accum_div != 1.0:
+                    s_w = (s_c.to(acc_dtype) / w_accum_div).to(s_gemm)
                 else:
-                    grad_sw.add_(torch.mm(dlogits_mm.T, s_mm))
+                    s_w = s_mm
+                if grad_sw.dtype == s_gemm:
+                    grad_sw.addmm_(dlogits_mm.T, s_w)
+                else:
+                    grad_sw.add_(torch.mm(dlogits_mm.T, s_w))
             del dlogits_mm
+
+        if grad_sw is not None:
+            final_sw_scale = g_scale if w_ref_scale is None else (g_scale * w_ref_scale)
+            if w_accum_div != 1.0:
+                final_sw_scale = final_sw_scale * w_accum_div
+            if grad_sw.dtype == acc_dtype:
+                grad_sw.mul_(final_sw_scale)
+            else:
+                strip = 4096
+                for v_start in range(0, grad_sw.shape[0], strip):
+                    v_end = min(v_start + strip, grad_sw.shape[0])
+                    grad_sw[v_start:v_end] = (
+                        grad_sw[v_start:v_end].to(acc_dtype) * final_sw_scale
+                    ).to(grad_sw.dtype)
 
         return grad_sh, grad_sw, None, None, None, None, None
 
@@ -551,7 +657,7 @@ class EpisodicBridge(nn.Module):
         self.ep_rgate = nn.Linear(width, 1)
         nn.init.constant_(self.ep_rgate.bias, -2.0)
         self.ep_out = nn.Linear(ep_dim, width, bias=False)
-        nn.init.zeros_(self.ep_out.weight)
+        nn.init.normal_(self.ep_out.weight, std=1e-3)
 
     def _export_batched_banks(
         self,
@@ -569,10 +675,16 @@ class EpisodicBridge(nn.Module):
 
         row_k = row_v = row_valid = None
         if row_episodic is not None and len(row_episodic) == batch:
-            exported = [
-                tier.export_bank(self.ep_dim, self.ep_dim, device=device, dtype=torch.float32)
-                for tier in row_episodic
-            ]
+            exported = []
+            for tier in row_episodic:
+                # Sequence-tagged neural keys have shape [N, ep_dim + 2] so identical keys never
+                # collapse into a single revision; fall back to untagged [N, ep_dim] for legacy snapshots.
+                rk, rv = tier.export_bank(self.ep_dim + 2, self.ep_dim, device=device, dtype=torch.float32)
+                if rk.shape[0] > 0:
+                    rk = rk[:, : self.ep_dim]
+                else:
+                    rk, rv = tier.export_bank(self.ep_dim, self.ep_dim, device=device, dtype=torch.float32)
+                exported.append((rk, rv))
             max_n = max((rk.shape[0] for rk, _ in exported), default=0)
             if max_n > 0:
                 row_k = torch.zeros((batch, max_n, self.ep_dim), device=device, dtype=torch.float32)
@@ -623,6 +735,7 @@ class EpisodicBridge(nn.Module):
         *,
         n_global: int = 0,
         cap: int | None = None,
+        prior_writes: Tensor | None = None,
     ) -> Tensor:
         B, C, _ = q_c.shape
         with torch.amp.autocast(device_type=q_c.device.type, enabled=False):
@@ -661,7 +774,8 @@ class EpisodicBridge(nn.Module):
                         n_row_b = row_v_mask.to(torch.long).sum(dim=1, keepdim=True)
                         pos_r = torch.arange(n_row, device=q_f.device, dtype=torch.long).unsqueeze(0)
                         later_in_row = (n_row_b - 1 - pos_r).clamp_min(0)
-                        evicted_r = (later_in_row.unsqueeze(1) + acc_before.unsqueeze(2)) >= cap
+                        total_before = acc_before if prior_writes is None else (prior_writes + acc_before)
+                        evicted_r = (later_in_row.unsqueeze(1) + total_before.unsqueeze(2)) >= cap
                         row_sb = row_sb.masked_fill(evicted_r, -1e9)
                     sb = torch.cat((sb[:, :, :n_global], row_sb), dim=-1) if n_global > 0 else row_sb
                 scores_parts.append(sb)
@@ -749,6 +863,7 @@ class EpisodicBridge(nn.Module):
         else:
             recalled_chunks: list[Tensor] = []
             carry_k = carry_v = carry_valid = carry_doc = None
+            prior_writes = torch.zeros((B, 1), device=hidden.device, dtype=torch.long)
             for start in range(0, T, self.block_size):
                 end = min(start + self.block_size, T)
                 mask_c = None if valid_mask is None else valid_mask[:, start:end]
@@ -757,6 +872,7 @@ class EpisodicBridge(nn.Module):
                     q[:, start:end], k[:, start:end], v[:, start:end], w_gate[:, start:end],
                     mask_c, bank_k, bank_v, bank_valid, carry_k, carry_v, carry_valid,
                     doc_c=doc_c, carry_doc=carry_doc, n_global=n_global, cap=cap,
+                    prior_writes=prior_writes,
                 )
                 recalled_chunks.append(rec_c.to(hidden.dtype))
                 if end < T:
@@ -766,6 +882,8 @@ class EpisodicBridge(nn.Module):
                     eligible = w_gate[:, start:end, 0] >= self.write_threshold
                     if mask_c is not None:
                         eligible = eligible & mask_c
+                    doc0_elig = eligible if doc_c is None else (eligible & (doc_c == 0))
+                    prior_writes = prior_writes + doc0_elig.to(torch.long).sum(dim=1, keepdim=True)
                     chunk_k = k[:, start:end]
                     chunk_v = v[:, start:end] * w_gate[:, start:end]
                     if carry_k is None:
@@ -801,6 +919,24 @@ class EpisodicBridge(nn.Module):
                         carry_doc = None if comb_doc is None else comb_doc.gather(1, order_e)
             recalled = torch.cat(recalled_chunks, dim=1)
 
+        if self.training and torch.is_grad_enabled() and T > 1:
+            # Zero-forward-error, chunk-boundary-invariant straight-through estimator for rejected
+            # write gates so ep_wgate can recover even when every token falls below write_threshold.
+            accepted_all = w_gate[..., 0] >= self.write_threshold
+            if valid_mask is not None:
+                accepted_all = accepted_all & valid_mask
+            prev_rej = ~accepted_all[:, :-1]
+            if valid_mask is not None:
+                prev_rej = prev_rej & valid_mask[:, :-1] & valid_mask[:, 1:]
+            if doc_id is not None:
+                prev_rej = prev_rej & (doc_id[:, :-1] == doc_id[:, 1:])
+            sim_prev = torch.sigmoid(
+                (q[:, 1:] * k[:, :-1]).sum(dim=-1, keepdim=True).detach() / self.tau
+            )
+            ste_w = (w_gate[:, :-1] - w_gate[:, :-1].detach()) * prev_rej.unsqueeze(-1).to(w_gate.dtype)
+            ste_delta = (ste_w * sim_prev * v[:, :-1].detach()).to(recalled.dtype)
+            recalled = torch.cat((recalled[:, :1], recalled[:, 1:] + ste_delta), dim=1)
+
         out = hidden + r_gate * self.ep_out(recalled)
 
         if write_back and not torch.is_grad_enabled():
@@ -821,10 +957,21 @@ class EpisodicBridge(nn.Module):
                         if doc_id is not None:
                             mask_w = mask_w & (doc_id[b] == doc_id[b, -1])
                         if bool(mask_w.any()):
-                            cache.row_episodic[b].write(
-                                k[b, mask_w].detach(),
-                                (v[b, mask_w] * w_gate[b, mask_w]).detach(),
+                            tier = cache.row_episodic[b]
+                            k_w = k[b, mask_w].detach()
+                            v_w = (v[b, mask_w] * w_gate[b, mask_w]).detach()
+                            base_seq = int(getattr(tier, "_next_sequence", tier.revision_count))
+                            seq_ids = torch.arange(
+                                base_seq, base_seq + k_w.shape[0], device=k_w.device, dtype=torch.int64,
                             )
+                            tag = torch.stack(
+                                (
+                                    (seq_ids % 16_777_216).to(k_w.dtype),
+                                    (seq_ids // 16_777_216).to(k_w.dtype),
+                                ),
+                                dim=-1,
+                            )
+                            tier.write(torch.cat((k_w, tag), dim=-1), v_w)
                 elif episodic is not None and B == 1:
                     if doc_id is not None and bool(reset_mask[0].any()):
                         episodic.clear()
@@ -856,6 +1003,9 @@ class SHRFDecoder(nn.Module):
                  num_experts: int = 1,
                  num_experts_per_tok: int = 2,
                  moe_aux_weight: float = 0.01,
+                 moe_aux_loss_free: bool = False,
+                 moe_aux_free_bias_lr: float = 0.001,
+                 moe_shared_expert: bool = False,
                  episodic_retrieval: bool = False,
                  episodic_top_k: int = 2,
                  episodic_dim: int | None = None,
@@ -872,6 +1022,7 @@ class SHRFDecoder(nn.Module):
             raise ValueError("memory_mode must be 'shrf' or 'omega'")
         is_v2_preset = isinstance(layer_types, str) and layer_types.lower() in ("omega_v2", "foundation", "universal")
         is_v3_preset = isinstance(layer_types, str) and layer_types.lower() in ("omega_v3", "hybrid_v3")
+        is_v4_preset = isinstance(layer_types, str) and layer_types.lower() in ("omega_v4", "hybrid_v4")
         inferred_mode = "omega" if isinstance(cfg, SHRFDeltaConfig) else memory_mode
         self.layer_types = resolve_layer_types(layer_types, layers, memory_mode=inferred_mode)
         if memory_gate_bias is _UNSET:
@@ -887,6 +1038,7 @@ class SHRFDecoder(nn.Module):
         self.ponder_threshold = ponder_threshold
         self.ponder_aux_weight = float(ponder_aux_weight)
         self._cache_owner = uuid4().hex
+        self._binding_dicts_cache = None
         self.embed = nn.Embedding(vocab_size, width)
         nn.init.normal_(self.embed.weight, std=width**-0.5)
         self.lm_head = None if self.tie_word_embeddings else nn.Linear(width, vocab_size, bias=False)
@@ -894,7 +1046,10 @@ class SHRFDecoder(nn.Module):
             nn.init.normal_(self.lm_head.weight, std=width**-0.5)
 
         if isinstance(attention_cfg, dict):
-            base_attn = AttentionConfig(d_model=width, norm_eps=rms_norm_eps, strict_checks=strict_checks, **attention_cfg)
+            attn_kw = {k: v for k, v in attention_cfg.items() if k not in ("d_model", "norm_eps", "strict_checks")}
+            attn_eps = float(attention_cfg.get("norm_eps", rms_norm_eps))
+            attn_strict = bool(attention_cfg.get("strict_checks", strict_checks))
+            base_attn = AttentionConfig(d_model=width, norm_eps=attn_eps, strict_checks=attn_strict, **attn_kw)
         elif isinstance(attention_cfg, AttentionConfig):
             base_attn = replace(attention_cfg, d_model=width, strict_checks=strict_checks)
         else:
@@ -904,23 +1059,37 @@ class SHRFDecoder(nn.Module):
             base_attn = AttentionConfig(d_model=width, num_heads=n_heads, norm_eps=rms_norm_eps, strict_checks=strict_checks)
 
         if isinstance(sliding_attention_cfg, dict):
-            swa_attn = AttentionConfig(d_model=width, norm_eps=rms_norm_eps, strict_checks=strict_checks, **sliding_attention_cfg)
+            swa_kw = {k: v for k, v in sliding_attention_cfg.items() if k not in ("d_model", "norm_eps", "strict_checks")}
+            swa_eps = float(sliding_attention_cfg.get("norm_eps", rms_norm_eps))
+            swa_strict = bool(sliding_attention_cfg.get("strict_checks", strict_checks))
+            swa_attn = AttentionConfig(d_model=width, norm_eps=swa_eps, strict_checks=swa_strict, **swa_kw)
         elif isinstance(sliding_attention_cfg, AttentionConfig):
             swa_attn = replace(sliding_attention_cfg, d_model=width, strict_checks=strict_checks)
         else:
             swa_attn = base_attn
 
         if isinstance(local_cfg, dict):
-            base_local = LocalConfig(d_model=width, strict_checks=strict_checks, **local_cfg)
+            loc_kw = {k: v for k, v in local_cfg.items() if k not in ("d_model", "strict_checks")}
+            loc_strict = bool(local_cfg.get("strict_checks", strict_checks))
+            base_local = LocalConfig(d_model=width, strict_checks=loc_strict, **loc_kw)
         elif isinstance(local_cfg, LocalConfig):
             base_local = replace(local_cfg, d_model=width, strict_checks=strict_checks)
         else:
             base_local = LocalConfig(d_model=width, lags=max(1, local_lags), rank=local_rank, gated=False, strict_checks=strict_checks)
 
         self.blocks = nn.ModuleList()
-        delta_base = omega_v3_defaults(width) if is_v3_preset else (omega_v2_defaults(width) if is_v2_preset else {})
+        delta_base = (
+            omega_v4_defaults(width)
+            if is_v4_preset
+            else (omega_v3_defaults(width) if is_v3_preset else (omega_v2_defaults(width) if is_v2_preset else {}))
+        )
+        delta_strict = (
+            bool(delta_cfg["strict_checks"])
+            if isinstance(delta_cfg, dict) and "strict_checks" in delta_cfg
+            else strict_checks
+        )
         delta_user = (
-            {k: v for k, v in delta_cfg.items() if k not in ("d_model", "chunk_size")}
+            {k: v for k, v in delta_cfg.items() if k not in ("d_model", "chunk_size", "strict_checks")}
             if isinstance(delta_cfg, dict)
             else None
         )
@@ -937,12 +1106,12 @@ class SHRFDecoder(nn.Module):
                 if delta_user is not None:
                     base_seed = int(delta_user.get("seed", 0))
                     merged = {**delta_base, **delta_user, "seed": base_seed + index}
-                    memory = SHRFDeltaConfig(d_model=width, chunk_size=context, **merged, strict_checks=strict_checks)
+                    memory = SHRFDeltaConfig(d_model=width, chunk_size=context, **merged, strict_checks=delta_strict)
                 elif resolved_delta_cfg is not None:
                     memory = replace(resolved_delta_cfg, seed=resolved_delta_cfg.seed + index, strict_checks=strict_checks)
                 elif isinstance(cfg, SHRFDeltaConfig):
                     memory = replace(cfg, seed=cfg.seed + index, strict_checks=strict_checks)
-                elif is_v2_preset or is_v3_preset:
+                elif is_v2_preset or is_v3_preset or is_v4_preset:
                     memory = SHRFDeltaConfig(
                         d_model=width, chunk_size=context, seed=index,
                         strict_checks=strict_checks, **delta_base,
@@ -982,6 +1151,9 @@ class SHRFDecoder(nn.Module):
                 norm_eps=rms_norm_eps, sandwich_norm=sandwich_norm,
                 num_experts=num_experts, num_experts_per_tok=num_experts_per_tok,
                 moe_aux_weight=moe_aux_weight,
+                moe_aux_loss_free=moe_aux_loss_free,
+                moe_aux_free_bias_lr=moe_aux_free_bias_lr,
+                moe_shared_expert=moe_shared_expert,
             )
             if num_experts == 1:
                 nn.init.normal_(block.mlp.w2.weight, std=0.02 / math.sqrt(2 * layers))
@@ -1040,6 +1212,12 @@ class SHRFDecoder(nn.Module):
             if hasattr(block.mem, "cfg") and hasattr(block.mem.cfg, "strict_checks"):
                 block.mem.cfg.strict_checks = not enabled
 
+    def step_aux_free_balance(self) -> None:
+        """Flush deferred aux-loss-free load-balancing bias updates across all blocks."""
+        for mod in self.modules():
+            if mod is not self and hasattr(mod, "step_aux_free_balance"):
+                mod.step_aux_free_balance()
+
     @staticmethod
     def _train_block(block, hidden, write_weight, valid_mask, reset_mask, fast, flex_block_mask=None):
         with fast_mode(fast):
@@ -1055,11 +1233,38 @@ class SHRFDecoder(nn.Module):
             stem = f"blocks.{index}.mlp"
             yield f"{stem}.w1.weight", f"{stem}.w3.weight", f"{stem}.w2.weight"
 
+    def _binding_tensor_dicts(self):
+        key = (
+            self.embed,
+            self.lm_head,
+            self.episodic_bridge,
+            self.ponder_proj,
+            self.modality,
+            self.vision,
+            tuple((b.mem, b.mlp, b.local) for b in self.blocks),
+        )
+        cached = getattr(self, "_binding_dicts_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2]
+        param_dicts = tuple(m._parameters for m in self.modules() if m._parameters)
+        buf_dicts = tuple(m._buffers for m in self.modules() if m._buffers)
+        self._binding_dicts_cache = (key, param_dicts, buf_dicts)
+        return param_dicts, buf_dicts
+
     def _cache_binding(self):
-        tensors = (*self.parameters(), *self.buffers())
+        param_dicts, buf_dicts = self._binding_tensor_dicts()
         norms = (self.final.eps, *((block.ln1.eps, block.ln2.eps) for block in self.blocks))
-        versions = tuple(tensor_stamp(t) for t in tensors)
-        return self._cache_owner, norms, versions
+        seen: set[int] = set()
+        versions = []
+        for dicts in (param_dicts, buf_dicts):
+            for d in dicts:
+                for t in d.values():
+                    if t is not None:
+                        tid = id(t)
+                        if tid not in seen:
+                            seen.add(tid)
+                            versions.append(tensor_stamp(t))
+        return self._cache_owner, norms, tuple(versions)
 
     def _check_cache_binding(self, states):
         bindings = [getattr(_memory_state(state), "_decoder_binding", None) for state in states]
@@ -1288,9 +1493,15 @@ class SHRFDecoder(nn.Module):
             with torch.no_grad():
                 new_head.weight[:keep].copy_(self.lm_head.weight[:keep])
             self.lm_head = new_head
+        self._binding_dicts_cache = None
 
     def _apply_ponder(self, hidden: Tensor, valid_mask: Tensor | None = None) -> tuple[Tensor, Tensor]:
-        """Exact fixed-step PonderNet latent reasoning loop with censored Geometric prior KL."""
+        """Exact fixed-step PonderNet latent reasoning loop with log-space censored Geometric prior KL.
+
+        Note: ``self.ponder_threshold`` is preserved for config/checkpoint/FFI compatibility;
+        all modes evaluate the exact fixed-step PonderNet mixture to maintain bit-close
+        train/eval/streaming/Rust parity.
+        """
         acc_dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
         acc = torch.zeros_like(hidden)
         remaining = torch.ones_like(hidden[..., :1])
@@ -1311,23 +1522,39 @@ class SHRFDecoder(nn.Module):
             math.log(((1.0 - lam_p) ** t) * (1.0 if t == n_steps - 1 else lam_p))
             for t in range(n_steps)
         ]
-        has_tokens = remaining.numel() > 0
+        has_tokens = torch.jit.is_tracing() or remaining.numel() > 0
         kl_tok = hidden.new_zeros(remaining.shape, dtype=acc_dtype) if has_tokens else None
+        log_rem = hidden.new_zeros(remaining.shape, dtype=acc_dtype) if has_tokens else None
         for step in range(n_steps):
             if step == n_steps - 1:
                 weight = remaining
+                if kl_tok is not None and log_rem is not None:
+                    log_p_t = log_rem
+                    p_t = log_p_t.exp()
+                    kl_term = torch.where(
+                        p_t > 0, p_t * (log_p_t - log_q[step]), torch.zeros_like(p_t),
+                    )
+                    kl_tok = kl_tok + kl_term
             else:
-                halt_p = self.ponder_halt(cur).sigmoid()
+                halt_logit = self.ponder_halt(cur)
+                halt_p = halt_logit.sigmoid()
                 weight = remaining * halt_p
-            if kl_tok is not None:
-                p_t = weight.to(acc_dtype)
-                kl_tok = kl_tok + p_t * (p_t.clamp_min(1e-7).log() - log_q[step])
+                if kl_tok is not None and log_rem is not None:
+                    hl_acc = halt_logit.to(acc_dtype)
+                    log_h = F.logsigmoid(hl_acc)
+                    log_1m_h = F.logsigmoid(-hl_acc)
+                    log_p_t = log_rem + log_h
+                    p_t = log_p_t.exp()
+                    kl_term = torch.where(
+                        p_t > 0, p_t * (log_p_t - log_q[step]), torch.zeros_like(p_t),
+                    )
+                    kl_tok = kl_tok + kl_term
+                    log_rem = log_rem + log_1m_h
             cur = cur + F.silu(self.ponder_proj(self.ponder_norm(cur)))
             acc = acc + weight * cur
             if step < n_steps - 1:
                 remaining = remaining * (1.0 - halt_p)
         if kl_tok is not None:
-            kl_tok = kl_tok.clamp_min(0.0)
             if v_mask is not None:
                 ponder_cost = has_valid * (kl_tok * v_mask).sum() / v_denom
             else:
@@ -1341,6 +1568,8 @@ class SHRFDecoder(nn.Module):
                 checkpoint_blocks=False, pixels=None, audio=None, actions=None,
                 rewards=None, dones=None, obs_embeds=None, logits_to_keep=None,
                 return_last_logits=False, return_hidden=False, inputs_embeds=None,
+                labels: Tensor | None = None, ignore_index: int = -100,
+                chunk_loss_tokens: int = 512, shift_labels: bool = True,
                 _hidden_states: list[Tensor] | None = None):
         if (ids is None) == (inputs_embeds is None):
             raise ValueError("Provide exactly one of ids or inputs_embeds")
@@ -1448,7 +1677,7 @@ class SHRFDecoder(nn.Module):
             and any(isinstance(b.mem, AttentionLayer) and b.mem.cfg.window_size is None for b in self.blocks)
         ):
             flex_bm = build_doc_block_mask(reset_mask)
-        with (stream_transaction() if strict else nullcontext()) as transaction:
+        with (stream_transaction() if strict else nullcontext()) as transaction, hoisted_mask_plan(valid_mask):
             if cache_obj is not None and transaction is not None:
                 transaction.watch_cache(cache_obj)
             for index, block in enumerate(self.blocks):
@@ -1484,26 +1713,54 @@ class SHRFDecoder(nn.Module):
                 if self.ponder_aux_weight > 0.0:
                     aux = aux + self.ponder_aux_weight * ponder_cost
             text_hidden = hidden[:, prefix_length:]
-            if logits_to_keep is not None:
-                keep = min(logits_to_keep, text_hidden.shape[1])
-                if keep == 0:
-                    text_hidden = text_hidden[:, :0]
-                elif text_mask is None:
-                    text_hidden = text_hidden[:, -keep:]
+            if labels is not None:
+                if labels.shape != (batch_size, seq_len):
+                    raise ValueError("Expected labels with shape [batch, time]")
+                if logits_to_keep is not None:
+                    raise ValueError("labels cannot be combined with logits_to_keep in SHRFDecoder.forward")
+                normed_hidden = self.final(text_hidden)
+                out_w = self._output_weight()
+                if shift_labels:
+                    if text_hidden.shape[1] >= 2:
+                        shift_h = normed_hidden[:, :-1]
+                        shift_l = labels[:, 1:]
+                        if text_mask is not None:
+                            shift_l = shift_l.masked_fill(~text_mask[:, :-1], ignore_index)
+                        logits = chunked_cross_entropy(
+                            shift_h, out_w, shift_l,
+                            ignore_index=ignore_index, chunk_tokens=chunk_loss_tokens,
+                        )
+                    else:
+                        logits = (normed_hidden * 0.0).sum().float() + (out_w * 0.0).sum().float()
                 else:
-                    positions = torch.arange(text_hidden.shape[1], device=text_hidden.device)
-                    indices = positions.expand_as(text_mask).masked_fill(~text_mask, -1)
-                    indices = indices.topk(keep, dim=1, sorted=True).values.flip(1)
-                    gather = indices.clamp_min(0)[..., None].expand(-1, -1, text_hidden.shape[-1])
-                    text_hidden = text_hidden.gather(1, gather).masked_fill(indices[..., None] < 0, 0)
-            if return_hidden:
-                if strict and not bool(torch.isfinite(text_hidden).all()):
-                    raise ValueError("SHRF decoder produced non-finite hidden states")
-                logits = text_hidden
-            else:
-                logits = F.linear(self.final(text_hidden), self._output_weight())
+                    eff_l = labels if text_mask is None else labels.masked_fill(~text_mask, ignore_index)
+                    logits = chunked_cross_entropy(
+                        normed_hidden, out_w, eff_l,
+                        ignore_index=ignore_index, chunk_tokens=chunk_loss_tokens,
+                    )
                 if strict and not bool(torch.isfinite(logits).all()):
-                    raise ValueError("SHRF decoder produced non-finite logits")
+                    raise ValueError("SHRF decoder produced non-finite loss")
+            else:
+                if logits_to_keep is not None:
+                    keep = min(logits_to_keep, text_hidden.shape[1])
+                    if keep == 0:
+                        text_hidden = text_hidden[:, :0]
+                    elif text_mask is None:
+                        text_hidden = text_hidden[:, -keep:]
+                    else:
+                        positions = torch.arange(text_hidden.shape[1], device=text_hidden.device)
+                        indices = positions.expand_as(text_mask).masked_fill(~text_mask, -1)
+                        indices = indices.topk(keep, dim=1, sorted=True).values.flip(1)
+                        gather = indices.clamp_min(0)[..., None].expand(-1, -1, text_hidden.shape[-1])
+                        text_hidden = text_hidden.gather(1, gather).masked_fill(indices[..., None] < 0, 0)
+                if return_hidden:
+                    if strict and not bool(torch.isfinite(text_hidden).all()):
+                        raise ValueError("SHRF decoder produced non-finite hidden states")
+                    logits = text_hidden
+                else:
+                    logits = F.linear(self.final(text_hidden), self._output_weight())
+                    if strict and not bool(torch.isfinite(logits).all()):
+                        raise ValueError("SHRF decoder produced non-finite logits")
         if isinstance(states, RecurrentCache):
             states.states[:] = next_states
         if next_states is not None and strict:

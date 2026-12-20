@@ -200,8 +200,14 @@ def build_model_config(
     intermediate_size: int,
     max_position_embeddings: int = 1024,
     chunk_size: int = 256,
+    fair_local_mixer: bool = False,
 ) -> SHRFUniversalConfig:
-    """Build an explicit SHRFUniversalConfig for one of the 4 ablation architectures."""
+    """Build an explicit SHRFUniversalConfig for one of the ablation architectures.
+
+    Note: ``SHRFDecoder`` omits ``CausalLocalMixer`` on ``gqa``/``swa`` blocks
+    (``block_local_lags = 0``). Pass ``fair_local_mixer=True`` to also set
+    ``local_lags=0`` on omega/hybrid architectures for strict operator parity.
+    """
     n_heads, n_kv = _attention_heads_for_width(width)
     local_rank = min(32, max(8, width // 4))
     common = {
@@ -213,7 +219,7 @@ def build_model_config(
         "chunk_size": min(chunk_size, max_position_embeddings),
         "num_attention_heads": n_heads,
         "num_key_value_heads": n_kv,
-        "local_lags": 3,
+        "local_lags": 0 if fair_local_mixer else 3,
         "local_rank": local_rank,
         "tie_word_embeddings": True,
         "bos_token_id": None,

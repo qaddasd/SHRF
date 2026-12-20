@@ -808,7 +808,13 @@ class BinaryMmapCorpus:
 
 
 class BinaryMmapIterableDataset(IterableDataset):
-    """Picklable ``IterableDataset`` backing ``DataLoader(..., num_workers>0, pin_memory=True)``."""
+    """Picklable ``IterableDataset`` backing ``DataLoader(..., num_workers>0, pin_memory=True)``.
+
+    Uses ``num_workers``-independent strided batch scheduling over the rank's exact
+    ``BinaryMmapCorpus(rank, world_size)`` stream so ``num_workers=0, 1, 2, 4...`` produce
+    identical batch order and support exact deterministic ``state_dict()`` / ``load_state_dict()``
+    resume across worker-count changes.
+    """
 
     def __init__(
         self,
@@ -825,6 +831,7 @@ class BinaryMmapIterableDataset(IterableDataset):
         start_state: dict[str, Any] | None = None,
         max_windows: int | None = None,
         batch_size_hint: int = 1,
+        infinite: bool = False,
     ) -> None:
         super().__init__()
         self.path = str(path)
@@ -839,31 +846,28 @@ class BinaryMmapIterableDataset(IterableDataset):
         self.start_state = dict(start_state) if start_state is not None else None
         self.max_windows = max_windows
         self.batch_size_hint = max(1, int(batch_size_hint))
+        self.infinite = bool(infinite)
+        self._windows_consumed = 0
+        self._last_state: dict[str, Any] | None = None
+        if self.start_state is not None:
+            self.load_state_dict(self.start_state)
 
-    def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        worker = get_worker_info()
-        if worker is None:
-            eff_rank = self.rank
-            eff_world = self.world_size
-            limit = self.max_windows
-        else:
-            eff_world = self.world_size * worker.num_workers
-            eff_rank = self.rank * worker.num_workers + worker.id
-            if self.max_windows is None:
-                limit = None
-            else:
-                total_batches = self.max_windows // self.batch_size_hint
-                rem_windows = self.max_windows % self.batch_size_hint
-                w_batches = total_batches // worker.num_workers + (
-                    1 if worker.id < (total_batches % worker.num_workers) else 0
-                )
-                limit = w_batches * self.batch_size_hint + (rem_windows if worker.id == 0 else 0)
+    def advance(self, n_windows: int) -> None:
+        """Advance main-process resume cursor (useful when consuming batches from ``num_workers > 0``)."""
+        if n_windows < 0:
+            raise ValueError(f"n_windows must be non-negative, got {n_windows}")
+        self._windows_consumed += int(n_windows)
+        self._last_state = None
 
+    def state_dict(self) -> dict[str, Any]:
+        """Return a deterministic, ``num_workers``-independent checkpoint state."""
+        if self._last_state is not None and int(self._last_state.get("windows_consumed", -1)) == self._windows_consumed:
+            return dict(self._last_state)
         corpus = BinaryMmapCorpus(
             self.path,
             seq_len=self.seq_len,
-            rank=eff_rank,
-            world_size=eff_world,
+            rank=self.rank,
+            world_size=self.world_size,
             seed=self.seed,
             shuffle=self.shuffle,
             ignore_index=self.ignore_index,
@@ -871,12 +875,81 @@ class BinaryMmapIterableDataset(IterableDataset):
             pre_shifted=self.pre_shifted,
         )
         try:
-            if self.start_state is not None:
-                corpus.load_state_dict(self.start_state)
-            yielded = 0
-            while limit is None or yielded < limit:
-                yield corpus.next_window()
-                yielded += 1
+            corpus.seek_global_window(self._windows_consumed)
+            st = corpus.state_dict()
+            self._last_state = dict(st)
+            return st
+        finally:
+            corpus.close()
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        """Restore exact resume cursor regardless of ``num_workers``."""
+        self.start_state = dict(state)
+        corpus = BinaryMmapCorpus(
+            self.path,
+            seq_len=self.seq_len,
+            rank=self.rank,
+            world_size=self.world_size,
+            seed=self.seed,
+            shuffle=self.shuffle,
+            ignore_index=self.ignore_index,
+            mask_cross_doc_labels=self.mask_cross_doc_labels,
+            pre_shifted=self.pre_shifted,
+        )
+        try:
+            corpus.load_state_dict(state)
+            self._windows_consumed = int(corpus._windows_consumed)
+            self._last_state = corpus.state_dict()
+        finally:
+            corpus.close()
+
+    def __iter__(self) -> Iterator[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        worker = get_worker_info()
+        corpus = BinaryMmapCorpus(
+            self.path,
+            seq_len=self.seq_len,
+            rank=self.rank,
+            world_size=self.world_size,
+            seed=self.seed,
+            shuffle=self.shuffle,
+            ignore_index=self.ignore_index,
+            mask_cross_doc_labels=self.mask_cross_doc_labels,
+            pre_shifted=self.pre_shifted,
+        )
+        try:
+            base_offset = self._windows_consumed
+            if self.max_windows is not None:
+                eff_limit: int | None = int(self.max_windows)
+            elif self.infinite:
+                eff_limit = None
+            else:
+                per_epoch = corpus.windows_per_epoch
+                epoch_end = ((base_offset // per_epoch) + 1) * per_epoch
+                eff_limit = max(0, epoch_end - base_offset)
+
+            if worker is None:
+                corpus.seek_global_window(base_offset)
+                yielded = 0
+                while eff_limit is None or yielded < eff_limit:
+                    win = corpus.next_window()
+                    yielded += 1
+                    self._windows_consumed = base_offset + yielded
+                    self._last_state = corpus.state_dict()
+                    yield win
+            else:
+                bs = self.batch_size_hint
+                n_workers = worker.num_workers
+                wid = worker.id
+                batch_idx = wid
+                while True:
+                    rel_start = batch_idx * bs
+                    if eff_limit is not None and rel_start >= eff_limit:
+                        break
+                    count = bs if eff_limit is None else min(bs, eff_limit - rel_start)
+                    corpus.seek_global_window(base_offset + rel_start)
+                    for _ in range(count):
+                        yield corpus.next_window()
+                    batch_idx += n_workers
         finally:
             corpus.close()
 

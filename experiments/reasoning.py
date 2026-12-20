@@ -14,6 +14,7 @@ import torch
 from torch.nn import functional as F
 
 from shrf.arithmetic import DecimalArithmetic, structured_answer
+from shrf.integration import optimizer_param_groups
 
 from .code_checks import check
 from .curriculum import file_sha256, numeric_equal, prompt_key, save_json
@@ -366,10 +367,16 @@ def train(args):
     model, architecture = warm_start(parent, tokenizer, args.context)
     model = model.to(args.device)
     embed = model.embed.weight
-    optimizer = torch.optim.AdamW([
-        {"params": [embed], "lr": args.lr*2},
-        {"params": [p for p in model.parameters() if p is not embed]},
-    ], lr=args.lr, weight_decay=.01)
+    base_groups = optimizer_param_groups(model, weight_decay=0.01)
+    other_groups = []
+    for grp in base_groups:
+        kept = [p for p in grp["params"] if p is not embed]
+        if kept:
+            other_groups.append({**grp, "params": kept})
+    optimizer = torch.optim.AdamW(
+        [{"params": [embed], "lr": args.lr * 2, "weight_decay": 0.0}, *other_groups],
+        lr=args.lr,
+    )
     data_files = {"tensorov": args.tensorov, "oasst": args.oasst, "gsm_test": args.gsm_test,
                   "gsm_train": args.gsm_train}
     metadata = {

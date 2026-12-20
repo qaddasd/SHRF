@@ -133,28 +133,50 @@ def dequantize_q8_0_gguf(raw: bytes, shape: tuple[int, ...]) -> np.ndarray:
 _STREAM_CHUNK_ELEMS = 4 * 1024 * 1024  # ~16 MB working buffer per streaming chunk
 
 
-def _choose_ggml_type_and_nbytes(tensor: Tensor, quantize: str) -> tuple[int, int]:
+def _is_quant_excluded_tensor(name: str) -> bool:
+    """Sensitive 2D norm/routing parameters must stay in FP32 during GGUF quantization."""
+    if not name:
+        return False
+    leaf = name.rsplit(".", 1)[-1]
+    return (
+        leaf in ("o_norm", "a_route", "a_rbias", "router_bias", "image_positions")
+        or name.endswith((".o_norm", ".o_norm.weight", ".a_route"))
+    )
+
+
+def _choose_ggml_type_and_nbytes(tensor: Tensor, quantize: str, name: str = "") -> tuple[int, int]:
     """Determine GGML storage type and exact byte size without buffering payload bytes."""
     numel = int(tensor.numel())
-    if tensor.is_floating_point():
+    if tensor.is_floating_point() and not _is_quant_excluded_tensor(name):
         if quantize == "q8_0" and tensor.ndim >= 2 and tensor.shape[-1] % _Q8_BLOCK_SIZE == 0:
-            # Check in bounded chunks whether any Q8_0 block's fp16 scale underflows to zero.
+            # Check in bounded chunks whether any Q8_0 block's fp16 scale underflows or overflows.
             flat = tensor.detach().reshape(-1)
             blocks_per_chunk = max(1, _STREAM_CHUNK_ELEMS // _Q8_BLOCK_SIZE)
             elems_per_chunk = blocks_per_chunk * _Q8_BLOCK_SIZE
-            underflow = False
+            bad_scale = False
             for start in range(0, numel, elems_per_chunk):
                 chunk = flat[start : start + elems_per_chunk].cpu().to(torch.float32).contiguous()
                 arr = chunk.numpy().reshape(-1, _Q8_BLOCK_SIZE)
                 max_abs = np.max(np.abs(arr), axis=1)
-                scales_f16 = (max_abs / 127.0).astype(np.float16).astype(np.float32)
-                if np.any((max_abs > 0.0) & (scales_f16 == 0.0)):
-                    underflow = True
+                with np.errstate(over="ignore", invalid="ignore"):
+                    scales_f16 = (max_abs / 127.0).astype(np.float16).astype(np.float32)
+                if np.any(~np.isfinite(scales_f16)) or np.any((max_abs > 0.0) & (scales_f16 == 0.0)):
+                    bad_scale = True
                     break
-            if not underflow:
+            if not bad_scale:
                 return GGML_TYPE_Q8_0, (numel // _Q8_BLOCK_SIZE) * _Q8_BLOCK_BYTES
         if quantize == "f16" and tensor.ndim >= 2:
-            return GGML_TYPE_F16, numel * 2
+            flat = tensor.detach().reshape(-1)
+            bad_f16 = False
+            for start in range(0, numel, _STREAM_CHUNK_ELEMS):
+                chunk = flat[start : start + _STREAM_CHUNK_ELEMS].cpu().to(torch.float32)
+                if chunk.numel() > 0:
+                    f16_vals = chunk.to(torch.float16)
+                    if bool(torch.isfinite(chunk).all()) and not bool(torch.isfinite(f16_vals).all()):
+                        bad_f16 = True
+                        break
+            if not bad_f16:
+                return GGML_TYPE_F16, numel * 2
     return GGML_TYPE_F32, numel * 4
 
 
@@ -230,6 +252,33 @@ def _extract_gguf_tokenizer_kvs(tokenizer: Any) -> list[tuple[str, Any]]:
         ("tokenizer.ggml.model", model_name),
         ("tokenizer.ggml.tokens", tokens),
     ]
+    merges: list[str] = []
+    if backend is not None or not hasattr(tokenizer, "_tokens"):
+        src = backend if backend is not None else tokenizer
+        bpe_ranks = getattr(src, "bpe_ranks", None)
+        if isinstance(bpe_ranks, dict) and bpe_ranks:
+            merges = [
+                f"{pair[0]} {pair[1]}"
+                for pair, _ in sorted(bpe_ranks.items(), key=lambda kv: kv[1])
+            ]
+        else:
+            raw_json = getattr(src, "_raw_json_text", None)
+            if raw_json is None and hasattr(src, "backend_tokenizer") and hasattr(src.backend_tokenizer, "to_str"):
+                raw_json = src.backend_tokenizer.to_str()
+            elif raw_json is None and hasattr(src, "to_str"):
+                raw_json = src.to_str()
+            if isinstance(raw_json, str):
+                try:
+                    raw_merges = (json.loads(raw_json).get("model") or {}).get("merges") or ()
+                    for item in raw_merges:
+                        if isinstance(item, str):
+                            merges.append(item)
+                        elif isinstance(item, (list, tuple)) and len(item) == 2:
+                            merges.append(f"{item[0]} {item[1]}")
+                except (ValueError, TypeError, AttributeError):
+                    merges = []
+    if merges:
+        kvs.append(("tokenizer.ggml.merges", merges))
     for attr, gguf_key in (
         ("bos_token_id", "tokenizer.ggml.bos_token_id"),
         ("eos_token_id", "tokenizer.ggml.eos_token_id"),
@@ -244,16 +293,21 @@ def _extract_gguf_tokenizer_kvs(tokenizer: Any) -> list[tuple[str, Any]]:
     return kvs
 
 
-def _tensor_payload_gguf(tensor: Tensor, quantize: str) -> tuple[int, bytes]:
+def _tensor_payload_gguf(tensor: Tensor, quantize: str, name: str = "") -> tuple[int, bytes]:
     cpu_t = tensor.detach().cpu().contiguous()
-    if quantize == "q8_0" and cpu_t.ndim >= 2 and cpu_t.shape[-1] % _Q8_BLOCK_SIZE == 0:
-        arr = cpu_t.to(torch.float32).numpy().reshape(-1, _Q8_BLOCK_SIZE)
-        max_abs = np.max(np.abs(arr), axis=1)
-        scales_f16 = (max_abs / 127.0).astype(np.float16).astype(np.float32)
-        if not np.any((max_abs > 0.0) & (scales_f16 == 0.0)):
-            return GGML_TYPE_Q8_0, quantize_q8_0_gguf(cpu_t)
-    if quantize == "f16" and cpu_t.ndim >= 2:
-        return GGML_TYPE_F16, cpu_t.to(torch.float16).numpy().tobytes()
+    if not _is_quant_excluded_tensor(name):
+        if quantize == "q8_0" and cpu_t.ndim >= 2 and cpu_t.shape[-1] % _Q8_BLOCK_SIZE == 0:
+            arr = cpu_t.to(torch.float32).numpy().reshape(-1, _Q8_BLOCK_SIZE)
+            max_abs = np.max(np.abs(arr), axis=1)
+            with np.errstate(over="ignore", invalid="ignore"):
+                scales_f16 = (max_abs / 127.0).astype(np.float16).astype(np.float32)
+            if not (np.any(~np.isfinite(scales_f16)) or np.any((max_abs > 0.0) & (scales_f16 == 0.0))):
+                return GGML_TYPE_Q8_0, quantize_q8_0_gguf(cpu_t)
+        if quantize == "f16" and cpu_t.ndim >= 2:
+            f32_t = cpu_t.to(torch.float32)
+            f16_t = f32_t.to(torch.float16)
+            if not (bool(torch.isfinite(f32_t).all()) and not bool(torch.isfinite(f16_t).all())):
+                return GGML_TYPE_F16, f16_t.numpy().tobytes()
     return GGML_TYPE_F32, cpu_t.to(torch.float32).numpy().tobytes()
 
 
@@ -310,7 +364,7 @@ def export_gguf(
     cur_off = 0
     for name, tensor in state.items():
         shape = tuple(int(d) for d in tensor.shape) if tensor.ndim > 0 else (1,)
-        ggml_type, nbytes = _choose_ggml_type_and_nbytes(tensor, quantize)
+        ggml_type, nbytes = _choose_ggml_type_and_nbytes(tensor, quantize, name=name)
         pad = (alignment - (cur_off % alignment)) % alignment
         cur_off += pad
         tensors_meta.append((name, shape, ggml_type, cur_off, nbytes))
@@ -356,56 +410,74 @@ def export_gguf(
     return out_path
 
 
-def _read_gguf_str(fh) -> str:
-    (n,) = struct.unpack("<Q", fh.read(8))
-    return fh.read(n).decode("utf-8")
+def _read_exact(fh, n: int, file_size: int) -> bytes:
+    if n < 0 or fh.tell() + n > file_size:
+        raise ValueError(f"Truncated or corrupt GGUF file: requested {n} bytes past EOF ({file_size})")
+    raw = fh.read(n)
+    if len(raw) != n:
+        raise ValueError(f"Unexpected EOF while reading GGUF file: expected {n} bytes, got {len(raw)}")
+    return raw
 
 
-def _read_gguf_val(fh, vtype: int) -> Any:
+def _read_gguf_str(fh, file_size: int) -> str:
+    (n,) = struct.unpack("<Q", _read_exact(fh, 8, file_size))
+    return _read_exact(fh, n, file_size).decode("utf-8")
+
+
+def _read_gguf_val(fh, vtype: int, file_size: int) -> Any:
     if vtype == _GGUF_TYPE_UINT32:
-        return struct.unpack("<I", fh.read(4))[0]
+        return struct.unpack("<I", _read_exact(fh, 4, file_size))[0]
     if vtype == _GGUF_TYPE_INT32:
-        return struct.unpack("<i", fh.read(4))[0]
+        return struct.unpack("<i", _read_exact(fh, 4, file_size))[0]
     if vtype == _GGUF_TYPE_FLOAT32:
-        return struct.unpack("<f", fh.read(4))[0]
+        return struct.unpack("<f", _read_exact(fh, 4, file_size))[0]
     if vtype == _GGUF_TYPE_BOOL:
-        return struct.unpack("<?", fh.read(1))[0]
+        return struct.unpack("<?", _read_exact(fh, 1, file_size))[0]
     if vtype == _GGUF_TYPE_STRING:
-        return _read_gguf_str(fh)
+        return _read_gguf_str(fh, file_size)
     if vtype == _GGUF_TYPE_UINT64:
-        return struct.unpack("<Q", fh.read(8))[0]
+        return struct.unpack("<Q", _read_exact(fh, 8, file_size))[0]
     if vtype == _GGUF_TYPE_INT64:
-        return struct.unpack("<q", fh.read(8))[0]
+        return struct.unpack("<q", _read_exact(fh, 8, file_size))[0]
     if vtype == _GGUF_TYPE_FLOAT64:
-        return struct.unpack("<d", fh.read(8))[0]
+        return struct.unpack("<d", _read_exact(fh, 8, file_size))[0]
     if vtype == _GGUF_TYPE_ARRAY:
-        elem_type, count = struct.unpack("<IQ", fh.read(12))
-        return [_read_gguf_val(fh, elem_type) for _ in range(count)]
+        elem_type, count = struct.unpack("<IQ", _read_exact(fh, 12, file_size))
+        if count > file_size:
+            raise ValueError(f"GGUF array count {count} exceeds file size {file_size}")
+        return [_read_gguf_val(fh, elem_type, file_size) for _ in range(count)]
     raise ValueError(f"Unsupported GGUF metadata value type {vtype}")
 
 
 def read_gguf(path: str | Path, *, load_tensors: bool = False) -> dict[str, Any]:
     """Read GGUF v3 header, metadata, tensor descriptors, and optionally dequantize payloads."""
     src = Path(path)
+    file_size = src.stat().st_size
     with src.open("rb") as fh:
-        magic = fh.read(4)
+        magic = _read_exact(fh, 4, file_size)
         if magic != GGUF_MAGIC:
             raise ValueError(f"Invalid GGUF magic {magic!r}")
-        version, tensor_count, kv_count = struct.unpack("<IQQ", fh.read(20))
+        version, tensor_count, kv_count = struct.unpack("<IQQ", _read_exact(fh, 20, file_size))
         if version != GGUF_VERSION:
             raise ValueError(f"Unsupported GGUF version {version}")
+        if kv_count > file_size or tensor_count > file_size:
+            raise ValueError("GGUF header counts exceed file size")
         metadata: dict[str, Any] = {}
         for _ in range(kv_count):
-            key = _read_gguf_str(fh)
-            (vtype,) = struct.unpack("<I", fh.read(4))
-            metadata[key] = _read_gguf_val(fh, vtype)
+            key = _read_gguf_str(fh, file_size)
+            (vtype,) = struct.unpack("<I", _read_exact(fh, 4, file_size))
+            metadata[key] = _read_gguf_val(fh, vtype, file_size)
         alignment = int(metadata.get("general.alignment", GGUF_DEFAULT_ALIGNMENT))
+        if alignment < 1 or (alignment & (alignment - 1)) != 0:
+            raise ValueError(f"Invalid GGUF alignment {alignment}")
         tensors: dict[str, dict[str, Any]] = {}
         for _ in range(tensor_count):
-            name = _read_gguf_str(fh)
-            (n_dims,) = struct.unpack("<I", fh.read(4))
-            ne = struct.unpack(f"<{n_dims}Q", fh.read(8 * n_dims))
-            ggml_type, offset = struct.unpack("<IQ", fh.read(12))
+            name = _read_gguf_str(fh, file_size)
+            (n_dims,) = struct.unpack("<I", _read_exact(fh, 4, file_size))
+            if n_dims > 16:
+                raise ValueError(f"Invalid GGUF tensor rank {n_dims} for {name!r}")
+            ne = struct.unpack(f"<{n_dims}Q", _read_exact(fh, 8 * n_dims, file_size))
+            ggml_type, offset = struct.unpack("<IQ", _read_exact(fh, 12, file_size))
             tensors[name] = {
                 "shape": tuple(reversed(ne)),
                 "ggml_type": ggml_type,
@@ -413,6 +485,8 @@ def read_gguf(path: str | Path, *, load_tensors: bool = False) -> dict[str, Any]
             }
         pos = fh.tell()
         data_start = pos + ((alignment - (pos % alignment)) % alignment)
+        if data_start > file_size:
+            raise ValueError(f"GGUF data section start {data_start} exceeds file size {file_size}")
         if load_tensors:
             for name, info in tensors.items():
                 shape = info["shape"]
@@ -420,15 +494,20 @@ def read_gguf(path: str | Path, *, load_tensors: bool = False) -> dict[str, Any]
                 for dim in shape:
                     numel *= dim
                 gtype = info["ggml_type"]
-                fh.seek(data_start + info["offset"])
+                abs_offset = data_start + info["offset"]
+                if abs_offset < data_start or abs_offset > file_size:
+                    raise ValueError(f"GGUF tensor {name!r} offset {info['offset']} out of file bounds")
+                fh.seek(abs_offset)
                 if gtype == GGML_TYPE_F32:
-                    raw = fh.read(numel * 4)
+                    raw = _read_exact(fh, numel * 4, file_size)
                     info["data"] = np.frombuffer(raw, dtype=np.float32).reshape(shape).copy()
                 elif gtype == GGML_TYPE_F16:
-                    raw = fh.read(numel * 2)
+                    raw = _read_exact(fh, numel * 2, file_size)
                     info["data"] = np.frombuffer(raw, dtype=np.float16).reshape(shape).copy()
                 elif gtype == GGML_TYPE_Q8_0:
-                    raw = fh.read((numel // _Q8_BLOCK_SIZE) * _Q8_BLOCK_BYTES)
+                    if numel % _Q8_BLOCK_SIZE != 0:
+                        raise ValueError(f"GGUF Q8_0 tensor {name!r} numel {numel} not divisible by {_Q8_BLOCK_SIZE}")
+                    raw = _read_exact(fh, (numel // _Q8_BLOCK_SIZE) * _Q8_BLOCK_BYTES, file_size)
                     info["data"] = dequantize_q8_0_gguf(raw, shape)
                 else:
                     raise ValueError(f"Unsupported GGML tensor type {gtype} for {name!r}")
@@ -515,6 +594,12 @@ def export_onnx(
 
 
 def _describe_state_layout(decoder: nn.Module) -> list[dict[str, Any]]:
+    if getattr(decoder, "episodic_bridge", None) is not None or getattr(decoder, "episodic_capacity", None) is not None:
+        raise ValueError(
+            "Stateful decode export does not support episodic memory banks "
+            "(episodic_retrieval=True or episodic_capacity is set); "
+            "disable episodic memory or use eager RecurrentCache streaming."
+        )
     layout: list[dict[str, Any]] = []
     for idx, block in enumerate(decoder.blocks):
         mem = block.mem

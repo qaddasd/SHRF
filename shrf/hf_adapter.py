@@ -16,6 +16,7 @@ to ``pip install transformers`` or to the zero-dependency ``shrf.SHRFForCausalLM
 from __future__ import annotations
 
 from dataclasses import fields
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -23,7 +24,13 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .cache import RecurrentCache
-from .hf import SHRFForCausalLM, SHRFUniversalConfig
+from .decoder import chunked_cross_entropy
+from .hf import (
+    SHRFForCausalLM,
+    SHRFUniversalConfig,
+    _load_state_dict,
+    _normalize_decoder_state_dict,
+)
 
 _MISSING_TRANSFORMERS_MSG = (
     "SHRFHFConfig and SHRFHFForCausalLM require Hugging Face 'transformers' "
@@ -252,11 +259,15 @@ if HAS_TRANSFORMERS:
             self.model.embed = value
 
         def get_output_embeddings(self) -> nn.Module | None:
-            return self.model.lm_head
+            return self.model.embed if self.model.lm_head is None else self.model.lm_head
 
         def set_output_embeddings(self, new_embeddings: nn.Module | None) -> None:
-            self.model.lm_head = new_embeddings
-            self.model.tie_word_embeddings = new_embeddings is None
+            if new_embeddings is self.model.embed:
+                self.model.lm_head = None
+                self.model.tie_word_embeddings = True
+            else:
+                self.model.lm_head = new_embeddings
+                self.model.tie_word_embeddings = new_embeddings is None
 
         def resize_token_embeddings(
             self,
@@ -338,47 +349,88 @@ if HAS_TRANSFORMERS:
                 model_past = past_key_values
             valid_mask = None if attention_mask is None else attention_mask.bool()
             keep = int(logits_to_keep) if isinstance(logits_to_keep, int) and logits_to_keep > 0 else None
+            if labels is not None and keep is not None and valid_mask is not None and not bool(valid_mask.all()):
+                raise ValueError("Use logits_to_keep=None/0 when computing loss with padded attention_mask")
             use_ckpt = bool(
                 checkpoint_blocks
                 or (self._gradient_checkpointing and self.training and model_past is None)
             )
+            if (
+                model_past is None
+                and use_cache
+                and not use_ckpt
+                and (self.model.episodic_bridge is not None or self.model.episodic_capacity is not None)
+            ):
+                batch_sz = input_ids.shape[0] if input_ids is not None else inputs_embeds.shape[0]
+                model_past = self.model.new_cache(batch_sz)
 
             collected_hidden: list[Tensor] | None = [] if output_hidden_states else None
-            logits, next_states, aux = self.model(
-                input_ids,
-                model_past,
-                write_weight=write_weight,
-                valid_mask=valid_mask,
-                reset_mask=reset_mask,
-                checkpoint_blocks=use_ckpt,
-                logits_to_keep=keep,
-                inputs_embeds=inputs_embeds,
-                _hidden_states=collected_hidden,
-            )
-            hidden_states = tuple(collected_hidden) if collected_hidden is not None else None
-
-            self.last_aux = aux.detach()
-            loss = None
-            if labels is not None:
-                if logits.shape[1] < 2:
-                    raise ValueError("Computing loss requires at least 2 logit positions")
-                shift_logits = logits[:, :-1]
-                k_shift = logits.shape[1] - 1
-                shift_labels = labels[:, -k_shift:]
-                if valid_mask is not None and valid_mask.shape[1] >= logits.shape[1]:
-                    vm = valid_mask[:, -logits.shape[1] :]
+            if labels is not None and keep is None:
+                hidden, next_states, aux = self.model(
+                    input_ids,
+                    model_past,
+                    write_weight=write_weight,
+                    valid_mask=valid_mask,
+                    reset_mask=reset_mask,
+                    checkpoint_blocks=use_ckpt,
+                    return_hidden=True,
+                    inputs_embeds=inputs_embeds,
+                    _hidden_states=collected_hidden,
+                )
+                hidden_states = tuple(collected_hidden) if collected_hidden is not None else None
+                self.last_aux = aux.detach()
+                if hidden.shape[1] < 2:
+                    raise ValueError("Computing loss requires at least 2 sequence positions")
+                normed = self.model.final(hidden)
+                out_w = self.model._output_weight()
+                shift_labels = labels[:, 1:]
+                if valid_mask is not None and valid_mask.shape[1] >= hidden.shape[1]:
+                    vm = valid_mask[:, -hidden.shape[1] :]
                     shift_labels = shift_labels.masked_fill(~(vm[:, :-1] & vm[:, 1:]), -100)
-                if reset_mask is not None and reset_mask.shape[1] >= logits.shape[1]:
-                    rm = reset_mask.to(device=shift_labels.device, dtype=torch.bool)[:, -logits.shape[1] :]
+                if reset_mask is not None and reset_mask.shape[1] >= hidden.shape[1]:
+                    rm = reset_mask.to(device=shift_labels.device, dtype=torch.bool)[:, -hidden.shape[1] :]
                     shift_labels = shift_labels.masked_fill(rm[:, 1:], -100)
-                flat_l = shift_logits.reshape(-1, shift_logits.shape[-1]).float()
-                flat_t = shift_labels.reshape(-1)
-                valid_t = flat_t != -100
-                safe_t = flat_t.masked_fill(~valid_t, 0)
-                per_tok = F.cross_entropy(flat_l, safe_t, reduction="none") * valid_t.float()
-                loss = per_tok.sum() / valid_t.float().sum().clamp_min(1.0)
+                loss = chunked_cross_entropy(normed[:, :-1], out_w, shift_labels, chunk_tokens=512)
                 if self.training:
                     loss = loss + aux.float()
+                    logits = None
+                else:
+                    logits = F.linear(normed, out_w)
+            else:
+                logits, next_states, aux = self.model(
+                    input_ids,
+                    model_past,
+                    write_weight=write_weight,
+                    valid_mask=valid_mask,
+                    reset_mask=reset_mask,
+                    checkpoint_blocks=use_ckpt,
+                    logits_to_keep=keep,
+                    inputs_embeds=inputs_embeds,
+                    _hidden_states=collected_hidden,
+                )
+                hidden_states = tuple(collected_hidden) if collected_hidden is not None else None
+                self.last_aux = aux.detach()
+                loss = None
+                if labels is not None:
+                    if logits.shape[1] < 2:
+                        raise ValueError("Computing loss requires at least 2 logit positions")
+                    shift_logits = logits[:, :-1]
+                    k_shift = logits.shape[1] - 1
+                    shift_labels = labels[:, -k_shift:]
+                    if valid_mask is not None and valid_mask.shape[1] >= logits.shape[1]:
+                        vm = valid_mask[:, -logits.shape[1] :]
+                        shift_labels = shift_labels.masked_fill(~(vm[:, :-1] & vm[:, 1:]), -100)
+                    if reset_mask is not None and reset_mask.shape[1] >= logits.shape[1]:
+                        rm = reset_mask.to(device=shift_labels.device, dtype=torch.bool)[:, -logits.shape[1] :]
+                        shift_labels = shift_labels.masked_fill(rm[:, 1:], -100)
+                    flat_l = shift_logits.reshape(-1, shift_logits.shape[-1]).float()
+                    flat_t = shift_labels.reshape(-1)
+                    valid_t = flat_t != -100
+                    safe_t = flat_t.masked_fill(~valid_t, 0)
+                    per_tok = F.cross_entropy(flat_l, safe_t, reduction="none") * valid_t.float()
+                    loss = per_tok.sum() / valid_t.float().sum().clamp_min(1.0)
+                    if self.training:
+                        loss = loss + aux.float()
 
             if not use_cache:
                 cache = None
@@ -397,6 +449,36 @@ if HAS_TRANSFORMERS:
                 past_key_values=cache,
                 hidden_states=hidden_states,
             )
+
+        @classmethod
+        def from_pretrained(
+            cls,
+            pretrained_model_name_or_path: str | Path,
+            *model_args: Any,
+            **kwargs: Any,
+        ) -> SHRFHFForCausalLM:
+            """Load either flat ``SHRFForCausalLM`` or prefixed ``SHRFHFForCausalLM`` checkpoints."""
+            cand = Path(pretrained_model_name_or_path)
+            if cand.is_dir() and (cand / "config.json").is_file() and not model_args and "device_map" not in kwargs:
+                try:
+                    raw_state = _load_state_dict(cand, map_location="cpu")
+                except FileNotFoundError:
+                    raw_state = None
+                if raw_state is not None:
+                    norm_state = _normalize_decoder_state_dict(raw_state)
+                    ucfg = SHRFUniversalConfig.from_pretrained(cand)
+                    hf_cfg = SHRFHFConfig.from_universal_config(ucfg)
+                    torch_dtype = kwargs.get("torch_dtype", kwargs.get("dtype"))
+                    inst = cls(hf_cfg)
+                    if torch_dtype is not None and isinstance(torch_dtype, torch.dtype):
+                        inst = inst.to(dtype=torch_dtype)
+                        norm_state = {
+                            k: (v.to(dtype=torch_dtype) if isinstance(v, Tensor) and v.is_floating_point() else v)
+                            for k, v in norm_state.items()
+                        }
+                    inst.model.load_state_dict(norm_state, strict=True)
+                    return inst
+            return super().from_pretrained(pretrained_model_name_or_path, *model_args, **kwargs)
 
         @classmethod
         def from_shrf(cls, model: SHRFForCausalLM) -> SHRFHFForCausalLM:

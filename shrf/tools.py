@@ -69,7 +69,10 @@ def safe_eval_math(expression: str) -> str:
                         raise ValueError("Power result exceeds safe integer magnitude")
                 if left < 0 and isinstance(right, float) and not right.is_integer():
                     raise ValueError("Complex roots are not supported")
-            out = _SAFE_OPS[type(cur.op)](left, right)
+            try:
+                out = _SAFE_OPS[type(cur.op)](left, right)
+            except (OverflowError, ZeroDivisionError) as exc:
+                raise ValueError(f"Arithmetic error in expression: {exc}") from exc
             return _check_num(out)
         raise ValueError("Unsupported operation in arithmetic tool")
 

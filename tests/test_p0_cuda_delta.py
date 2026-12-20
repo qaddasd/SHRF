@@ -35,7 +35,8 @@ def test_p0_1_cuda_non_default_stream_no_race():
     mod = get_delta_cuda_module()
     if mod is None:
         pytest.skip("CUDA extension compiler unavailable")
-    assert "v5" in mod.__name__
+    assert "v5" in mod.__name__ or "v6" in mod.__name__
+    assert hasattr(mod, "static_kv_decode_fwd")
 
     device = torch.device("cuda")
     torch.manual_seed(101)
@@ -120,10 +121,11 @@ def test_p0_6_w_cat_cache_assign_inference_mode_and_state_bytes():
     layer = SHRFDeltaLayer(cfg).eval()
     x = torch.randn(2, 5, 32)
 
-    # 1. inference_mode must never write inference tensors into _w_cat_cache
+    # 1. inference_mode populates a non-inference _w_cat_cache (never caching inference tensors!)
     with torch.inference_mode():
         y_inf, _ = layer(x)
-    assert layer._w_cat_cache is None
+    assert layer._w_cat_cache is not None
+    assert not layer._w_cat_cache[1].is_inference()
 
     # 2. no_grad populates a non-inference cache; replacing nn.Parameter (assign=True / LoRA swap) must invalidate it
     with torch.no_grad():
@@ -149,12 +151,15 @@ def test_p0_6_w_cat_cache_assign_inference_mode_and_state_bytes():
         y_fresh, _ = fresh(x)
     torch.testing.assert_close(y_after, y_fresh, atol=1e-5, rtol=1e-5)
 
-    # Direct Parameter replacement under inference_mode clears stale cache rather than serving stale weights
+    # Direct Parameter replacement under inference_mode invalidates stale cache and rebuilds non-inference weights
+    old_ptr = layer._w_cat_cache[1].data_ptr()
     old_param = layer.sk.weight
     layer.sk.weight = nn.Parameter(old_param.detach().clone() + 1.25)
     with torch.inference_mode():
         y_swap, _ = layer(x)
-    assert layer._w_cat_cache is None
+    assert layer._w_cat_cache is not None
+    assert not layer._w_cat_cache[1].is_inference()
+    assert layer._w_cat_cache[1].data_ptr() != old_ptr
     assert float((y_swap - y_after).abs().max().item()) > 1e-2
 
     # 3. state_bytes must use ak.weight.element_size() for conv_state across dtypes

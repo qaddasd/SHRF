@@ -10,6 +10,8 @@ from statistics import mean, stdev
 import torch
 from torch.nn import functional as F
 
+from shrf.integration import optimizer_param_groups
+
 from .compare_memory import match_ffns
 from .language import TinyDecoder
 from .run_all import _atomic_write_json, _source_metadata
@@ -33,7 +35,7 @@ def overwrite_batch(batch_size: int, n_keys: int = 12, n_values: int = 16, ctx_l
 def _run_overwrite(kind, width, layers, mlp_hidden, seed, steps, device):
     torch.manual_seed(seed)
     model = TinyDecoder(kind, width, layers, context=64, vocab_size=65, mlp_hidden=mlp_hidden).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=0.003, weight_decay=0.01)
+    opt = torch.optim.AdamW(optimizer_param_groups(model, weight_decay=0.01), lr=0.003)
     sync = torch.cuda.synchronize if device == "cuda" else lambda: None
     sync()
     t0 = time.perf_counter()
@@ -58,7 +60,7 @@ def _run_overwrite(kind, width, layers, mlp_hidden, seed, steps, device):
 def _run_mqar(kind, width, layers, mlp_hidden, seed, steps, device):
     torch.manual_seed(seed)
     model = TinyDecoder(kind, width, layers, context=32, vocab_size=65, mlp_hidden=mlp_hidden).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=0.003, weight_decay=0.01)
+    opt = torch.optim.AdamW(optimizer_param_groups(model, weight_decay=0.01), lr=0.003)
     sync = torch.cuda.synchronize if device == "cuda" else lambda: None
     sync()
     t0 = time.perf_counter()
@@ -83,7 +85,7 @@ def _run_mqar(kind, width, layers, mlp_hidden, seed, steps, device):
 def _run_niah_512(kind, width, layers, mlp_hidden, seed, steps, device):
     torch.manual_seed(seed)
     model = TinyDecoder(kind, width, layers, context=96, vocab_size=65, mlp_hidden=mlp_hidden).to(device)
-    opt = torch.optim.AdamW(model.parameters(), lr=0.003, weight_decay=0.01)
+    opt = torch.optim.AdamW(optimizer_param_groups(model, weight_decay=0.01), lr=0.003)
     sync = torch.cuda.synchronize if device == "cuda" else lambda: None
     sync()
     t0 = time.perf_counter()

@@ -61,7 +61,7 @@ For unit keys $\|\bk_t\|_2 = 1$, the symmetric rank-1 factor $\bH(\bk_t, \beta_t
 \end{equation}
 When $\beta_t$ is parameterized by a standard sigmoid $\beta_t \in (0, 1]$ (as in DeltaNet, GDN, KDA, and our legacy \texttt{omega\_v2}), $\lambda_1 \in [0, 1)$ is strictly non-negative. Every transition matrix $\bT_t = \bH(\bk_t, \beta_t)\dred{\Diag(\balpha_t)}$ therefore maps projections monotonically without ever inverting sign along $\bk_t$---making length-extrapolated state tracking on parity ($\Z_2$) or cyclic groups mathematically unreachable \cite{merrill2024illusion,grazzi2025unlocking}.
 
-Extending $\bblue{\beta_t \in (0, 2]}$ via $\beta_t = 2\,\sigma(\cdot)$ expands $\lambda_1$ smoothly across $[-1, 1)$ while keeping the spectral norm \emph{strictly bounded by $1$} ($\|\bH(\bk_t, \beta_t)\|_2 = 1$ for all $\beta_t \in [0, 2]$; Proposition~\ref{prop:spectral}). At $\beta_t = 2$, $\bH(\bk_t, 2) = \bI - 2\bk_t\bk_t^\top$ is an exact orthogonal Householder reflection ($\bH^\top \bH = \bI$, $\det \bH = -1$), enabling lossless sign inversion across arbitrary sequence lengths $T$ without gradient explosion. Figure~\ref{fig:spectral_geometry} contrasts both regimes on a clean white canvas.
+Extending $\bblue{\beta_t \in (0, 2]}$ via $\beta_t = 2\,\sigma(\cdot)$ expands $\lambda_1$ smoothly across $[-1, 1)$ while keeping the spectral norm \emph{strictly bounded by $1$} ($\|\bH(\bk_t, \beta_t)\|_2 = 1$ for all $\beta_t \in [0, 2]$; Proposition~\ref{prop:spectral}). At $\beta_t = 2$, $\bH(\bk_t, 2) = \bI - 2\bk_t\bk_t^\top$ is an exact orthogonal Householder reflection ($\bH^\top \bH = \bI$, $\det \bH = -1$), enabling lossless sign inversion across arbitrary sequence lengths $T$ without gradient explosion. Figure~\ref{fig:spectral_geometry} contrasts both regimes.
 
 % ---- FIGURE 3: Pure-White SWE-2 / Anthropic Style Spectral Geometry Diagram ----
 \begin{figure}[t!]
@@ -128,7 +128,7 @@ Extending $\bblue{\beta_t \in (0, 2]}$ via $\beta_t = 2\,\sigma(\cdot)$ expands 
     \node[anchor=north, font=\tiny, text=manusSlate] at (3.75, 0.36) {sequence step $t$ $\longrightarrow$};
   \end{scope}
 \end{tikzpicture}
-\caption{\textbf{Spectral geometry of Householder Delta-Rule updates} (pure-white canvas). \textbf{Left:} Restricting $\beta_t \in (0, 1]$ traps eigenvalues in $[0, 1)$, preventing sign inversion and causing $\Z_2$ parity to stall at chance. \textbf{Right:} Extending $\beta_t \in (0, 2]$ enables exact norm-preserving Householder reflections ($\lambda_1{=}-1$ at $\beta_t{=}2$) with $\|\bH(\bk_t, \beta_t)\|_2 \le 1$, sustaining length-extrapolated parity at $99.8$--$100.0\%$.}
+\caption{\textbf{Spectral geometry of Householder Delta-Rule updates.} \textbf{Left:} Restricting $\beta_t \in (0, 1]$ traps eigenvalues in $[0, 1)$, preventing sign inversion and causing $\Z_2$ parity to stall at chance. \textbf{Right:} Extending $\beta_t \in (0, 2]$ enables exact norm-preserving Householder reflections ($\lambda_1{=}-1$ at $\beta_t{=}2$) with $\|\bH(\bk_t, \beta_t)\|_2 \le 1$, sustaining length-extrapolated parity at $99.8$--$100.0\%$.}
 \label{fig:spectral_geometry}
 \end{figure}
 

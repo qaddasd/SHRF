@@ -17,7 +17,13 @@ from torch.nn import functional as F
 
 from shrf import SHRFConfig, SHRFDeltaConfig, SHRFDeltaLayer, SHRFLayer
 from shrf._stream import stream_transaction
-from shrf.integration import CausalLocalMixer, RMSNorm, SwiGLU, memory_output_gate
+from shrf.integration import (
+    CausalLocalMixer,
+    RMSNorm,
+    SwiGLU,
+    memory_output_gate,
+    optimizer_param_groups,
+)
 
 
 class TopicCorpus:
@@ -216,7 +222,7 @@ def run(kind, train, validation, args, *, mlp_hidden=None, context_probe=None):
     torch.manual_seed(args.seed)
     rng = torch.Generator().manual_seed(args.seed + 1)
     model = TinyDecoder(kind, args.width, args.layers, args.context, mlp_hidden=mlp_hidden).to(args.device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=.01)
+    optimizer = torch.optim.AdamW(optimizer_param_groups(model, weight_decay=0.01), lr=args.lr)
     synchronize = torch.cuda.synchronize if args.device == "cuda" else lambda: None
     curve = []
     total_seconds = 0.0

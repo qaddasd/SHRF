@@ -15,6 +15,7 @@ from torch.nn import functional as F
 
 from experiments.model import SHRFModel
 from experiments.tasks import init_cluster_embeddings
+from shrf.integration import optimizer_param_groups
 
 TRAIN_SEED_OFFSET = 1_000_003
 PROJECTION_SEED_OFFSET = 2_000_033
@@ -64,7 +65,7 @@ def train_eval(task, kwargs, cfg, *, steps, batch, device, seed, val_kwargs=None
         model = model_factory(vocab, cfg.d_model, 1, cfg).to(device)
         if "clusters" in meta:
             init_cluster_embeddings(model, meta)
-    opt = torch.optim.AdamW(model.parameters(), lr=0.003, weight_decay=0.01)
+    opt = torch.optim.AdamW(optimizer_param_groups(model, weight_decay=0.01), lr=0.003)
     sync = torch.cuda.synchronize if device == "cuda" else lambda: None
     curve = []
     with train_context:

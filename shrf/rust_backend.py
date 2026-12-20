@@ -26,6 +26,77 @@ _EPISODIC_LIB = None
 _EPISODIC_LIB_LOCK = Lock()
 
 
+def _validate_token_id(token_id, vocab_size: int | None = None, *, label: str = "token_id") -> int:
+    from numbers import Integral
+
+    if isinstance(token_id, bool) or not isinstance(token_id, Integral):
+        raise ValueError(f"{label} must be an integer, got {type(token_id).__name__}")
+    tid = int(token_id)
+    if tid < 0 or tid > 0xFFFFFFFF:
+        raise ValueError(f"{label}={tid} out of uint32 range")
+    if vocab_size is not None and tid >= vocab_size:
+        raise ValueError(f"{label}={tid} out of range for vocab_size={vocab_size}")
+    return tid
+
+
+def _validate_u32_ids(ids, *, vocab_size: int | None = None, label: str = "token_ids") -> np.ndarray:
+    from numbers import Integral
+
+    if isinstance(ids, torch.Tensor):
+        if ids.is_floating_point() or ids.is_complex() or ids.dtype == torch.bool:
+            raise ValueError(f"{label} must be an integer tensor")
+        raw_np = ids.detach().cpu().reshape(-1).numpy()
+        if raw_np.size > 0:
+            if np.issubdtype(raw_np.dtype, np.signedinteger):
+                if int(raw_np.min()) < 0:
+                    raise ValueError(f"{label} must be non-negative")
+            max_v = int(raw_np.max())
+            if max_v > 0xFFFFFFFF:
+                raise ValueError(f"{label} contains value {max_v} out of uint32 range")
+            if vocab_size is not None and max_v >= vocab_size:
+                raise ValueError(f"{label} contains value {max_v} >= vocab_size={vocab_size}")
+        return np.ascontiguousarray(raw_np, dtype=np.uint32)
+    if isinstance(ids, np.ndarray):
+        if ids.dtype == np.bool_ or not np.issubdtype(ids.dtype, np.integer):
+            raise ValueError(f"{label} must contain integers")
+        flat = ids.reshape(-1)
+        if flat.size > 0:
+            if np.issubdtype(flat.dtype, np.signedinteger) and int(flat.min()) < 0:
+                raise ValueError(f"{label} must be non-negative")
+            max_v = int(flat.max())
+            if max_v > 0xFFFFFFFF:
+                raise ValueError(f"{label} contains value {max_v} out of uint32 range")
+            if vocab_size is not None and max_v >= vocab_size:
+                raise ValueError(f"{label} contains value {max_v} >= vocab_size={vocab_size}")
+        return np.ascontiguousarray(flat, dtype=np.uint32)
+    seq = list(ids)
+    validated = []
+    for item in seq:
+        if isinstance(item, bool) or not isinstance(item, Integral):
+            raise ValueError(f"{label} entries must be integers, got {type(item).__name__}")
+        iv = int(item)
+        if iv < 0 or iv > 0xFFFFFFFF:
+            raise ValueError(f"{label} entry {iv} out of uint32 range")
+        if vocab_size is not None and iv >= vocab_size:
+            raise ValueError(f"{label} entry {iv} >= vocab_size={vocab_size}")
+        validated.append(iv)
+    return np.ascontiguousarray(validated, dtype=np.uint32)
+
+
+def _validate_i64(val: int, label: str) -> int:
+    iv = int(val)
+    if iv < -(1 << 63) or iv >= (1 << 63):
+        raise ValueError(f"{label}={iv} out of int64 range")
+    return iv
+
+
+def _validate_u64(val: int, label: str) -> int:
+    iv = int(val)
+    if iv < 0 or iv >= (1 << 64):
+        raise ValueError(f"{label}={iv} out of uint64 range")
+    return iv
+
+
 def _f32_arr(tensor: torch.Tensor) -> np.ndarray:
     return np.ascontiguousarray(tensor.detach().to(device="cpu", dtype=torch.float32).numpy().reshape(-1))
 
@@ -480,8 +551,10 @@ def native_episodic_distances(
     ):
         return None
     n, dim = bank.shape
-    if n == 0 or dim == 0:
-        return torch.empty(n, dtype=torch.float32)
+    if n == 0:
+        return torch.empty(0, dtype=torch.float32)
+    if dim == 0:
+        return torch.full((n,), 1.0 if cosine else 0.0, dtype=torch.float32)
     bank_np = bank.detach().contiguous().numpy()
     query_np = query.detach().contiguous().numpy()
     out = torch.empty(n, dtype=torch.float32)
@@ -582,61 +655,83 @@ class RustOmega:
             self._handle = lib.shrf_omega_new(_omega_c_cfg(layer), self.batch)
         if not self._handle:
             raise ValueError("Invalid native Omega configuration")
-        weights = _pack_omega_weights(layer)
-        if not lib.shrf_omega_set_weights(self._handle, weights.ctypes.data_as(_F32_PTR), weights.size):
+        try:
+            weights = _pack_omega_weights(layer)
+            if not lib.shrf_omega_set_weights(self._handle, weights.ctypes.data_as(_F32_PTR), weights.size):
+                raise ValueError("Native Omega rejected layer weights")
+            if route_salts is not None:
+                self.set_route_salts(route_salts)
+        except Exception:
             self.close()
-            raise ValueError("Native Omega rejected layer weights")
-        if route_salts is not None:
-            self.set_route_salts(route_salts)
+            raise
 
-    def set_route_salts(self, salts) -> None:
-        """Set per-batch 64-bit route salts (matching SHRFDeltaState.route_salt)."""
-        if not self._has_salts:
-            raise RuntimeError("Rebuild the native library for shrf_omega_set_route_salts support")
+    def _prepare_route_salts(self, salts) -> np.ndarray:
         if isinstance(salts, torch.Tensor):
             raw = salts.detach().to(device="cpu", dtype=torch.int64).reshape(-1).tolist()
-        elif isinstance(salts, int):
+        elif isinstance(salts, int) and not isinstance(salts, bool):
             raw = [salts] * self.batch
         else:
             raw = [int(v) for v in salts]
         if len(raw) != self.batch:
             raise ValueError(f"Expected {self.batch} route salts, got {len(raw)}")
-        arr = np.ascontiguousarray([int(v) & 0xFFFFFFFFFFFFFFFF for v in raw], dtype=np.uint64)
+        return np.ascontiguousarray([int(v) & 0xFFFFFFFFFFFFFFFF for v in raw], dtype=np.uint64)
+
+    def _set_route_salts_locked(self, arr: np.ndarray) -> None:
+        if not self.lib.shrf_omega_set_route_salts(
+            self._live_handle(), arr.ctypes.data_as(_U64_PTR), arr.size,
+        ):
+            raise ValueError("Native Omega rejected route salts")
+
+    def _get_route_salts_locked(self) -> torch.Tensor:
+        arr = np.empty(self.batch, dtype=np.uint64)
+        if not self.lib.shrf_omega_get_route_salts(
+            self._live_handle(), arr.ctypes.data_as(_U64_PTR), arr.size,
+        ):
+            raise RuntimeError("Native Omega get_route_salts failed")
+        return torch.from_numpy(arr.view(np.int64).copy())
+
+    def set_route_salts(self, salts) -> None:
+        """Set per-batch 64-bit route salts (matching SHRFDeltaState.route_salt)."""
+        if not self._has_salts:
+            raise RuntimeError("Rebuild the native library for shrf_omega_set_route_salts support")
+        arr = self._prepare_route_salts(salts)
         with self._lock:
-            if not self.lib.shrf_omega_set_route_salts(
-                self._live_handle(), arr.ctypes.data_as(_U64_PTR), arr.size,
-            ):
-                raise ValueError("Native Omega rejected route salts")
+            self._set_route_salts_locked(arr)
 
     def get_route_salts(self) -> torch.Tensor:
         """Return per-batch 64-bit route salts as an int64 tensor."""
         if not self._has_salts:
             raise RuntimeError("Rebuild the native library for shrf_omega_get_route_salts support")
-        arr = np.empty(self.batch, dtype=np.uint64)
         with self._lock:
-            if not self.lib.shrf_omega_get_route_salts(
-                self._live_handle(), arr.ctypes.data_as(_U64_PTR), arr.size,
-            ):
-                raise RuntimeError("Native Omega get_route_salts failed")
-        return torch.from_numpy(arr.view(np.int64).copy())
+            return self._get_route_salts_locked()
 
     def _live_handle(self):
         if self._handle is None:
             raise RuntimeError("Native Omega engine is closed")
         return self._handle
 
-    def step(
+    def step_into(
         self,
         x: torch.Tensor,
+        out: torch.Tensor,
         *,
         write_weight: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> None:
+        """Step one token into a caller-owned contiguous float32 CPU tensor."""
         if x.shape != (self.batch, self.d) or x.device.type != "cpu" or not x.is_floating_point():
             raise ValueError(f"Expected CPU float tensor of shape ({self.batch}, {self.d})")
-        src = np.ascontiguousarray(x.detach().to(torch.float32).numpy())
-        dst_t = torch.empty((self.batch, self.d), dtype=torch.float32)
-        dst = dst_t.numpy()
+        if (
+            out.shape != (self.batch, self.d)
+            or out.device.type != "cpu"
+            or out.dtype != torch.float32
+            or out.requires_grad
+            or not out.is_contiguous()
+        ):
+            raise ValueError(f"Expected contiguous CPU float32 output tensor of shape ({self.batch}, {self.d})")
+        xd = x.detach()
+        src = xd.numpy() if (xd.dtype == torch.float32 and xd.is_contiguous()) else np.ascontiguousarray(xd.to(torch.float32).numpy())
+        dst = out.detach().numpy()
         if write_weight is not None:
             if write_weight.device.type != "cpu" or write_weight.shape != (self.batch,):
                 raise ValueError(f"Expected CPU write_weight of shape ({self.batch},)")
@@ -644,7 +739,7 @@ class RustOmega:
             if valid_mask.device.type != "cpu" or valid_mask.shape != (self.batch,):
                 raise ValueError(f"Expected CPU valid_mask of shape ({self.batch},)")
         ww = None if write_weight is None else np.ascontiguousarray(write_weight.detach().to(torch.float32).numpy().reshape(-1))
-        vm = None if valid_mask is None else np.ascontiguousarray(valid_mask.detach().to(torch.uint8).numpy().reshape(-1))
+        vm = None if valid_mask is None else np.ascontiguousarray(valid_mask.detach().bool().to(torch.uint8).numpy().reshape(-1))
         with self._lock:
             ok = self.lib.shrf_omega_step(
                 self._live_handle(),
@@ -655,7 +750,18 @@ class RustOmega:
             )
             if not ok:
                 raise ValueError("Native Omega step failed validation")
-        return dst_t.to(x.dtype)
+            torch.autograd.graph.increment_version(out)
+
+    def step(
+        self,
+        x: torch.Tensor,
+        *,
+        write_weight: torch.Tensor | None = None,
+        valid_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        dst_t = torch.empty((self.batch, self.d), dtype=torch.float32)
+        self.step_into(x, dst_t, write_weight=write_weight, valid_mask=valid_mask)
+        return dst_t if x.dtype == torch.float32 else dst_t.to(x.dtype)
 
     def prefill(
         self,
@@ -664,12 +770,19 @@ class RustOmega:
         write_weight: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if x.ndim != 3 or x.shape[0] != self.batch or x.shape[2] != self.d or x.device.type != "cpu":
-            raise ValueError(f"Expected CPU tensor of shape ({self.batch}, T, {self.d})")
+        if (
+            x.ndim != 3
+            or x.shape[0] != self.batch
+            or x.shape[2] != self.d
+            or x.device.type != "cpu"
+            or not x.is_floating_point()
+        ):
+            raise ValueError(f"Expected CPU floating-point tensor of shape ({self.batch}, T, {self.d})")
         t_len = x.shape[1]
         if t_len == 0:
             return torch.empty_like(x)
-        src = np.ascontiguousarray(x.detach().to(torch.float32).numpy())
+        xd = x.detach()
+        src = xd.numpy() if (xd.dtype == torch.float32 and xd.is_contiguous()) else np.ascontiguousarray(xd.to(torch.float32).numpy())
         dst_t = torch.empty(x.shape, dtype=torch.float32)
         dst = dst_t.numpy()
         if write_weight is not None:
@@ -679,7 +792,7 @@ class RustOmega:
             if valid_mask.device.type != "cpu" or valid_mask.shape != (self.batch, t_len):
                 raise ValueError(f"Expected CPU valid_mask of shape ({self.batch}, {t_len})")
         ww = None if write_weight is None else np.ascontiguousarray(write_weight.detach().to(torch.float32).numpy())
-        vm = None if valid_mask is None else np.ascontiguousarray(valid_mask.detach().to(torch.uint8).numpy())
+        vm = None if valid_mask is None else np.ascontiguousarray(valid_mask.detach().bool().to(torch.uint8).numpy())
         with self._lock:
             accepted = self.lib.shrf_omega_prefill(
                 self._live_handle(),
@@ -691,7 +804,7 @@ class RustOmega:
             )
             if accepted != t_len:
                 raise ValueError(f"Native Omega prefill failed after {accepted}/{t_len} steps")
-        return dst_t.to(x.dtype)
+        return dst_t if x.dtype == torch.float32 else dst_t.to(x.dtype)
 
     def reset(self):
         with self._lock:
@@ -713,6 +826,10 @@ class RustOmega:
         mem_np = mem.numpy()
         prev_np = prev.numpy()
         conv_np = None if conv is None else conv.numpy()
+        uses_salt = bool(
+            c.assoc_heads > 0
+            and (getattr(c, "randomized_routing", False) or getattr(c, "dual_hash_routing", False))
+        )
         with self._lock:
             ok = self.lib.shrf_omega_export_state_v2(
                 self._live_handle(),
@@ -727,16 +844,13 @@ class RustOmega:
             )
             if not ok:
                 raise RuntimeError("Native Omega export_state_v2 failed")
-        uses_salt = bool(
-            c.assoc_heads > 0
-            and (getattr(c, "randomized_routing", False) or getattr(c, "dual_hash_routing", False))
-        )
+            salts = self._get_route_salts_locked() if (uses_salt and self._has_salts) else None
         return {
             "memory": mem,
             "previous_key": prev,
             "conv_state": conv,
             "count": torch.from_numpy(cnt_np.astype(np.int64, copy=True)),
-            "route_salt": self.get_route_salts() if (uses_salt and self._has_salts) else None,
+            "route_salt": salts,
         }
 
     def import_state(self, state) -> None:
@@ -776,6 +890,8 @@ class RustOmega:
         cnt_np = np.ascontiguousarray(cnt_i64, dtype=np.uint64)
         mem_np = np.ascontiguousarray(mem_t.detach().to(device="cpu", dtype=torch.float32).numpy())
         prev_np = np.ascontiguousarray(prev_t.detach().to(device="cpu", dtype=torch.float32).numpy())
+        salt_t = state.get("route_salt") if isinstance(state, dict) else getattr(state, "route_salt", None)
+        salt_arr = self._prepare_route_salts(salt_t) if (salt_t is not None and self._has_salts) else None
         with self._lock:
             ok = self.lib.shrf_omega_import_state_v2(
                 self._live_handle(),
@@ -790,9 +906,8 @@ class RustOmega:
             )
             if not ok:
                 raise ValueError("Native Omega import_state_v2 rejected state tensors")
-        salt_t = state.get("route_salt") if isinstance(state, dict) else getattr(state, "route_salt", None)
-        if salt_t is not None and self._has_salts:
-            self.set_route_salts(salt_t)
+            if salt_arr is not None:
+                self._set_route_salts_locked(salt_arr)
 
     def close(self):
         with self._lock:
@@ -869,6 +984,17 @@ class RustDecoderEngine:
         if self._has_route_salt:
             lib.shrf_engine_set_route_salt.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64]
             lib.shrf_engine_set_route_salt.restype = ctypes.c_bool
+        self._has_moe_ext = hasattr(lib, "shrf_engine_set_block_moe_ext")
+        if self._has_moe_ext:
+            lib.shrf_engine_set_block_moe_ext.argtypes = [
+                ctypes.c_void_p, ctypes.c_size_t, _F32_PTR,
+                ctypes.c_size_t, _F32_PTR, _F32_PTR, _F32_PTR,
+            ]
+            lib.shrf_engine_set_block_moe_ext.restype = ctypes.c_bool
+        self._has_set_seed = hasattr(lib, "shrf_engine_set_seed")
+        if self._has_set_seed:
+            lib.shrf_engine_set_seed.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+            lib.shrf_engine_set_seed.restype = ctypes.c_bool
         self._has_weight_bytes = hasattr(lib, "shrf_engine_weight_bytes")
         if self._has_weight_bytes:
             lib.shrf_engine_weight_bytes.argtypes = [ctypes.c_void_p]
@@ -1079,27 +1205,88 @@ class RustDecoderEngine:
                         raise ValueError("Failed to upload local block to native DecoderEngine")
                 else:
                     raise ValueError(f"Unsupported native block type {type(blk.mem).__name__}")
+
+                if isinstance(blk.mlp, SwiGLUMoE):
+                    rb_t = getattr(blk.mlp, "router_bias", None)
+                    se = getattr(blk.mlp, "shared_expert", None)
+                    if rb_t is not None or se is not None:
+                        if not self._has_moe_ext:
+                            raise RuntimeError(
+                                "Rebuild the native library for SwiGLUMoE router_bias/shared_expert support"
+                            )
+                        rb_arr = None if rb_t is None else _f32_arr(rb_t)
+                        if se is not None:
+                            sw1 = _f32_arr(se.w1.weight)
+                            sw3 = _f32_arr(se.w3.weight)
+                            sw2 = _f32_arr(se.w2.weight)
+                            sh_h = int(se.w1.weight.shape[0])
+                        else:
+                            sw1 = sw3 = sw2 = None
+                            sh_h = 0
+                        keep_alive.extend((rb_arr, sw1, sw3, sw2))
+                        if not lib.shrf_engine_set_block_moe_ext(
+                            self._handle,
+                            blk_idx,
+                            _ptr_f32(rb_arr),
+                            sh_h,
+                            _ptr_f32(sw1),
+                            _ptr_f32(sw3),
+                            _ptr_f32(sw2),
+                        ):
+                            raise ValueError("Failed to upload SwiGLUMoE router_bias/shared_expert")
         except Exception:
             self.close()
             raise
+
+    @classmethod
+    def from_decoder(
+        cls,
+        model,
+        *,
+        quant: str | None = None,
+        quantize_q8: bool = False,
+        route_salts: dict[int, int] | list[int] | None = None,
+        library_path=None,
+    ) -> "RustDecoderEngine":
+        return cls(
+            model,
+            quant=quant,
+            quantize_q8=quantize_q8,
+            route_salts=route_salts,
+            library_path=library_path,
+        )
 
     def _live_handle(self):
         if self._handle is None:
             raise RuntimeError("Native DecoderEngine is closed")
         return self._handle
 
-    def step(self, token_id: int) -> torch.Tensor:
-        out = torch.empty(self.vocab_size, dtype=torch.float32)
-        arr = out.numpy()
+    def step_into(self, token_id: int, out: torch.Tensor) -> None:
+        """Decode one token into a caller-owned contiguous float32 CPU logits buffer."""
+        tid = _validate_token_id(token_id, self.vocab_size)
+        if (
+            out.shape != (self.vocab_size,)
+            or out.device.type != "cpu"
+            or out.dtype != torch.float32
+            or out.requires_grad
+            or not out.is_contiguous()
+        ):
+            raise ValueError(f"Expected contiguous CPU float32 output tensor of shape ({self.vocab_size},)")
+        arr = out.detach().numpy()
         with self._lock:
             if not self.lib.shrf_engine_step_token(
-                self._live_handle(), int(token_id), arr.ctypes.data_as(_F32_PTR),
+                self._live_handle(), tid, arr.ctypes.data_as(_F32_PTR),
             ):
-                raise ValueError(f"Native DecoderEngine step failed for token_id={token_id}")
+                raise ValueError(f"Native DecoderEngine step failed for token_id={tid}")
+            torch.autograd.graph.increment_version(out)
+
+    def step(self, token_id: int) -> torch.Tensor:
+        out = torch.empty(self.vocab_size, dtype=torch.float32)
+        self.step_into(token_id, out)
         return out
 
     def prefill(self, token_ids) -> torch.Tensor:
-        ids = np.ascontiguousarray(np.asarray(token_ids, dtype=np.uint32).reshape(-1))
+        ids = _validate_u32_ids(token_ids, vocab_size=self.vocab_size, label="token_ids")
         if ids.size == 0:
             raise ValueError("prefill requires at least one token ID")
         out = torch.empty(self.vocab_size, dtype=torch.float32)
@@ -1124,13 +1311,13 @@ class RustDecoderEngine:
             raise ValueError("temperature must be finite and non-negative")
         if top_k < 0:
             raise ValueError("top_k must be non-negative")
-        if max_new_tokens < 1:
-            return []
-        ids = np.ascontiguousarray(np.asarray(prompt_ids, dtype=np.uint32).reshape(-1))
+        ids = _validate_u32_ids(prompt_ids, vocab_size=self.vocab_size, label="prompt_ids")
         if ids.size == 0:
             raise ValueError("prompt_ids must not be empty")
+        eos = -1 if eos_token_id is None else _validate_token_id(eos_token_id, label="eos_token_id")
+        if max_new_tokens < 1:
+            return []
         out = np.empty(int(max_new_tokens), dtype=np.uint32)
-        eos = -1 if eos_token_id is None else int(eos_token_id)
         with self._lock:
             n = self.lib.shrf_engine_generate(
                 self._live_handle(),
@@ -1145,6 +1332,13 @@ class RustDecoderEngine:
             if n == 0:
                 raise RuntimeError("Native DecoderEngine generation failed")
         return out[:n].tolist()
+
+    def set_seed(self, seed: int) -> None:
+        if not self._has_set_seed:
+            raise RuntimeError("Rebuild the native library for shrf_engine_set_seed support")
+        with self._lock:
+            if not self.lib.shrf_engine_set_seed(self._live_handle(), int(seed) & 0xFFFFFFFFFFFFFFFF):
+                raise RuntimeError("Failed setting native DecoderEngine RNG seed")
 
     def set_route_salt(self, layer_idx: int, salt: int) -> None:
         if not self._has_route_salt:
@@ -1270,7 +1464,7 @@ def _shape_arr(shape: tuple[int, ...]) -> np.ndarray:
 
 def _bytes_buf(data: bytes):
     if not data:
-        return None, 0
+        return None, None
     arr = np.frombuffer(data, dtype=np.uint8)
     return arr, arr.ctypes.data_as(_U8_PTR)
 
@@ -1397,6 +1591,25 @@ class RustEpisodicTier:
         lib.shrf_episodic_restore_fact_rev.restype = ctypes.c_bool
         lib.shrf_episodic_set_next_sequence.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
         lib.shrf_episodic_set_next_sequence.restype = None
+        self._has_all_f32_check = hasattr(lib, "shrf_episodic_all_keys_in_range_f32")
+        if self._has_all_f32_check:
+            lib.shrf_episodic_all_keys_in_range_f32.argtypes = [ctypes.c_void_p]
+            lib.shrf_episodic_all_keys_in_range_f32.restype = ctypes.c_bool
+        self._has_export_bank_f32 = hasattr(lib, "shrf_episodic_export_bank_f32")
+        if self._has_export_bank_f32:
+            lib.shrf_episodic_export_bank_f32.argtypes = [
+                ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t,
+                _F32_PTR, _F32_PTR, ctypes.c_size_t, _SIZE_PTR,
+            ]
+            lib.shrf_episodic_export_bank_f32.restype = ctypes.c_int32
+        self._has_batch_latest_f32 = hasattr(lib, "shrf_episodic_get_latest_f32_batch")
+        if self._has_batch_latest_f32:
+            lib.shrf_episodic_get_latest_f32_batch.argtypes = [
+                ctypes.c_void_p, _SIZE_PTR, ctypes.c_size_t,
+                ctypes.c_size_t, ctypes.c_size_t,
+                _F32_PTR, _F32_PTR, ctypes.POINTER(_EpisodicRevMeta),
+            ]
+            lib.shrf_episodic_get_latest_f32_batch.restype = ctypes.c_int32
 
         self._lock = Lock()
         self.capacity = int(capacity)
@@ -1414,6 +1627,7 @@ class RustEpisodicTier:
         if not self._handle:
             raise ValueError("Failed to allocate native EpisodicStore")
         self._has_non_f32_keys = False
+        self._last_f32_val_dim: int | None = None
 
     def _live_handle(self):
         if self._handle is None:
@@ -1601,8 +1815,14 @@ class RustEpisodicTier:
         batch = keys.shape[0]
         times = EpisodicTier._metadata(timestamps, batch, "timestamps")
         nums = EpisodicTier._metadata(versions, batch, "versions")
-        if any(x is not None and x < 0 for x in nums):
-            raise ValueError("versions must be non-negative")
+        for x in times:
+            if x is not None:
+                _validate_i64(x, "timestamps")
+        for x in nums:
+            if x is not None:
+                if x < 0:
+                    raise ValueError("versions must be non-negative")
+                _validate_u64(x, "versions")
         key_rows = [_cpu_vector(k, "keys") for k in keys]
         value_rows = [_cpu_vector(v, "values") for v in values]
         encoded = [(_tensor_to_raw(k), _tensor_to_raw(v)) for k, v in zip(key_rows, value_rows, strict=True)]
@@ -1619,6 +1839,8 @@ class RustEpisodicTier:
                     amax = float(k_t.abs().amax())
                     if amax >= 1e12 or (0.0 < amax < 1e-12):
                         self._has_non_f32_keys = True
+                if v_tag == 0 and len(v_sh) == 1 and v_sh[0] > 0:
+                    self._last_f32_val_dim = v_sh[0]
                 ks_arr = _shape_arr(k_sh)
                 vs_arr = _shape_arr(v_sh)
                 _kb_keep, kb_ptr = _bytes_buf(k_raw)
@@ -1641,6 +1863,8 @@ class RustEpisodicTier:
                         for ri in range(wmeta.evicted_revisions)
                     )
                     evicted.append(Eviction(ev_key.clone(), ev_revs, int(wmeta.evicted_insertion)))
+                    if self._has_non_f32_keys and self._has_all_f32_check:
+                        self._has_non_f32_keys = not bool(self.lib.shrf_episodic_all_keys_in_range_f32(h))
                 if wmeta.did_prune:
                     pr = self._read_removed_rev_locked(1, 0, k_t)
                     if pr is not None:
@@ -1708,52 +1932,91 @@ class RustEpisodicTier:
         tolerance: float | None = None,
         cosine: bool = False,
     ):
-        from numbers import Integral
+        from numbers import Integral, Real
 
-        from .episodic import Match, _cpu_vector, _scaled_vector, _unit_vector
+        from .episodic import Episode, Match, _cpu_vector, _scaled_vector, _unit_vector
 
         if isinstance(top_k, bool) or not isinstance(top_k, Integral) or top_k < 1:
             raise ValueError("top_k must be a positive integer")
-        if tolerance is not None and (tolerance < 0 or not math.isfinite(tolerance)):
+        if tolerance is not None and (
+            isinstance(tolerance, bool)
+            or not isinstance(tolerance, Real)
+            or tolerance < 0
+            or not math.isfinite(tolerance)
+        ):
             raise ValueError("tolerance must be finite and non-negative")
         query = _cpu_vector(key, "key")
         if query.is_complex() or not torch.isfinite(query).all():
             raise ValueError("nearest query must be finite and real")
 
         q_amax = float(query.abs().amax()) if query.numel() > 0 else 0.0
-        use_native_simd = (
-            not self._has_non_f32_keys
-            and query.dtype == torch.float32
+        can_query_simd = (
+            query.dtype == torch.float32
             and query.numel() > 0
             and q_amax < 1e12
             and (q_amax == 0.0 or q_amax >= 1e-12)
         )
-        if use_native_simd:
-            q_np = np.ascontiguousarray(query.numpy(), dtype=np.float32)
-            out_ids = np.empty(int(top_k), dtype=np.uintp)
-            out_dists = np.empty(int(top_k), dtype=np.float32)
+        if can_query_simd:
             with self._lock:
                 h = self._live_handle()
-                got = int(
-                    self.lib.shrf_episodic_recall_approx(
-                        h,
-                        q_np.ctypes.data_as(_F32_PTR),
-                        q_np.size,
-                        int(top_k),
-                        tolerance is not None,
-                        0.0 if tolerance is None else float(tolerance),
-                        bool(cosine),
-                        out_ids.ctypes.data_as(_SIZE_PTR),
-                        out_dists.ctypes.data_as(_F32_PTR),
+                if self._has_non_f32_keys and self._has_all_f32_check:
+                    self._has_non_f32_keys = not bool(self.lib.shrf_episodic_all_keys_in_range_f32(h))
+                if not self._has_non_f32_keys:
+                    q_np = np.ascontiguousarray(query.numpy(), dtype=np.float32)
+                    out_ids = np.empty(int(top_k), dtype=np.uintp)
+                    out_dists = np.empty(int(top_k), dtype=np.float32)
+                    got = int(
+                        self.lib.shrf_episodic_recall_approx(
+                            h,
+                            q_np.ctypes.data_as(_F32_PTR),
+                            q_np.size,
+                            int(top_k),
+                            tolerance is not None,
+                            0.0 if tolerance is None else float(tolerance),
+                            bool(cosine),
+                            out_ids.ctypes.data_as(_SIZE_PTR),
+                            out_dists.ctypes.data_as(_F32_PTR),
+                        )
                     )
-                )
-                matches = []
-                for idx in range(got):
-                    eid = int(out_ids[idx])
-                    k_t, _, _, rev_cnt = self._read_entry_info_locked(eid)
-                    ep = self._read_entry_rev_locked(eid, rev_cnt - 1, k_t)
-                    matches.append(Match(ep, float(out_dists[idx])))
-            return tuple(matches)
+                    if got == 0:
+                        return ()
+                    val_dim = self._last_f32_val_dim
+                    if self._has_batch_latest_f32 and val_dim is not None and val_dim > 0:
+                        k_batch = torch.empty((got, q_np.size), dtype=torch.float32)
+                        v_batch = torch.empty((got, val_dim), dtype=torch.float32)
+                        metas = (_EpisodicRevMeta * got)()
+                        rc = self.lib.shrf_episodic_get_latest_f32_batch(
+                            h,
+                            out_ids.ctypes.data_as(_SIZE_PTR),
+                            got,
+                            q_np.size,
+                            val_dim,
+                            k_batch.numpy().ctypes.data_as(_F32_PTR),
+                            v_batch.numpy().ctypes.data_as(_F32_PTR),
+                            metas,
+                        )
+                        if rc == 1:
+                            return tuple(
+                                Match(
+                                    Episode(
+                                        k_batch[idx].clone(),
+                                        v_batch[idx].clone(),
+                                        int(metas[idx].timestamp),
+                                        int(metas[idx].version),
+                                        int(metas[idx].occurrence),
+                                        int(metas[idx].sequence),
+                                    ),
+                                    float(out_dists[idx]),
+                                )
+                                for idx in range(got)
+                            )
+                    matches = []
+                    for idx in range(got):
+                        eid = int(out_ids[idx])
+                        k_t, _, _, rev_cnt = self._read_entry_info_locked(eid)
+                        ep = self._read_entry_rev_locked(eid, rev_cnt - 1, k_t)
+                        matches.append(Match(ep, float(out_dists[idx])))
+                    return tuple(matches)
 
         q64 = query.to(torch.float64)
         unit_q = _unit_vector(q64) if cosine else None
@@ -1781,8 +2044,39 @@ class RustEpisodicTier:
         return tuple(Match(ep, dist) for dist, _, ep in ranked[: int(top_k)])
 
     def export_bank(self, dim: int, val_dim: int, device=None, dtype=torch.float32) -> tuple[torch.Tensor, torch.Tensor]:
-        ks, vs = [], []
         with self._lock:
+            h = self._live_handle()
+            n = int(self.lib.shrf_episodic_len(h))
+            if n == 0:
+                return (
+                    torch.empty((0, dim), device=device, dtype=dtype),
+                    torch.empty((0, val_dim), device=device, dtype=dtype),
+                )
+            if dim > 0 and val_dim > 0 and self._has_export_bank_f32:
+                k_buf = torch.empty((n, dim), dtype=torch.float32)
+                v_buf = torch.empty((n, val_dim), dtype=torch.float32)
+                written = ctypes.c_size_t(0)
+                rc = self.lib.shrf_episodic_export_bank_f32(
+                    h,
+                    int(dim),
+                    int(val_dim),
+                    k_buf.numpy().ctypes.data_as(_F32_PTR),
+                    v_buf.numpy().ctypes.data_as(_F32_PTR),
+                    n,
+                    ctypes.byref(written),
+                )
+                if rc == 1:
+                    w = int(written.value)
+                    if w == 0:
+                        return (
+                            torch.empty((0, dim), device=device, dtype=dtype),
+                            torch.empty((0, val_dim), device=device, dtype=dtype),
+                        )
+                    return (
+                        k_buf[:w].to(device=device, dtype=dtype),
+                        v_buf[:w].to(device=device, dtype=dtype),
+                    )
+            ks, vs = [], []
             for eid in self._fifo_ids_locked():
                 k_t, _, _, rev_cnt = self._read_entry_info_locked(eid)
                 if k_t.shape == (dim,):
@@ -1845,11 +2139,14 @@ class RustEpisodicTier:
                 self._read_removed_rev_locked(2, ri, vector)
                 for ri in range(n_removed)
             ]
+            if n_removed > 0 and self._has_non_f32_keys and self._has_all_f32_check:
+                self._has_non_f32_keys = not bool(self.lib.shrf_episodic_all_keys_in_range_f32(h))
         return tuple(r for r in removed if r is not None)
 
     def clear(self) -> int:
         with self._lock:
             self._has_non_f32_keys = False
+            self._last_f32_val_dim = None
             return int(self.lib.shrf_episodic_clear(self._live_handle()))
 
     def snapshot(self) -> dict:
@@ -1890,6 +2187,8 @@ class RustEpisodicTier:
 
         if not isinstance(snapshot, Mapping) or snapshot.get("format") != 1:
             raise ValueError("unsupported episodic snapshot")
+        if "capacity" not in snapshot or "next_sequence" not in snapshot or "facts" not in snapshot:
+            raise ValueError("invalid episodic snapshot")
         tier = cls(
             snapshot["capacity"],
             revisions_per_key=snapshot.get("revisions_per_key"),
@@ -1897,26 +2196,39 @@ class RustEpisodicTier:
             library_path=library_path,
         )
         try:
-            next_sequence = _integer(snapshot["next_sequence"], "next_sequence")
-            if next_sequence < 0 or not isinstance(snapshot["facts"], list):
+            next_sequence = _validate_u64(_integer(snapshot["next_sequence"], "next_sequence"), "next_sequence")
+            if not isinstance(snapshot["facts"], list):
                 raise ValueError("invalid episodic snapshot")
             if len(snapshot["facts"]) > tier.capacity:
                 raise ValueError("snapshot exceeds capacity")
             seen_keys = set()
             sequences = set()
+            prev_insertion = -1
             with tier._lock:
                 h = tier._live_handle()
                 for raw_fact in snapshot["facts"]:
-                    k_t = _cpu_vector(raw_fact["key"], "snapshot key")
+                    if not isinstance(raw_fact, Mapping):
+                        raise ValueError("invalid episodic snapshot")
+                    try:
+                        raw_key = raw_fact["key"]
+                        raw_revs = raw_fact["revisions"]
+                        raw_ins = raw_fact["insertion"]
+                        raw_occ_cnt = raw_fact["occurrence_count"]
+                    except (KeyError, TypeError) as exc:
+                        raise ValueError("invalid episodic snapshot") from exc
+                    k_t = _cpu_vector(raw_key, "snapshot key")
                     kid = _key_id(k_t)
-                    if kid in seen_keys or not isinstance(raw_fact["revisions"], list):
+                    if kid in seen_keys or not isinstance(raw_revs, list):
                         raise ValueError("duplicate or malformed fact in snapshot")
                     seen_keys.add(kid)
-                    insertion = _integer(raw_fact["insertion"], "insertion")
-                    occurrence_count = _integer(raw_fact["occurrence_count"], "occurrence_count")
-                    if not raw_fact["revisions"]:
+                    insertion = _validate_u64(_integer(raw_ins, "insertion"), "insertion")
+                    occurrence_count = _validate_u64(_integer(raw_occ_cnt, "occurrence_count"), "occurrence_count")
+                    if insertion <= prev_insertion or insertion >= next_sequence:
+                        raise ValueError("invalid insertion order in snapshot")
+                    prev_insertion = insertion
+                    if not raw_revs:
                         raise ValueError("snapshot facts must have revisions")
-                    if tier.revisions_per_key is not None and len(raw_fact["revisions"]) > tier.revisions_per_key:
+                    if tier.revisions_per_key is not None and len(raw_revs) > tier.revisions_per_key:
                         raise ValueError("snapshot exceeds revisions_per_key")
                     k_tag, k_sh, k_raw = _tensor_to_raw(k_t)
                     if k_tag != 0 or k_t.numel() == 0 or not bool(torch.isfinite(k_t).all()):
@@ -1930,21 +2242,28 @@ class RustEpisodicTier:
                     prev_occ = 0
                     prev_seq = -1
                     entry_id = None
-                    for raw in raw_fact["revisions"]:
-                        v_t = _cpu_vector(raw["value"], "snapshot value")
-                        timestamp = _integer(raw["timestamp"], "timestamp")
-                        version = _integer(raw["version"], "version")
-                        occurrence = _integer(raw["occurrence"], "occurrence")
-                        sequence = _integer(raw["sequence"], "sequence")
+                    for raw in raw_revs:
+                        if not isinstance(raw, Mapping):
+                            raise ValueError("invalid episodic snapshot")
+                        try:
+                            raw_val = raw["value"]
+                            raw_ts = raw["timestamp"]
+                            raw_ver = raw["version"]
+                            raw_occ = raw["occurrence"]
+                            raw_seq = raw["sequence"]
+                        except (KeyError, TypeError) as exc:
+                            raise ValueError("invalid episodic snapshot") from exc
+                        v_t = _cpu_vector(raw_val, "snapshot value")
+                        timestamp = _validate_i64(_integer(raw_ts, "timestamp"), "timestamp")
+                        version = _validate_u64(_integer(raw_ver, "version"), "version")
+                        occurrence = _validate_u64(_integer(raw_occ, "occurrence"), "occurrence")
+                        sequence = _validate_u64(_integer(raw_seq, "sequence"), "sequence")
                         if (
                             occurrence <= prev_occ
                             or occurrence > occurrence_count
-                            or version < 0
-                            or sequence < 0
+                            or sequence < insertion
                             or sequence >= next_sequence
                             or sequence in sequences
-                            or insertion < 0
-                            or insertion >= next_sequence
                         ):
                             raise ValueError("invalid revision metadata in snapshot")
                         if prev_seq >= 0 and sequence <= prev_seq:
@@ -1953,6 +2272,8 @@ class RustEpisodicTier:
                         prev_seq = sequence
                         sequences.add(sequence)
                         v_tag, v_sh, v_raw = _tensor_to_raw(v_t)
+                        if v_tag == 0 and len(v_sh) == 1 and v_sh[0] > 0:
+                            tier._last_f32_val_dim = v_sh[0]
                         vs_arr = _shape_arr(v_sh)
                         _vb_keep, vb_ptr = _bytes_buf(v_raw)
                         if entry_id is None:
@@ -2045,6 +2366,10 @@ class RustBpeTokenizer:
         if not self._handle:
             raise ValueError(f"Failed loading native BpeTokenizer from {tokenizer_json_path!r}")
 
+    @classmethod
+    def from_file(cls, tokenizer_json_path, *, library_path=None) -> "RustBpeTokenizer":
+        return cls(tokenizer_json_path, library_path=library_path)
+
     def _live_handle(self):
         if self._handle is None:
             raise RuntimeError("Native BpeTokenizer is closed")
@@ -2079,7 +2404,7 @@ class RustBpeTokenizer:
         return out[: out_len.value].tolist()
 
     def decode(self, ids, *, skip_special_tokens: bool = True) -> str:
-        arr = np.ascontiguousarray(np.asarray(list(ids), dtype=np.uint32).reshape(-1))
+        arr = _validate_u32_ids(ids, label="ids")
         ptr = None if arr.size == 0 else arr.ctypes.data_as(_U32_PTR)
         cap = max(32, arr.size * 8 + 16)
         out = np.empty(cap, dtype=np.uint8)

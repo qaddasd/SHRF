@@ -1,7 +1,6 @@
 //! High-speed SIMD-friendly vector distance search and greedy tokenization helpers.
 use std::slice;
 
-use crate::omega::buffers_disjoint;
 use crate::pool::MatvecPool;
 
 #[cfg(target_arch = "x86_64")]
@@ -174,66 +173,53 @@ pub unsafe extern "C" fn shrf_episodic_distances_f32(
     out: *mut f32,
     cosine: bool,
 ) -> bool {
-    if n == 0 || dim == 0 {
-        return n == 0 && !out.is_null();
-    }
-    if bank.is_null()
-        || query.is_null()
-        || out.is_null()
-        || !bank.is_aligned()
-        || !query.is_aligned()
-        || !out.is_aligned()
-    {
-        return false;
-    }
-    let Some(total) = n.checked_mul(dim) else {
-        return false;
-    };
-    let Some(bank_bytes) = total.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    let Some(query_bytes) = dim.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    let Some(out_bytes) = n.checked_mul(std::mem::size_of::<f32>()) else {
-        return false;
-    };
-    if !buffers_disjoint(bank as usize, bank_bytes, out as usize, out_bytes)
-        || !buffers_disjoint(query as usize, query_bytes, out as usize, out_bytes)
-    {
-        return false;
-    }
-    let bank_s = slice::from_raw_parts(bank, total);
-    let query_s = slice::from_raw_parts(query, dim);
-    let out_s = slice::from_raw_parts_mut(out, n);
-    let q_norm = if cosine {
-        dot_f32(query_s, query_s).sqrt()
-    } else {
-        0.0
-    };
+    crate::ffi::ffi_guard!(false, {
+        if n == 0 || dim == 0 {
+            return n == 0 && !out.is_null();
+        }
+        let Some(total) = n.checked_mul(dim) else {
+            return false;
+        };
+        if !crate::ffi::valid_span(bank, total)
+            || !crate::ffi::valid_span(query, dim)
+            || !crate::ffi::valid_span(out, n)
+            || !crate::ffi::disjoint_slices(bank, total, out, n)
+            || !crate::ffi::disjoint_slices(query, dim, out, n)
+        {
+            return false;
+        }
+        let bank_s = slice::from_raw_parts(bank, total);
+        let query_s = slice::from_raw_parts(query, dim);
+        let out_s = slice::from_raw_parts_mut(out, n);
+        let q_norm = if cosine {
+            dot_f32(query_s, query_s).sqrt()
+        } else {
+            0.0
+        };
 
-    if total >= 32_768 && n >= 64 {
-        let pool = MatvecPool::global();
-        let workers = pool.max_threads.min(n / 16).max(1);
-        let bank_ptr = bank_s.as_ptr() as usize;
-        let out_ptr = out_s.as_mut_ptr() as usize;
-        pool.parallel_for(workers, |tid, n_threads| {
-            let start = (n * tid) / n_threads;
-            let end = (n * (tid + 1)) / n_threads;
-            if start < end {
-                let len = end - start;
-                let b_part = unsafe {
-                    slice::from_raw_parts((bank_ptr as *const f32).add(start * dim), len * dim)
-                };
-                let o_part =
-                    unsafe { slice::from_raw_parts_mut((out_ptr as *mut f32).add(start), len) };
-                compute_distances_slice(b_part, dim, query_s, q_norm, cosine, o_part);
-            }
-        });
-    } else {
-        compute_distances_slice(bank_s, dim, query_s, q_norm, cosine, out_s);
-    }
-    true
+        if total >= 32_768 && n >= 64 {
+            let pool = MatvecPool::global();
+            let workers = pool.max_threads.min(n / 16).max(1);
+            let bank_ptr = bank_s.as_ptr() as usize;
+            let out_ptr = out_s.as_mut_ptr() as usize;
+            pool.parallel_for(workers, |tid, n_threads| {
+                let start = (n * tid) / n_threads;
+                let end = (n * (tid + 1)) / n_threads;
+                if start < end {
+                    let len = end - start;
+                    let b_part = unsafe {
+                        slice::from_raw_parts((bank_ptr as *const f32).add(start * dim), len * dim)
+                    };
+                    let o_part =
+                        unsafe { slice::from_raw_parts_mut((out_ptr as *mut f32).add(start), len) };
+                    compute_distances_slice(b_part, dim, query_s, q_norm, cosine, o_part);
+                }
+            });
+        } else {
+            compute_distances_slice(bank_s, dim, query_s, q_norm, cosine, out_s);
+        }
+        true
+    })
 }
 
 #[cfg(test)]

@@ -102,11 +102,15 @@ class UniversalInputAdapter(nn.Module):
         return tokens + tag.view(1, 1, -1)
 
     def encode_vision(self, images: Tensor) -> Tensor:
-        """Patchify [B, C, H, W] images of any resolution >= patch_size into [B, N_patches, d_model]."""
+        """Patchify [B, C, H, W] images of any resolution into [B, N_patches, d_model]."""
         if images.ndim != 4:
             raise ValueError("Expected images of shape [B, C, H, W]")
+        b, c, h, w = images.shape
+        if c != self.cfg.vision_channels:
+            raise ValueError(f"Expected images with {self.cfg.vision_channels} channels, got {c}")
+        if h == 0 or w == 0:
+            return images.new_empty((b, 0, self.cfg.d_model), dtype=self.vision_proj.weight.dtype)
         p = self.cfg.vision_patch_size
-        _, _, h, w = images.shape
         pad_h = (p - h % p) % p
         pad_w = (p - w % p) % p
         if pad_h or pad_w:
@@ -146,14 +150,28 @@ class UniversalInputAdapter(nn.Module):
         if actions.dtype == torch.bool:
             raise TypeError("actions must be integer discrete IDs or floating-point continuous vectors, not bool")
         if actions.dtype in (torch.int8, torch.int16, torch.int32, torch.int64, torch.uint8):
-            act_emb = self.action_embed(actions.to(device=obs_embeds.device, dtype=torch.long))
+            if actions.ndim != 2 or tuple(actions.shape) != (B, T):
+                raise ValueError(f"Expected discrete actions of shape [{B}, {T}], got {tuple(actions.shape)}")
+            act_ids = actions.to(device=obs_embeds.device, dtype=torch.long)
+            if act_ids.numel() > 0 and (int(act_ids.min()) < 0 or int(act_ids.max()) >= self.cfg.num_actions):
+                raise ValueError(f"Discrete action IDs must be in [0, {self.cfg.num_actions})")
+            act_emb = self.action_embed(act_ids)
         else:
             if self.continuous_action_proj is None:
                 raise ValueError("Continuous actions require continuous_action_dim > 0")
+            if actions.ndim != 3 or tuple(actions.shape) != (B, T, self.cfg.continuous_action_dim):
+                raise ValueError(
+                    f"Expected continuous actions of shape [{B}, {T}, {self.cfg.continuous_action_dim}], "
+                    f"got {tuple(actions.shape)}"
+                )
             act_emb = self.continuous_action_proj(
                 actions.to(device=obs_embeds.device, dtype=self.continuous_action_proj.weight.dtype)
             )
 
+        if rewards is not None and (rewards.ndim != 2 or tuple(rewards.shape) != (B, T)):
+            raise ValueError(f"Expected rewards of shape [{B}, {T}], got {tuple(rewards.shape)}")
+        if dones is not None and (dones.ndim != 2 or tuple(dones.shape) != (B, T)):
+            raise ValueError(f"Expected dones of shape [{B}, {T}], got {tuple(dones.shape)}")
         r = (
             torch.zeros((B, T), device=obs_embeds.device, dtype=self.reward_proj.weight.dtype)
             if rewards is None

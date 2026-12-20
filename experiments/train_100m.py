@@ -20,7 +20,7 @@ from uuid import uuid4
 import torch
 from torch.nn import functional as F
 
-from shrf._stream import fast_mode
+from shrf._stream import defer_aux_free_updates, fast_mode
 from shrf.data import BinaryMmapCorpus
 from shrf.decoder import SHRFDecoder, chunked_cross_entropy
 from shrf.integration import optimizer_param_groups
@@ -808,8 +808,15 @@ def _train_loaded(args, corpus, stream_ds, rank, local_rank, world_size, distrib
     raw_model = model
     raw_model.to(device)
     if distributed:
+        has_unused = bool(
+            args.vision
+            or getattr(raw_model, "modality", None) is not None
+            or any(getattr(b.mlp, "num_experts", 1) > 1 for b in getattr(raw_model, "blocks", ()))
+        )
         model = torch.nn.parallel.DistributedDataParallel(
-            raw_model, device_ids=[local_rank] if device.type == "cuda" else None,
+            raw_model,
+            device_ids=[local_rank] if device.type == "cuda" else None,
+            find_unused_parameters=has_unused,
         )
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(
@@ -996,8 +1003,9 @@ def _train_loaded(args, corpus, stream_ds, rank, local_rank, world_size, distrib
                 batch_tokens["supervised"] += sum(sum(label != IGNORE for label in row[1]) for row in rows)
                 batch_tokens["image_prefix"] += 64 * sum(len(row) == 4 for row in rows)
                 batch_counts.update(drawn)
-            loss = backward_microbatches(model, batches, device, amp, scaler, batch_weight,
-                                         autocast_dtype, distributed=distributed)
+            with defer_aux_free_updates(True):
+                loss = backward_microbatches(model, batches, device, amp, scaler, batch_weight,
+                                             autocast_dtype, distributed=distributed)
             scaler_enabled = scaler.is_enabled()
             previous_scale = scaler.get_scale()
             scaler.unscale_(optimizer)
@@ -1027,8 +1035,11 @@ def _train_loaded(args, corpus, stream_ds, rank, local_rank, world_size, distrib
                     print(json.dumps({"event": "amp_overflow", "step": step, "scale": scaler.get_scale()}), flush=True)
                 if scaler.get_scale() < 1.:
                     raise FloatingPointError("AMP repeatedly overflowed. Retry with --fp32 or BF16")
-            elif scheduler is not None:
-                scheduler.step()
+            else:
+                if hasattr(raw_model, "step_aux_free_balance"):
+                    raw_model.step_aux_free_balance()
+                if scheduler is not None:
+                    scheduler.step()
             if distributed and torch.distributed.is_initialized():
                 tok_keys = ("input", "supervised", "image_prefix")
                 tok_vec = torch.tensor([batch_tokens[k] for k in tok_keys], device=device, dtype=torch.int64)

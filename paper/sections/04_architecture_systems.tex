@@ -7,7 +7,7 @@ A recurrent sequence layer achieves frontier utility only when co-designed with 
 \subsection{Hybrid-v3 (3:1) Inter-Layer Composition, SwiGLU/MoE, and PonderNet}
 \label{sec:hybrid_arch}
 
-\texttt{SHRFDecoder} (\texttt{shrf/decoder.py}) composes arbitrary per-layer token-mixer schedules from \texttt{"omega"}, \texttt{"omega\_v2"}, \texttt{"omega\_v3"}, \texttt{"shrf"}, \texttt{"gqa"}, \texttt{"swa"}, \texttt{"local"}, and \texttt{"gated\_local"} blocks, each paired with pre-norm RMSNorm and either dense SwiGLU or static trace-safe \texttt{SwiGLUMoE} channel mixers (plus optional fixed-step PonderNet \cite{banino2021pondernet} adaptive compute with a geometric halting KL penalty). Following the empirical 3:1 linear-to-global ratio established across modern hybrid models \cite{lieber2024jamba,blakeman2025nemotronh,kimi2025linear}, our canonical \texttt{hybrid\_v3} schedule interleaves three \texttt{omega\_v3} layers per one Grouped-Query Attention (\texttt{gqa}) layer \cite{ainslie2023gqa}:
+\texttt{SHRFDecoder} (\texttt{shrf/decoder.py}) composes arbitrary per-layer token-mixer schedules from \texttt{"omega"}, \texttt{"omega\_v2"}, \texttt{"omega\_v3"}, \texttt{"omega\_v4"}, \texttt{"shrf"}, \texttt{"gqa"}, \texttt{"swa"}, \texttt{"local"}, and \texttt{"gated\_local"} blocks, each paired with pre-norm RMSNorm and either dense SwiGLU or static trace-safe \texttt{SwiGLUMoE} channel mixers (supporting optional DeepSeek-V3 auxiliary-loss-free balancing \cite{wang2024auxfree,deepseek2025v3}, shared experts, and fixed-step PonderNet \cite{banino2021pondernet} adaptive compute with exact log-space geometric halting KL). Following the empirical 3:1 linear-to-global ratio established across modern hybrid models \cite{lieber2024jamba,blakeman2025nemotronh,kimi2025linear}, our canonical \texttt{hybrid\_v3} (and \texttt{hybrid\_v4}, Section~\ref{sec:omega_v4}) schedule interleaves three \texttt{omega} layers per one Grouped-Query Attention (\texttt{gqa}) layer \cite{ainslie2023gqa}:
 \begin{equation}
   \mathrm{layer\_types}(\texttt{"hybrid\_v3"}, L)
   = \bigl(\texttt{omega\_v3},\; \texttt{omega\_v3},\; \texttt{omega\_v3},\; \texttt{gqa}\bigr)^{\times \lceil L/4 \rceil}_{1:L}.
@@ -15,7 +15,7 @@ A recurrent sequence layer achieves frontier utility only when co-designed with 
 \end{equation}
 This uniform 3:1 pattern reduces KV-cache memory by exactly $75\%$ across arbitrary context lengths while retaining periodic global attention for unconstrained verbatim span recall. Within every \texttt{gqa} layer, we reshape queries into a zero-copy 4D tensor \texttt{[B*H\_kv, H\_q/H\_kv, T, d\_h]} so PyTorch's fused Memory-Efficient SDPA remains active on Turing GPUs without materializing $H_q$-replicated KV copies. Within \texttt{swa} (Sliding-Window Attention, $W{=}256$) layers, we replaced Python window loops with a batched \texttt{unfold} kernel, accelerating forward+backward by $1.83\times$ at $T{=}8\text{K}$ ($154.2 \to 84.3$\,ms) and $3.18\times$ at $T{=}32\text{K}$ ($957.1 \to 301.0$\,ms).
 
-Figure~\ref{fig:arch} presents the complete \texttt{hybrid\_v3} macro architecture alongside two zoomed panels (styled after MiniMax M4's clean white-canvas schematic): the Top-Right panel visualizes our salted 3-round overlapping-WHT SORF and 2-table Power-of-Two-Choices router together with miniature $4{\times}8$ slot-load heatmaps comparing deterministic collapse ($8.00\times$ hard imbalance, $46.9\%$ recall) against salted load spreading ($1.76\times$ imbalance, $94.7\%$ recall), while the Bottom-Right panel details the internal dual-branch \texttt{SHRFDeltaLayer} dataflow.
+Figure~\ref{fig:arch} presents the complete \texttt{hybrid\_v3} macro architecture alongside two zoomed panels: the Top-Right panel visualizes our salted 3-round overlapping-WHT SORF and 2-table Power-of-Two-Choices router together with miniature $4{\times}8$ slot-load heatmaps comparing deterministic collapse ($8.00\times$ hard imbalance, $46.9\%$ recall) against salted load spreading ($1.76\times$ imbalance, $94.7\%$ recall), while the Bottom-Right panel details the internal dual-branch \texttt{SHRFDeltaLayer} dataflow.
 
 % ---- FIGURE 4: Pure-White MiniMax M4-Style Architecture + Slot-Collision Heatmaps ----
 \begin{figure}[t!]
@@ -181,7 +181,7 @@ Figure~\ref{fig:arch} presents the complete \texttt{hybrid\_v3} macro architectu
   \draw[darr, manusSlate] (macroBox.north east) -- (2.15, 11.20);
   \draw[darr, manusSlate] (macroBox.south east) -- (2.15, 0.25);
 \end{tikzpicture}
-\caption{\textbf{SHRF \texttt{hybrid\_v3} macro architecture and randomized slot-routing mechanics} (pure-white MiniMax M4 style schematic). \textbf{Left:} Uniform 3:1 hybrid block interleaving three \texttt{omega\_v3} layers with one GQA layer under end-to-end \texttt{reset\_mask} isolation. \textbf{Top Right:} Per-stream 3-round overlapping-WHT SORF and 2-table Power-of-Two-Choices router, with miniature slot-load heatmaps contrasting deterministic hot-slot collapse ($8.00\times$ imbalance, $46.9\%$ recall) against uniform salted spreading ($1.76\times$ imbalance, $94.7\%$ recall). \textbf{Bottom Right:} Dual-branch \texttt{SHRFDeltaLayer} coupling zero-decay-safe Semantic Householder WY ($\beta_t \in (0,2]$) with single-pass prior surprise $\bm{e}_t^{\text{prior}}$ and warp-skipped Broadcast Associative WY.}
+\caption{\textbf{SHRF \texttt{hybrid\_v3} macro architecture and randomized slot-routing mechanics.} \textbf{Left:} Uniform 3:1 hybrid block interleaving three \texttt{omega\_v3} layers with one GQA layer under end-to-end \texttt{reset\_mask} isolation. \textbf{Top Right:} Per-stream 3-round overlapping-WHT SORF and 2-table Power-of-Two-Choices router, with miniature slot-load heatmaps contrasting deterministic hot-slot collapse ($8.00\times$ imbalance, $46.9\%$ recall) against uniform salted spreading ($1.76\times$ imbalance, $94.7\%$ recall). \textbf{Bottom Right:} Dual-branch \texttt{SHRFDeltaLayer} coupling zero-decay-safe Semantic Householder WY ($\beta_t \in (0,2]$) with single-pass prior surprise $\bm{e}_t^{\text{prior}}$ and warp-skipped Broadcast Associative WY.}
 \label{fig:arch}
 \end{figure}
 
@@ -225,7 +225,7 @@ During small-batch autoregressive generation ($B{=}1$), eager PyTorch spends $>8
   \item \textbf{Shared Capture Stream \& Hardware-Adaptive Training Dispatch:} Reuses a single per-GPU CUDA capture stream across graph rebuilds (fixing an $8.125$\,MiB/graph cuBLAS workspace leak). During training, a cached microbenchmark \texttt{cuda\_fp16\_gemm\_faster(device)} dispatches \texttt{\_FP32LinearFn} on non-Tensor-Core GPUs (e.g., GTX~1650 TU117, avoiding cuBLAS's $5$--$9.5\times$ emulated FP16 GEMM penalty) while retaining native FP16 Tensor Cores on Ampere/Hopper GPUs.
 \end{enumerate}
 
-Figure~\ref{fig:pipeline} illustrates both the decode launch-stall elimination and the overlapped super-chunk WY pipeline on a pure-white canvas, and Algorithm~\ref{alg:cuda_graph} summarizes the capture and replay protocol.
+Figure~\ref{fig:pipeline} illustrates both the decode launch-stall elimination and the overlapped super-chunk WY pipeline, and Algorithm~\ref{alg:cuda_graph} summarizes the capture and replay protocol.
 
 % ---- FIGURE 5: Pure-White MiniMax M4 Multi-Lane Hardware Execution Timeline ----
 \begin{figure}[t!]
@@ -289,7 +289,7 @@ Figure~\ref{fig:pipeline} illustrates both the decode launch-stall elimination a
   \fill[pattern=north east lines, pattern color=manusMuted!80, draw=manusMuted] (11.35, -0.32) rectangle (11.57, -0.14);
   \node[anchor=west, font=\tiny, text=manusSlate] at (11.63, -0.23) {CPU Launch Stall / Skipped Slot};
 \end{tikzpicture}
-\caption{\textbf{Hardware execution timelines on a pure-white canvas} (MiniMax M4 style). \textbf{(a)}~Eager PyTorch spends most of each $18.7$\,ms token step in hatched CPU launch stalls and AMP weight recasts; static-cache pinned-AMP CUDA Graph replay packs all kernels contiguously into $2.31$\,ms/tok ($8.06\times$ faster, $100\%$ exact greedy match). \textbf{(b)}~Super-chunk WY feeds single-pass $\hat{\bV}_{\text{prior}}$ directly into warp-skipped Broadcast Associative WY while bounding peak activation VRAM.}
+\caption{\textbf{Hardware execution timelines.} \textbf{(a)}~Eager PyTorch spends most of each $18.7$\,ms token step in hatched CPU launch stalls and AMP weight recasts; static-cache pinned-AMP CUDA Graph replay packs all kernels contiguously into $2.31$\,ms/tok ($8.06\times$ faster, $100\%$ exact greedy match). \textbf{(b)}~Super-chunk WY feeds single-pass $\hat{\bV}_{\text{prior}}$ directly into warp-skipped Broadcast Associative WY while bounding peak activation VRAM.}
 \label{fig:pipeline}
 \end{figure}
 
@@ -305,31 +305,278 @@ Figure~\ref{fig:pipeline} illustrates both the decode launch-stall elimination a
 \end{enumerate}
 \end{algobox}
 
-\subsection{Zero-Dependency Native Rust Ecosystem (\texttt{rust/shrf-core/})}
+\subsubsection{FlashDecoding Split-KV Static-Cache CUDA Graph Engine (\texttt{v6})}
+\label{sec:flash_decode_v6}
+
+While static CUDA Graphs eliminate Python dispatch overhead at short context lengths, Wave-4 profiling on our Turing GPU (GTX~1650, $14$ SMs) exposed four long-context and production-serving bottlenecks in \texttt{v5}: (i) monolithic single-block SDPA over dense padded KV buffers saturated only $H_q$ thread blocks during $B{=}1$ decode (collapsing \texttt{70m\_gqa} at $T{=}8\text{K}$ to $10.8$\,tok/s) while power-of-two KV capacity rounded $8{,}192{+}64$ to $16{,}384$; (ii) left-padded prompts tore down CUDA Graphs and fell back to slow eager execution; (iii) $B{>}1$ EOS generation synchronized host-to-device every token ($67$ \texttt{aten::\_\allowbreak local\_\allowbreak scalar\_\allowbreak dense} calls per $64$ tokens) and aborted CUDA Graphs on the first finished row; and (iv) \texttt{\_w\_cat\_cache} was skipped inside \texttt{@torch.\allowbreak inference\_\allowbreak mode()}, forcing $840$ redundant weight concatenations during eager decode.
+
+Our \texttt{shrf\_\allowbreak delta\_\allowbreak cuda\_\allowbreak v6\_\allowbreak audit} runtime (\texttt{shrf/\_cuda\_ops.py}, \texttt{shrf/attention.py}, \texttt{shrf/hf.py}) resolves all four bottlenecks simultaneously (Figure~\ref{fig:flash_decode_v6}):
+\begin{enumerate}[leftmargin=18pt, itemsep=2pt, topsep=3pt]
+  \item \textbf{256-Token KV Bucketing \& Two-Stage Split-KV FlashDecoding \cite{dao2023flashdecoding}:} Static KV capacity uses tight $256$-token bucketing ($T_{\text{cap}} = \lceil T_{\max} / 256 \rceil \cdot 256$, shrinking $8\text{K}$ KV buffers from $16{,}384$ to $8{,}448$ slots: \textbf{$-48.4\%$} KV memory, $96.0 \to 49.5$\,MB on \texttt{70m\_gqa}). Our custom CUDA op \texttt{torch.\allowbreak ops.\allowbreak shrf.\allowbreak static\_\allowbreak kv\_\allowbreak decode\_op} launches a two-stage Split-KV kernel (\texttt{static\_\allowbreak kv\_\allowbreak decode\_\allowbreak split\_kernel} $\to$ \texttt{static\_\allowbreak kv\_\allowbreak decode\_\allowbreak reduce\_kernel}) over a $B \times H_q \times N_{\text{splits}}$ grid, reading device-resident \texttt{write\_pos} directly (zero host sync, zero dense boolean mask allocation) and merging per-split online-softmax statistics $(m_s, \ell_s, \bo_s)$ via exact log-sum-exp reduction:
+  \begin{equation}
+    m^* = \max_{1 \le s \le N_{\text{splits}}} m_s, \qquad
+    \ell^* = \sum_{s=1}^{N_{\text{splits}}} \ell_s e^{m_s - m^*}, \qquad
+    \bo^* = \frac{1}{\ell^*} \sum_{s=1}^{N_{\text{splits}}} \bigl(\ell_s e^{m_s - m^*}\bigr)\,\bo_s.
+    \label{eq:flash_decode_lse}
+  \end{equation}
+  The kernel supports mixed \texttt{q}/\texttt{kv} precisions (\texttt{fp16}/\texttt{bf16}/\texttt{fp32}/\texttt{fp64}, $D \le 256$), GQA head grouping, SWA ring buffers via device \texttt{slot\_pos}, and is wired into both CUDA Graph replay and eager \texttt{AttentionLayer.\_span} ($0.0$ eager-vs-graph discrepancy), yielding \textbf{$12.1\times$--$12.5\times$} faster $8\text{K}$ GQA decode ($10.8 \to 134.7$\,tok/s) and \textbf{$4.33\times$--$4.71\times$} faster $8\text{K}$ \texttt{hybrid\_v3} decode ($37.3 \to 175.6$\,tok/s).
+  \item \textbf{Left-Padded CUDA Graphs \& Hoisted \texttt{MaskPlan}:} Persisting a static per-row \texttt{valid\_mask\_buf} ($[B, T_{\text{cap}}]$) inside the KV cache lets \texttt{static\_\allowbreak kv\_\allowbreak decode\_op} mask left-padded slots directly inside the Split-KV kernel, keeping CUDA Graphs engaged after left-padded prefill (\textbf{$5.58\times$} at $T{=}512$, \textbf{$9.06\times$} at $T{=}8\text{K}$: $20.6 \to 186.5$\,tok/s). During prefill, \texttt{hoisted\_\allowbreak mask\_\allowbreak plan(\allowbreak valid\_mask)} (\texttt{shrf/\_stream.py}) computes \texttt{compact\_mask} and \texttt{mask\_spans} once across all blocks ($0$ per-layer D2H syncs, \textbf{$2.50\times$} faster padded $8\text{K}$ prefill: $3{,}408.6 \to 1{,}365.5$\,ms).
+  \item \textbf{Batched $B{>}1$ GPU EOS Polling \& Partial-EOS Graph Survival:} Rather than synchronizing every step or tearing down the CUDA Graph when one row hits EOS, \texttt{SHRFForCausalLM.\allowbreak generate} maintains a device-side \texttt{active\_mask} to freeze finished rows in place and polls a single all-finished flag every $16$ tokens---cutting \texttt{\_local\_\allowbreak scalar\_dense} syncs by \textbf{$13.4\times$} ($67 \to 5$) and sustaining \textbf{$391.6$\,tok/s} ($\approx 4.09\times$) on $B{=}4$ early-EOS decoding.
+  \item \textbf{Non-Inference Weight Caching \& Compile Hygiene:} Building \texttt{\_w\_cat\_cache} and \texttt{\_route\_cache} inside \texttt{torch.\allowbreak inference\_\allowbreak mode(False), torch.\allowbreak no\_grad()} makes cached weights safe under \texttt{@inference\_mode} (accelerating manual eager AMP decode by \textbf{$2.20\times$} and cutting \texttt{aten::cat} CUDA time $9.88\times$, $342.1 \to 34.6$\,ms), while precomputing \texttt{\_cfg\_stamp} and \texttt{\_binding\_\allowbreak tensor\_dicts} removes $122{,}560$ \texttt{named\_modules()} traversals and reduces strict-mode \texttt{torch.\_dynamo} graph breaks from $3$ to \textbf{$0$}.
+\end{enumerate}
+
+% ---- FIGURE: Kimi-Linear Classic arXiv FlashDecoding Split-KV v6 Circuit ----
+\begin{figure}[t!]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[font=\rmfamily]
+  % ==================== OUTER KIMI FRAMES ====================
+  \draw[kimiFrame] (0.15, 0.55) rectangle (4.35, 5.90);
+  \node[anchor=west, font=\rmfamily\fontsize{8.0}{9.2}\selectfont, text=kimiInk] at (0.25, 6.16)
+    {Static Device State};
+
+  \draw[kimiFrame] (5.45, 0.55) rectangle (14.85, 5.90);
+  \node[anchor=west, font=\rmfamily\fontsize{8.0}{9.2}\selectfont, text=kimiInk] at (5.55, 6.16)
+    {CUDA Graph Replay (\texttt{v6})};
+
+  % ==================== LEFT FRAME: STATIC DEVICE BUFFERS ====================
+  \node[kimiBox, fill=kimiProj, minimum width=36mm] (qt) at (2.25, 4.65)
+    {Query $q_t$};
+
+  \node[kimiBox, fill=kimiShared, minimum width=36mm] (kvbuf) at (2.25, 3.10)
+    {Static KV\\256-bucket};
+
+  \node[kimiBox, fill=kimiNorm, minimum width=36mm] (meta) at (2.25, 1.45)
+    {\texttt{write\_pos} / \texttt{slot\_pos}\\\texttt{valid\_mask}};
+
+  % ==================== RIGHT FRAME: TWO-STAGE SPLIT-KV + OMEGA T=1 ====================
+  % Stacked 3-tile depth shadow for parallel Split-KV Online Softmax
+  \node[kimiBox, fill=kimiAttn!55, draw=kimiInk!45, line width=0.65pt, minimum width=37mm, minimum height=26pt]
+    at (8.33, 1.63) {};
+  \node[kimiBox, fill=kimiAttn!75, draw=kimiInk!65, line width=0.72pt, minimum width=37mm, minimum height=26pt]
+    at (8.24, 1.54) {};
+  \node[kimiBox, fill=kimiAttn, minimum width=37mm, minimum height=26pt] (splitkv) at (8.15, 1.45)
+    {Split-KV\\Online Softmax};
+  \node[anchor=west, font=\rmfamily\fontsize{6.6}{7.4}\selectfont\itshape, text=kimiInk] at (10.22, 1.72)
+    {$N_{\text{splits}}$ tiles};
+
+  \node[kimiBox, fill=kimiDelta, minimum width=31mm] (reduce) at (8.15, 2.92)
+    {LSE Reduce};
+
+  \node[kimiBox, fill=kimiDelta, minimum width=32mm] (omega1) at (12.65, 2.92)
+    {Omega $T{=}1$ Fused};
+
+  \node[kimiOp] (opadd) at (10.40, 3.64) {$+$};
+  \node[kimiOp] (opmul) at (10.40, 4.36) {$\times$};
+
+  \node[kimiBox, fill=kimiNorm, minimum width=24mm] (actmask) at (13.15, 4.36)
+    {\texttt{active\_mask}};
+
+  \node[kimiBox, fill=kimiMoE, minimum width=46mm] (gpueos) at (10.40, 5.26)
+    {Batched GPU EOS (16-step)};
+
+  % ==================== SIGNAL FLOW ARROWS (ZERO CROSSINGS) ====================
+  % Nested bus from Static Device State into Split-KV Online Softmax
+  \draw[kimiArrow] (qt.east) -- (5.10, 4.65) |- ($(splitkv.west)+(0, 0.24)$);
+  \draw[kimiArrow] (kvbuf.east) -- (4.82, 3.10) |- (splitkv.west);
+  \draw[kimiDash]  (meta.east) -- (4.58, 1.45) |- ($(splitkv.west)+(0, -0.24)$);
+
+  % Split-KV -> LSE Reduce (exits cleanly past back-shadow top)
+  \draw[kimiArrow] (splitkv.north) -- (reduce.south)
+    node[midway, right, xshift=1pt, font=\rmfamily\fontsize{6.5}{7.2}\selectfont, text=kimiInk] {$(m_s, \ell_s, \mathbf{o}_s)$};
+
+  % Recurrent input into Omega T=1 Fused
+  \draw[kimiArrow] (12.65, 0.08) -- (omega1.south);
+  \node[anchor=west, font=\rmfamily\fontsize{6.6}{7.2}\selectfont, text=kimiInk] at (12.75, 0.24)
+    {$x_t, S_{t-1}$};
+
+  % Hybrid layer outputs -> residual / active_mask gate -> Batched GPU EOS -> output
+  \draw[kimiArrow] (reduce.north) |- (opadd.west);
+  \draw[kimiArrow] (omega1.north) |- (opadd.east);
+  \draw[kimiArrow] (opadd.north) -- (opmul.south);
+  \draw[kimiDash]  (actmask.west) -- (opmul.east);
+  \draw[kimiArrow] (opmul.north) -- (gpueos.south);
+  \draw[kimiArrow] (gpueos.north) -- (10.40, 6.32);
+\end{tikzpicture}%
+}
+\caption{\textbf{Wave-4 FlashDecoding Split-KV static-cache CUDA Graph engine (\texttt{shrf\_\allowbreak delta\_\allowbreak cuda\_\allowbreak v6\_\allowbreak audit}).} Tight $256$-token KV bucketing ($-48.4\%$ KV memory) and device-resident \texttt{write\_pos}/\allowbreak\texttt{slot\_pos}/\allowbreak\texttt{valid\_mask\_buf} feed $N_{\text{splits}}$ parallel online-softmax tiles and exact log-sum-exp reduction alongside fused $T{=}1$ Omega recurrence inside a single static CUDA Graph. Device-side \texttt{active\_mask} gating and 16-step GPU EOS polling cut host syncs $13.4\times$ ($67{\to}5$) while delivering $12.5\times$ faster 8K GQA decode ($134.7$\,tok/s), $9.06\times$ left-padded 8K decode ($186.5$\,tok/s), and $4.71\times$ 8K \texttt{hybrid\_v3} decode ($175.6$\,tok/s) with $0.0$ eager-vs-graph discrepancy.}
+\label{fig:flash_decode_v6}
+\end{figure}
+
+\subsubsection{Checkpoint- \& DDP-Safe Aux-Loss-Free Routing, FP16 Scale-Factored Losses, and Memory Hardening}
+\label{sec:aux_free_lifecycle}
+
+DeepSeek-V3 auxiliary-loss-free load balancing \cite{wang2024auxfree,deepseek2025v3} adds a detached selection bias ($\bm{b}_{\text{route}}$ in \texttt{SHRFDeltaLayer} and \texttt{router\_bias} in \texttt{SwiGLUMoE}) solely to top-$k$ slot/expert selection while keeping gathered routing weights strictly unbiased and updating the bias by $\pm \eta_{\text{bias}} \operatorname{sign}(\bar{u} - u_j)$ toward uniform target utilization (with exact per-table targets $k_0/(k J_0)$ and $k_1/(k J_1)$ and per-table zero-centering for odd \texttt{dual\_hash\_routing}). Our Wave-4 audit proved that naive in-place mutation of $\bm{b}_{\text{route}}$ inside \texttt{forward()} breaks three distributed-training invariants: (i) under \texttt{torch.\allowbreak utils.\allowbreak checkpoint(\allowbreak use\_\allowbreak reentrant=False)}, \texttt{recompute\_fn} observes the mutated bias and either raises \texttt{CheckpointError} or collapses \texttt{a\_route.grad} cosine similarity to $0.0108$; (ii) running two forward calls on the same autograd graph mutates saved tensors in place; and (iii) per-rank unreduced load statistics drift across DDP workers by $0.200$.
+
+We resolved all three bugs centrally in \texttt{shrf/\_stream.py} (Figure~\ref{fig:aux_free_lifecycle}): \texttt{checkpoint\_\allowbreak phase()} distinguishes \texttt{"forward"}, \texttt{"recompute"}, and \texttt{"normal"} execution (supporting both SAC dispatch modes and vanilla checkpointing), recording detached load counts only on the initial forward pass without mutating bias; \texttt{queue\_\allowbreak aux\_\allowbreak free\_\allowbreak post\_\allowbreak backward(\allowbreak anchor, callback)} schedules updates via PyTorch's \texttt{\_execution\_\allowbreak engine.\allowbreak queue\_\allowbreak callback} from a one-shot hook (essential in PyTorch~2.6, where direct tensor hooks execute \emph{before} \texttt{recompute\_fn}!); \texttt{defer\_\allowbreak aux\_\allowbreak free\_\allowbreak updates(True)} + \texttt{step\_\allowbreak aux\_\allowbreak free\_\allowbreak balance()} accumulate counts cleanly across gradient-accumulation microbatches; and \texttt{sync\_\allowbreak aux\_\allowbreak free\_load} invokes \texttt{dist.\allowbreak all\_\allowbreak reduce(SUM)} prior to zero-centered stepping---achieving exact \textbf{$1.000000$} gradient cosine and \textbf{$0.00{\times}10^{0}$} checkpoint/DDP drift.
+
+Three companion Wave-4 systems fixes harden long-context training: (1) \textbf{Scale-factored FP16 \texttt{chunked\_\allowbreak cross\_\allowbreak entropy} \& \texttt{chunked\_\allowbreak kl\_\allowbreak divergence}} (Proposition~\ref{prop:fp16_ce}) factor $g_{\text{scale}}$ and per-chunk token/amax scales outside FP16 casts and GEMMs with zero extra $[V, D]$ FP32 buffers, lifting FP16 gradient cosine at $V{=}32\text{K}, N{=}2\text{K}$ from $0.691/0.496$ to \textbf{$0.999999$}; (2) \textbf{\texttt{EpisodicBridge} carry \& STE hardening} (\texttt{shrf/decoder.py}) tracks cumulative \texttt{prior\_writes} for exact FIFO eviction when $T > B_{\text{blk}}$, tags \texttt{row\_episodic} keys with $(d_{\text{ep}}{+}2)$ sequence indices for duplicate-key parity, and adds a zero-forward-error chunk-boundary-invariant straight-through estimator so \texttt{ep\_wgate} trains cleanly even from \texttt{bias=-5.0}; and (3) \textbf{WY backward shared-memory compaction} (\texttt{shrf/\_cuda\_ops.py}) shrinks \texttt{wy\_\allowbreak stage1\_\allowbreak bwd\_kernel} shared memory from $40$\,KiB to \textbf{$12$\,KiB} ($4\times$ SM occupancy) while \texttt{bq=64} non-WY backward eliminates $193$ global \texttt{atomicAdd}s per step/head.
+
+% ---- FIGURE: Kimi-Linear Classic arXiv 2-Panel Aux-Free Routing Lifecycle ----
+\begin{figure}[t!]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[font=\rmfamily]
+  % ==================== PANEL (a): BROKEN IN-PLACE FORWARD ====================
+  \draw[kimiFrame] (0.10, 0.45) rectangle (6.45, 5.55);
+  \node[anchor=west, font=\rmfamily\fontsize{8.0}{9.2}\selectfont, text=kimiInk] at (0.20, 5.82)
+    {(a) Broken In-Place Forward};
+
+  \node[kimiBox, fill=kimiNorm, minimum width=28mm] (l_top) at (2.10, 1.25)
+    {Router Top-$k$};
+  \node[kimiBox, fill=kimiAttn, minimum width=28mm] (l_mut) at (2.10, 2.50)
+    {Mutate $\mathbf{b}_{\text{route}}$};
+  \node[kimiBox, fill=kimiProj, minimum width=22mm] (l_rec) at (5.05, 2.50)
+    {Recompute};
+  \node[kimiOp, fill=kimiAttn!65] (l_err) at (2.10, 3.60) {$\neq$};
+  \node[kimiBox, fill=kimiAttn, minimum width=36mm] (l_fail) at (3.25, 4.78)
+    {\texttt{CheckpointError}\\Grad \& DDP Drift};
+
+  \draw[kimiArrow] (2.10, 0.05) -- (l_top.south);
+  \draw[kimiArrow] (l_top.north) -- (l_mut.south);
+  \draw[kimiDash]  (l_top.east) -| (l_rec.south)
+    node[pos=0.25, below, yshift=-1pt, font=\rmfamily\fontsize{6.4}{7.0}\selectfont\itshape, text=kimiInk] {ckpt};
+  \draw[kimiArrow] (l_mut.north) -- (l_err.south);
+  \draw[kimiDash]  (l_rec.north) |- (l_err.east)
+    node[pos=0.72, above, yshift=1pt, font=\rmfamily\fontsize{6.4}{7.0}\selectfont\itshape, text=kimiInk] {stale bias};
+  \draw[kimiArrow] (l_err.north) -- (l_err.north |- l_fail.south);
+
+  % ==================== PANEL (b): WAVE-4 DEFERRED CALLBACK ====================
+  \draw[kimiFrame] (7.10, 0.45) rectangle (15.10, 5.55);
+  \node[anchor=west, font=\rmfamily\fontsize{8.0}{9.2}\selectfont, text=kimiInk] at (7.20, 5.82)
+    {(b) Wave-4 Deferred Callback};
+
+  % Left column: forward & recompute phase
+  \node[kimiBox, fill=kimiNorm, minimum width=29mm] (r_top) at (9.05, 1.25)
+    {Unbiased Top-$k$};
+  \node[kimiBox, fill=kimiRouted, minimum width=29mm] (r_ph) at (9.05, 2.85)
+    {\texttt{checkpoint\_phase()}};
+  \node[kimiBox, fill=kimiRouted!65, minimum width=29mm] (r_skip) at (9.05, 4.45)
+    {Skip Recompute};
+
+  % Right column: post-backward & DDP sync
+  \node[kimiBox, fill=kimiMoE, minimum width=29mm] (r_cb) at (13.25, 1.25)
+    {\texttt{queue\_callback}};
+  \node[kimiBox, fill=kimiShared, minimum width=29mm] (r_ar) at (13.25, 2.85)
+    {\texttt{AllReduce} (SUM)};
+  \node[kimiBox, fill=kimiDelta, minimum width=29mm] (r_zc) at (13.25, 4.45)
+    {Zero-Center};
+
+  \draw[kimiArrow] (9.05, 0.05) -- (r_top.south);
+  \draw[kimiArrow] (r_top.north) -- (r_ph.south);
+  \draw[kimiDash]  (r_ph.north) -- (r_skip.south)
+    node[midway, right, xshift=1pt, font=\rmfamily\fontsize{6.4}{7.0}\selectfont\itshape, text=kimiInk] {recompute};
+  \draw[kimiArrow] (r_ph.east) -- (11.15, 2.85) |- (r_cb.west);
+  \node[anchor=south, font=\rmfamily\fontsize{6.4}{7.0}\selectfont\itshape, text=kimiInk] at (11.15, 2.94)
+    {forward};
+  \draw[kimiArrow] (r_cb.north) -- (r_ar.south);
+  \draw[kimiArrow] (r_ar.north) -- (r_zc.south);
+  \draw[kimiArrow] (r_zc.north) -- (13.25, 5.95);
+  \node[anchor=west, font=\rmfamily\fontsize{6.8}{7.4}\selectfont, text=kimiInk] at (13.35, 5.78)
+    {$\mathbf{b}_{\text{route}}'$};
+\end{tikzpicture}%
+}
+\caption{\textbf{Auxiliary-loss-free load-balancing lifecycle.} \textbf{(a)}~Mutating $\mathbf{b}_{\text{route}}$ in place during forward causes PyTorch~2.6 non-reentrant checkpoint recomputation to observe a stale bias, triggering \texttt{CheckpointError} or collapsing \texttt{a\_route.grad} cosine to $0.0108$ while local counts drift by $0.200$ across DDP ranks. \textbf{(b)}~Phase-aware stat logging (\texttt{checkpoint\_phase()}) leaves bias immutable during recomputation and defers bias stepping via \texttt{\_execution\_\allowbreak engine.\allowbreak queue\_\allowbreak callback}, \texttt{dist.\allowbreak all\_\allowbreak reduce(SUM)}, and zero-centering (with \texttt{defer\_\allowbreak aux\_\allowbreak free\_\allowbreak updates(True)} for gradient accumulation), achieving $1.000000$ gradient cosine and $0.00{\times}10^{0}$ checkpoint/DDP drift.}
+\label{fig:aux_free_lifecycle}
+\end{figure}
+
+\subsection{Hardened Zero-Dependency Native Rust Ecosystem (\texttt{rust/shrf-core/} \texttt{v6})}
 \label{sec:rust_ecosystem}
 
-To enable deterministic CPU and edge deployment free of Python, PyTorch, or third-party crate bloat, \texttt{rust/shrf-core/} is implemented purely with the Rust standard library (\textbf{0 external crates}, compiled with \texttt{opt-level=3, lto=true, codegen-units=1}). It exports both a versioned C ABI v1/v2 shared library (\texttt{shrf\_core.dll/.so/.dylib}) and three standalone native binaries (\texttt{shrf-cli}, OpenAI SSE \texttt{shrf-serve}, and \texttt{shrf-bench}).
+To enable deterministic, panic-free CPU and edge deployment free of Python, PyTorch, or third-party crate bloat, \texttt{rust/shrf-core/} is implemented purely with the Rust standard library (\textbf{0 external crates}, compiled with \texttt{opt-level=3, lto=true, codegen-units=1}). It exports a versioned C ABI v1/v2 shared library (\texttt{shrf\_core.dll/.so/.dylib}, \textbf{71 \texttt{extern "C"} exports}) and three standalone native binaries (\texttt{shrf-cli}, OpenAI SSE \texttt{shrf-serve}, and \texttt{shrf-bench}). Figure~\ref{fig:rust_hardened_v6} shows the complete Wave-4 hardened 4-tier architecture.
 
-\paragraph{Block-32 Quantization (\texttt{Q8\_0} and \texttt{Q4\_0}) and 2-Row AVX2+FMA Tiled GEMMs.}
-Given a weight row vector $\bw \in \R^K$ partitioned into blocks of $32$ consecutive weights $\bw_b \in \R^{32}$, symmetric block quantization computes scale $\Delta_b$ and quantized codes:
+\paragraph{Unwind-, Pointer-, and OOM-Safe FFI Boundary (\texttt{src/ffi.rs}).}
+Wave-4 introduced a centralized safety boundary in \texttt{src/ffi.rs} guarding every non-trivial C-ABI entry point ($64$ \texttt{ffi\_guard!}-protected functions plus $7$ pure-constant \texttt{*\_abi\_version} getters): (i) \texttt{ffi\_guard!} wraps each FFI body in \texttt{catch\_\allowbreak unwind(\allowbreak AssertUnwindSafe(\dots))}, returning typed error sentinels (\texttt{false}, \texttt{0}, \texttt{-1}, or \texttt{null}) so panics can never unwind across \texttt{extern "C"} (UB); (ii) \texttt{valid\_ptr} and \texttt{valid\_span} enforce non-nullity, alignment, $\text{len}\cdot\mathrm{size\_of}\le \texttt{isize::MAX}$, and non-wrapping address ranges before slice creation; (iii) \texttt{disjoint\_slices} rejects overlapping input/output pointers before creating \texttt{\&mut [T]}; (iv) \texttt{try\_vec\_filled}/\texttt{try\_\allowbreak vec\_\allowbreak with\_\allowbreak capacity} use fallible \texttt{try\_\allowbreak reserve\_exact} so attacker-controlled \texttt{window\_size} or \texttt{max\_new\_tokens} return clean errors instead of aborting on OOM; and (v) \texttt{u64::MAX} counter guards (\texttt{OmegaState::count}, \texttt{EpisodicStore::\allowbreak next\_sequence}) plus \texttt{all\_finite} weight checks reject corrupt inputs before mutating state. On the Python side (\texttt{shrf/rust\_backend.py}), \texttt{\_bytes\_buf(b"")} returns \texttt{(None, None)} for 0-element tensors, \texttt{native\_\allowbreak episodic\_\allowbreak distances(n, 0)} returns finite zeros/ones, \texttt{valid\_mask} converts via \texttt{.bool().to(uint8)}, and all token/timestamp/version integers undergo strict \texttt{u32}/\texttt{i64}/\texttt{u64} range validation.
+
+\paragraph{Hardened Block-32 Quantization (\texttt{Q8\_0}/\texttt{Q4\_0}), TLS Scratch, and Recurrent \texttt{Q8\_0} Promotion.}
+Given a weight row $\bw \in \R^K$ partitioned into 32-element blocks $\bw_b \in \R^{32}$ with $j^* = \arg\max_j |w_{b,j}|$, our hardened block quantization ($9.0$\,b/wt for \texttt{Q8\_0}, $5.0$\,b/wt for \texttt{Q4\_0}) uses IEEE-754 \texttt{round\_\allowbreak ties\_even()} (matching AVX2 \texttt{\_mm256\_\allowbreak cvtps\_epi32} bit-for-bit), explicit NaN/Inf detection via \texttt{\_mm256\_\allowbreak cmp\_ps::<\allowbreak \_CMP\_\allowbreak UNORD\_Q>} \emph{before} \texttt{vmaxps}, and a subnormal floor $\tau_{\min}{=}10^{-36}$ (preventing \texttt{127.0 / max\_abs} overflow to $+\infty$ on $10^{-38}$ inputs):
 \begin{align}
-  \texttt{Q8\_0}:\quad \Delta_b &= \frac{\max_j |w_{b,j}|}{127}, \qquad
-  q_{b,j} = \mathrm{clip}\bigl(\mathrm{round}(w_{b,j}/\Delta_b),\, -127, 127\bigr) \in \Z_8 \quad (36\text{\,B/blk},\; 9.0\text{\,b/wt}), \label{eq:q8_0} \\
-  \texttt{Q4\_0}:\quad \Delta_b &= \frac{\max_j |w_{b,j}|}{7}, \qquad
-  u_{b,j} = \mathrm{clip}\bigl(\mathrm{round}(w_{b,j}/\Delta_b),\, -8, 7\bigr) + 8 \in \{0,\dots,15\} \quad (20\text{\,B/blk},\; 5.0\text{\,b/wt}), \label{eq:q4_0}
+  \texttt{Q8\_0}:\;\; \Delta_b &= \tfrac{|w_{b,j^*}|}{127}\,\mathbb{I}[|w_{b,j^*}|{>}\tau_{\min}], &
+  q_{b,j} &= \mathrm{clip}\bigl(\mathrm{round\_even}(w_{b,j}/\Delta_b),\, -127, 127\bigr) \in \Z_8, \label{eq:q8_0} \\
+  \texttt{Q4\_0}:\;\; \Delta_b &= \tfrac{w_{b,j^*}}{-8}\,\mathbb{I}[|w_{b,j^*}|{>}\tau_{\min}], &
+  u_{b,j} &= \mathrm{clip}\bigl(\mathrm{round\_even}(w_{b,j}/\Delta_b),\, -8, 7\bigr) + 8 \in \{0,\dots,15\}. \label{eq:q4_0}
 \end{align}
-packing two 4-bit nibbles per byte ($16\text{\,B} + 4\text{\,B scale} = 20\text{\,B}$ per 32 weights, yielding a \textbf{6.0$\times$} footprint cut on 8L $d{=}512$ \texttt{hybrid\_v3} while keeping sensitive embeddings and small router/decay gates at \texttt{Q8\_0}). During $T{=}1$ decode, our AVX2+FMA kernel unpacks two rows simultaneously via \texttt{\_mm256\_and\_si256} / \texttt{\_mm256\_cvtepi32\_ps} + \texttt{\_mm256\_fmadd\_ps}, amortizing input loads $2\times$; during batched prefill ($M > 1$), a $2{\times}4$ register-tiled GEMM reuses unpacked weight tiles across four activations simultaneously (verified $<5{\times}10^{-5}$ parity against step-by-step decode).
+Replacing $72$\,KiB stack arrays and per-token heap allocations with thread-local \texttt{Q8\_SCRATCH} eliminates steady-state quantization allocations. Crucially, under pair-tied RoPE semantic decay (Proposition~\ref{prop:rope_decay_comm}) and Householder $\beta_t \in (0, 2]$, 4-bit angular perturbations in recurrent key/value/decay projections compound exponentially across sequence length. Under \texttt{quant="q4"}, \texttt{OmegaBlockMem} therefore promotes its small recurrent projections (\texttt{sq}, \texttt{sk}, \texttt{sv}, \texttt{ak}, \texttt{aqd}, \texttt{av}, \texttt{sa\_w}, \texttt{sb\_w}, \texttt{ab\_w}, \texttt{aa\_w}) alongside \texttt{embed}, \texttt{lm\_head}, and MoE \texttt{router} to \texttt{Q8\_0}, while keeping all parameter-dominant matrices (\texttt{SwiGLU} \texttt{w1/w3/w2}, \texttt{Attention} \texttt{q/k/v/o}, \texttt{Local}, \texttt{W\_o}, \texttt{o\_gate}) at 4-bit \texttt{Q4\_0}. Across $20$ random seeds of 4-layer \texttt{hybrid\_v3} ($T{=}40$), this lifts \texttt{Q4\_0} cosine from $12/20$ seeds below $0.985$ to \textbf{$20/20 > 0.985$} (\textbf{median $0.9949$}, min $0.9864$, max $0.9964$) at \textbf{$5.2\times$--$5.7\times$} weight compression ($19.73$\,MiB vs.\ $105.69$\,MiB on 8L $d{=}512$ \texttt{hybrid\_v3}).
 
-\paragraph{Lock-Free \texttt{MatvecPool} and OS-CSPRNG Keyed SipHash-1-3 \texttt{EpisodicStore}.}
-Our thread pool (\texttt{pool.rs}) assigns each worker an isolated 64-byte cache-line-aligned \texttt{WorkerSlot} synchronized via atomic generation counters---eliminating shared mutable aliases and spin-lock use-after-free UB (verified under 60,000-dispatch concurrency stress tests). In \texttt{episodic.rs}, our discrete dynamic dictionary directly addresses Yingchareonthawornchai and Zuzic's lower bound \cite{yingchareonthawornchai2026dynamic} by seeding a per-instance 128-bit SipHash-1-3 key $(k_0, k_1)$ from OS CSPRNG entropy (\texttt{BCryptGenRandom} on Windows, \texttt{/dev/urandom} on Unix) inside a Robin-Hood hash table with backward-shift deletion (zero tombstones), $O(1)$ intrusive doubly-linked FIFO eviction, and AVX2+FMA approximate cosine/L2 vector search. Algorithm~\ref{alg:rust_runtime} summarizes the complete native runtime.
+\paragraph{Numerical Parity, $O(L \log L)$ BPE, Bulk Episodic FFI, and Decoupled SSE Serving.}
+Both \texttt{omega.rs} and \texttt{engine.rs} implement exact Wave-4 pair-tied RoPE semantic decay ($\max|\Delta| = 2.98{\times}10^{-6}$, $\cos = 1.000000$ vs.\ PyTorch), full \texttt{SwiGLUMoE} \texttt{router\_bias} + \texttt{shared\_expert} via \texttt{shrf\_\allowbreak engine\_\allowbreak set\_\allowbreak block\_\allowbreak moe\_ext} ($\max|\Delta|$ cut from $1.36$ to $2.77{\times}10^{-6}$, $\cos = 1.000000$), overflow-safe raw-logit \texttt{top\_k} sampling and \texttt{apply\_rms\_heads}, multi-head parallel \texttt{attend\_step\_core}, zero-allocation \texttt{step\_into} (\textbf{$2.32\times$} on \texttt{RustOmega} v3), and 1-to-1 \texttt{loader.rs} preset parity + array \texttt{eos\_token\_id} + safetensors header/shape validation over strict RFC~8259 \texttt{json.rs}. In \texttt{tokenizer.rs}, replacing the $O(L^3)$ string-cloning loop with an $O(L \log L)$ doubly-linked-list + min-heap integer-ID BPE engine (with simultaneous-rank batching, bounded \texttt{Mutex} cache, and 256-bucket $O(N)$ added-token scanner) cuts a 512-char merge chain from $\sim 140$\,ms to \textbf{$0.196$\,ms cold / $0.015$\,ms warm} ($123\times$--$1{,}600\times$ speedup) while fixing \texttt{"you're"} contraction splits, \texttt{"  a"} space merges, \texttt{unk\_token\_id}, and \texttt{PrependScheme::First}. In \texttt{episodic.rs}, OS-CSPRNG keyed SipHash-1-3 \cite{aumasson2012siphash,yingchareonthawornchai2026dynamic} (\textbf{$6.73\times$} over adversarial FNV-1a) gains partial-select $O(N + k \log k)$ SIMD recall, automatic SIMD fast-path recovery (\texttt{shrf\_\allowbreak episodic\_\allowbreak all\_\allowbreak keys\_\allowbreak in\_\allowbreak range\_f32}), and single-call bulk exports (\texttt{shrf\_\allowbreak episodic\_\allowbreak export\_\allowbreak bank\_f32}: \textbf{$695\times$} faster, $34.33 \to 0.0494$\,ms; \texttt{get\_\allowbreak latest\_\allowbreak f32\_batch}: \textbf{$2.26\times$} faster \texttt{nearest}). Finally, \texttt{shrf-serve} decouples \texttt{Mutex<\allowbreak DecoderEngine>} generation from TCP SSE writes via a bounded \texttt{mpsc::\allowbreak sync\_channel} (\texttt{try\_send}) so stalled SSE clients never block concurrent requests ($16$\,ms completion during a stalled stream), paired with an incremental $16$\,KiB HTTP body reader, non-blocking $503$ overload rejection, explicit $400$/$413$/$501$ smuggling/DoS guards, OS RNG seeding, and exact \texttt{finish\_reason="stop"} on EOS. Algorithm~\ref{alg:rust_runtime} summarizes the hardened runtime.
 
-\begin{algobox}[label={alg:rust_runtime}]{Zero-Dependency Native Rust Runtime (\texttt{rust/shrf-core/})}
+% ---- FIGURE: Kimi-Linear Classic arXiv Layered Rust shrf-core v6 Architecture ----
+\begin{figure}[t!]
+\centering
+\resizebox{\linewidth}{!}{%
+\begin{tikzpicture}[font=\rmfamily]
+  % ==================== OUTER KIMI FRAME ====================
+  \draw[kimiFrame] (0.15, 0.30) rectangle (15.05, 6.20);
+  \node[anchor=west, font=\rmfamily\fontsize{8.0}{9.2}\selectfont, text=kimiInk] at (0.25, 6.46)
+    {\texttt{rust/shrf-core/} \texttt{v6} Architecture (0 external crates)};
+
+  % ==================== LAYER 1: CALLERS ====================
+  \node[kimiBox, fill=kimiRouted, minimum width=58mm] (pyffi) at (4.40, 5.45)
+    {Python FFI (\texttt{step\_into} / bulk)};
+  \node[kimiBox, fill=kimiRouted!65, minimum width=44mm] (cliben) at (11.45, 5.45)
+    {\texttt{shrf-cli} \& \texttt{shrf-bench}};
+
+  % ==================== LAYER 2: SAFETY BOUNDARY ====================
+  \node[kimiBox, fill=kimiNorm, minimum width=134mm] (ffibar) at (7.60, 4.25)
+    {\texttt{src/ffi.rs} Boundary (71 \texttt{extern "C"}, 64 \texttt{ffi\_guard!})};
+
+  % ==================== LAYER 3: 4 PARALLEL ZERO-DEP SUBSYSTEMS ====================
+  \node[kimiBox, fill=kimiDelta, minimum width=31.5mm, minimum height=26pt] (mod1) at (2.35, 2.68)
+    {\texttt{DecoderEngine}\\+ MoE Ext};
+  \node[kimiBox, fill=kimiShared, minimum width=31.5mm, minimum height=26pt] (mod2) at (5.85, 2.68)
+    {\texttt{Q8\_SCRATCH} TLS\\+ AVX2};
+  \node[kimiBox, fill=kimiMoE, minimum width=31.5mm, minimum height=26pt] (mod3) at (9.35, 2.68)
+    {$O(L\log L)$\\Heap BPE};
+  \node[kimiBox, fill=kimiProj, minimum width=31.5mm, minimum height=26pt] (mod4) at (12.85, 2.68)
+    {SipHash Episodic\\Bulk Export};
+
+  % ==================== LAYER 4: DECOUPLED SSE SERVING PIPELINE ====================
+  \node[kimiBox, fill=kimiDelta!65, minimum width=43mm] (prod) at (3.00, 1.02)
+    {Producer (\texttt{Mutex<Engine>})};
+  \node[kimiBox, fill=kimiRouted, minimum width=35mm] (chan) at (8.30, 1.02)
+    {\texttt{mpsc::sync\_channel}};
+  \node[kimiBox, fill=kimiAttn, minimum width=32mm] (sse) at (12.75, 1.02)
+    {\texttt{shrf-serve} SSE};
+
+  % ==================== SIGNAL FLOW ARROWS ====================
+  % Callers -> ffi.rs (exact perpendicular intersections)
+  \draw[kimiArrow] (pyffi.south) -- (pyffi.south |- ffibar.north);
+  \draw[kimiArrow] (cliben.south) -- (cliben.south |- ffibar.north);
+
+  % ffi.rs -> 4 parallel subsystems
+  \draw[kimiArrow] (mod1.north |- ffibar.south) -- (mod1.north);
+  \draw[kimiArrow] (mod2.north |- ffibar.south) -- (mod2.north);
+  \draw[kimiArrow] (mod3.north |- ffibar.south) -- (mod3.north);
+  \draw[kimiArrow] (mod4.north |- ffibar.south) -- (mod4.north);
+
+  % Collector bus from 4 subsystems -> Producer
+  \draw[line width=0.85pt, draw=kimiInk] (mod1.south) -- (2.35, 1.72) -- (12.85, 1.72) -- (mod4.south);
+  \draw[line width=0.85pt, draw=kimiInk] (mod2.south) -- (5.85, 1.72);
+  \draw[line width=0.85pt, draw=kimiInk] (mod3.south) -- (9.35, 1.72);
+  \draw[kimiArrow] (prod.north |- 0,1.72) -- (prod.north);
+
+  % Decoupled serving pipeline -> external HTTP/SSE stream
+  \draw[kimiArrow] (prod.east) -- (chan.west)
+    node[midway, above, yshift=1pt, font=\rmfamily\fontsize{6.3}{7.0}\selectfont\itshape, text=kimiInk] {\texttt{try\_send}};
+  \draw[kimiArrow] (chan.east) -- (sse.west)
+    node[midway, above, yshift=1pt, font=\rmfamily\fontsize{6.3}{7.0}\selectfont\itshape, text=kimiInk] {\texttt{rx}};
+  \draw[kimiArrow] (sse.east) -- (15.72, 1.02);
+  \node[anchor=south, font=\rmfamily\fontsize{6.5}{7.2}\selectfont, text=kimiInk] at (15.42, 1.12)
+    {SSE};
+\end{tikzpicture}%
+}
+\caption{\textbf{Wave-4 hardened zero-dependency \texttt{shrf-core} \texttt{v6} architecture} (0 external crates, 50/50 Rust tests, 0 warnings). All $64$ non-trivial C-ABI exports (plus $7$ pure-constant ABI getters) pass through \texttt{src/ffi.rs} unwind, alignment, aliasing, and fallible OOM guards. Core subsystems deliver exact pair-tied RoPE and \texttt{SwiGLUMoE} parity ($2.98{\times}10^{-6}$ / $2.77{\times}10^{-6}$), hardened AVX2 \texttt{Q4\_0}/\texttt{Q8\_0} with recurrent \texttt{Q8\_0} promotion (median $\cos = 0.9949$), $O(L\log L)$ heap BPE ($0.196$\,ms cold / $15\,\mu$s warm), and OS-CSPRNG SipHash episodic recall with single-call bulk export ($695\times$). \texttt{shrf-serve} decouples generation from TCP writes via \texttt{mpsc::\allowbreak sync\_channel} ($16$\,ms concurrent completion under stalled streams).}
+\label{fig:rust_hardened_v6}
+\end{figure}
+
+\begin{algobox}[label={alg:rust_runtime}]{Hardened Zero-Dependency Native Rust Runtime (\texttt{rust/shrf-core/} \texttt{v6})}
 \scriptsize
-\textbf{Modules:} \texttt{pool.rs} (\texttt{MatvecPool}), \texttt{quant.rs} (\texttt{Q8\_0}/\texttt{Q4\_0}), \texttt{omega.rs} (ABI v2), \texttt{engine.rs} (\texttt{DecoderEngine}), \texttt{episodic.rs}, \texttt{tokenizer.rs}.
+\textbf{Modules:} \texttt{ffi.rs}, \texttt{pool.rs} (\texttt{MatvecPool}), \texttt{quant.rs} (\texttt{Q8\_0}/\texttt{Q4\_0}), \texttt{omega.rs}, \texttt{engine.rs}, \texttt{episodic.rs}, \texttt{tokenizer.rs}, \texttt{loader.rs}, \texttt{json.rs}.
 \begin{enumerate}[leftmargin=14pt, itemsep=1.8pt, topsep=3pt]
-  \item \textbf{UB-Free Parallel Dispatch (\texttt{MatvecPool}):} Partition rows of $\bW \in \R^{M \times K}$ statically across workers owning 64-byte cache-line-aligned \texttt{WorkerSlot}s with atomic generation barriers (zero lock contention, zero UB).
-  \item \textbf{Block-32 \texttt{Q4\_0}/\texttt{Q8\_0} AVX2+FMA Matvec \& Tiled Prefill:} Quantize large linear weights via Eqs.~\eqref{eq:q8_0}--\eqref{eq:q4_0} while preserving embeddings and small gates at \texttt{Q8\_0}. Execute 2-row unrolled AVX2+FMA decode at $T{=}1$ and $2{\times}4$ register-tiled prefill GEMM for $M > 1$.
-  \item \textbf{Bit-Exact Omega-v3 \& 3-Round SORF Step:} Execute Householder $\beta_t \in (0, 2]$, causal \texttt{prior\_surprise}, and bit-exact 3-round overlapping-WHT SORF (Algorithm~\ref{alg:sorf}) with zero heap allocations inside the token loop ($512$\,MiB allocation ceiling, checked dimension arithmetic).
-  \item \textbf{Keyed SipHash-1-3 \texttt{EpisodicStore} \& Native ByteLevel BPE:} Seed $(k_0, k_1)$ from OS CSPRNG; resolve exact keys via Robin-Hood probing with backward-shift deletion and $O(1)$ FIFO eviction; execute approximate top-$k$ cosine/L2 recall via AVX2+FMA vectorized scans; decode/stream UTF-8 tokens natively via \texttt{shrf-cli} and OpenAI SSE \texttt{shrf-serve}.
+  \item \textbf{Panic-, Alias-, \& OOM-Safe FFI (\texttt{ffi.rs}):} Wrap all $64$ non-trivial \texttt{extern "C"} exports in \texttt{ffi\_guard!} (\texttt{catch\_unwind}), enforce \texttt{valid\_span}/\allowbreak\texttt{disjoint\_slices} before slice creation, validate \texttt{all\_finite} weights and \texttt{u64::MAX} counters, and use fallible \texttt{try\_reserve\_exact}.
+  \item \textbf{Hardened Block-32 \texttt{Q4\_0}/\texttt{Q8\_0} AVX2+FMA \& Recurrent \texttt{Q8\_0} Promotion:} Quantize weights via Eqs.~\eqref{eq:q8_0}--\eqref{eq:q4_0} with \texttt{\_CMP\_UNORD\_Q} NaN checks, $10^{-36}$ subnormal floor, \texttt{round\_ties\_even}, and \texttt{Q8\_SCRATCH} TLS; promote Omega recurrent projections (\texttt{sq/\allowbreak sk/\allowbreak sv/\allowbreak ak/\allowbreak aqd/\allowbreak av/\allowbreak sa\_w/\allowbreak sb\_w/\allowbreak ab\_w/\allowbreak aa\_w}), embeddings, and MoE routers to \texttt{Q8\_0} under \texttt{Q4\_0} ($20/20$ seeds $\cos > 0.985$, median $0.9949$).
+  \item \textbf{Exact Omega-v3/MoE Step \& $O(L\log L)$ BPE:} Execute pair-tied RoPE semantic decay, 3-round SORF, \texttt{SwiGLUMoE} \texttt{router\_bias}+\texttt{shared\_expert}, raw-logit \texttt{top\_k} sampling, and integer-ID doubly-linked-list + min-heap BPE ($0.196$\,ms cold / $15\,\mu$s warm on 512-char chains).
+  \item \textbf{Bulk Keyed \texttt{EpisodicStore} \& Decoupled SSE \texttt{shrf-serve}:} Hash exact keys via OS-CSPRNG SipHash-1-3 ($6.73\times$ vs.\ adversarial FNV-1a), export float32 banks in one FFI call ($695\times$), and stream OpenAI SSE over a non-blocking \texttt{mpsc::sync\_channel} with incremental $16$\,KiB HTTP body reading and strict $400$/$413$/$501$/$503$ guards.
 \end{enumerate}
 \end{algobox}

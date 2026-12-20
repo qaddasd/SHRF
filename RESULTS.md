@@ -400,3 +400,124 @@ SHRF_NATIVE_CI=1 python -m pytest -q --tb=short
 python -m experiments.ablation_v3 --device cuda --output ablation_v3_final.json
 ./rust/shrf-core/target/release/shrf-bench --layers 8 --d-model 512 --vocab 4096 --steps 48 --prefill 64
 ```
+
+---
+
+### Wave 4 (`bf747bd` → Hardened `v6` + `SHRF-Omega v4`) — Full Technical Audit Remediation, Split-KV FlashDecoding v6, Numerical Hardening & Rust v6
+
+- **Hardware / Software:** NVIDIA GeForce GTX 1650 (TU117, CC 7.5 Turing, 14 SMs, 4,096 MiB VRAM, no FP16 Tensor Cores, `memory_fraction=0.95` = `3.80 GiB` cap), Intel Core i5-10400F (6C/12T AVX2+FMA), Python `3.10.11`, PyTorch `2.6.0+cu124`, CUDA `12.4` / `nvcc` `13.0`.
+- **CUDA Extension Upgrade:** `shrf_delta_cuda_v5_p3_w6` (BEFORE) → **`shrf_delta_cuda_v6_audit`** (AFTER).
+- **Verification Gate (all green):**
+  - `python -m ruff check .`: **0 errors** repo-wide
+  - `SHRF_NATIVE_CI=1 python -m pytest -q --tb=short` (CUDA): **545 passed, 0 failed**
+  - `CUDA_VISIBLE_DEVICES="" SHRF_NATIVE_CI=1 python -m pytest -q --tb=short` (CPU): **481 passed, 0 failed**
+  - `cargo fmt -- --check` & `cargo clippy --locked --all-targets -- -D warnings`: **0 warnings**
+  - `cargo test --locked --manifest-path rust/shrf-core/Cargo.toml`: **50 passed, 0 failed**
+  - Adversarial regression gate (`tests/test_audit_comprehensive_fixes.py` + audit repros): **36/36 passed** (`27/27` CPU + `9/9` CUDA)
+  - Strict `SHRFDeltaLayer` `torch._dynamo.explain`: **`3 → 0` graph breaks** (`1` clean graph)
+
+#### Wave 4 Autoregressive Inference BEFORE vs AFTER (`SHRFForCausalLM.generate()`, `max_new=64`, FP16-AMP, Fresh-Runner Warmed Clocks)
+
+![Wave-4 FlashDecoding v6 & CUDA Graph Speedups](docs/assets/wave4-decode-speedups.png)
+
+| Model | Workload (`B`, `ctx`, `pad`, `fast`, `CG`) | BEFORE (ms/tok) | BEFORE (tok/s) | AFTER (ms/tok) | AFTER (tok/s) | **Speedup** | BEFORE → AFTER Peak VRAM (MB) | Notes |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **`70m_gqa`** | `B=1, ctx=8192, CG=True` | 92.562 | 10.8 | **7.643** *(7.423)* | **130.8** *(134.7)* | **12.11–12.47×** | 735.1 → **707.4** *(KV buf: `96.0→49.5 MB`, `-48.4%`)* | Split-KV FlashDecoding v6 + `kv_cap` `16384→8448`; prefill `3047→1757 ms` (**1.73×**) |
+| **`70m_gqa`** | `B=1, ctx=2048, CG=True` | 26.522 | 37.7 | **5.399** | **185.2** | **4.91×** | 564.4 → 746.6* | Split-KV FlashDecoding v6 (*multi-runner cache) |
+| **`70m_gqa`** | `B=1, ctx=512, CG=True` | 9.902 | 101.0 | **4.835** | **206.8** | **2.05×** | 500.8 → 553.1 | Split-KV FlashDecoding v6 |
+| **`70m_gqa`** | `B=1, ctx=8192, Eager (CG=False)` | 49.460 | 20.2 | **25.824** | **38.7** | **1.92×** | 645.8 → 656.5 | Eager `AttentionLayer._span` wired to `cuda_static_kv_decode` |
+| **`70m_hybrid_v3`** | `B=1, ctx=8192, CG=True` | 26.843 | 37.3 | **6.205** *(5.695)* | **161.2** *(175.6)* | **4.33–4.71×** | 624.2 → 695.7 | Split-KV FlashDecoding on 3 GQA layers; prefill `1959→1536 ms` (**1.28×**) |
+| **`70m_hybrid_v3`** | `B=1, ctx=2048, CG=True` | 10.453 | 95.7 | **5.269** | **189.8** | **1.98×** | 571.8 → 664.0 | Split-KV FlashDecoding v6 |
+| **`70m_hybrid_v3`** | `B=1, ctx=512, CG=True` | 5.853 | 170.9 | **5.181** | **193.0** | **1.13×** | 551.3 → 646.2 | Faster GQA + `delta_assoc_sparse_inplace` register-cached `s_reg` |
+| **`70m_hybrid_v3`** | `B=1, ctx=512, Left-Padded, CG=True` | 29.336 *(CG=No)* | 34.1 | **5.259** *(CG=Yes)* | **190.1** | **5.58×** | 477.9 → 640.9 | Left-padded prompts now engage static CUDA Graphs |
+| **`70m_hybrid_v3`** | `B=1, ctx=8192, Left-Padded, CG=True` | 48.580 *(CG=No)* | 20.6 | **5.363** *(CG=Yes)* | **186.5** | **9.06×** | — | Split-KV + Left-Pad CG; padded 8K prefill `3408.6→1365.5 ms` (**2.50×** via hoisted `MaskPlan`) |
+| **`70m_hybrid_v3`** | `B=4, ctx=512, CG=True + EOS` | 12.676 | 315.6 | **10.577** | **378.2** | **1.20×** | 646.1 → 746.0 | Device-only EOS mask: `_local_scalar_dense` syncs **`67 → 5` (13.4× fewer)** |
+| **`70m_hybrid_v3`** | `B=4, ctx=512, Left-Padded, CG=True` | 41.759 *(CG=No)* | 95.8 | **11.002** *(CG=Yes)* | **363.6** | **3.80×** | 539.3 → 711.1 | Batched left-padded CUDA Graph |
+| **`70m_hybrid_v3`** | `B=4, ctx=512, Early-EOS (row 0 @ step 8)` | ~41.8 *(CG torn down)* | ~95.8 | **10.215** *(CG=Yes)* | **391.6** | **~4.09×** | — | CUDA Graph stays active across partial-batch EOS |
+| **`70m_hybrid_v3`** | `B=1, ctx=512, Manual Eager (fp16_amp)` | 61.740 | 16.2 | **28.125** | **35.6** | **2.20×** | 411.7 → 454.3 | `_w_cat_cache` populated under `@inference_mode` |
+| **`70m_hybrid_v3`** | `B=1, ctx=512, Manual Eager (fp32)` | 29.640 | 33.7 | **24.827** | **40.3** | **1.19×** | 300.9 → 343.0 | `_w_cat_cache` + `_route_cache` in `_span` |
+| **`70m_hybrid_v3`** | `B=1, ctx=512, Eager Strict (fast=False)` | 113.001 | 8.8 | **87.462** | **11.4** | **1.29×** | 483.1 → 741.4* | `_binding_tensor_dicts` eliminates `122,560` `named_modules` calls |
+| **`70m_omega_v3`** | `B=1, ctx=512, CG=True` | 4.713 | 212.2 | 5.279 *(5.068)* | 189.4 *(197.3)* | 0.93× | 565.3 → 678.3 | Flat $`O(1)`$ decode (`ctx=512..8192`) with P0-3 pair-tied RoPE + unbiased routing |
+| **`70m_omega_v3`** | `B=1, ctx=8192, CG=True` | 4.638 | 215.6 | 5.868 *(5.008)* | 170.4 *(199.7)* | 0.93× | 571.2 → 679.4 | Prefill `1570→1459 ms` (**1.08×**) |
+
+- **`torch.profiler` Delta (`70m_hybrid_v3`):** `gen_cg_B4_eos` (`64` tok): `aten::_local_scalar_dense` **`67 → 5`** (**13.4× fewer syncs**); `decode_eager_B1_fast` (`20` steps): `aten::cat` `840→480` calls (**`342.07 → 34.63 ms`, 9.88× faster**), `aten::copy_` `3,860→3,320` calls (**`422.00 → 136.04 ms`, 3.10× faster**), `aten::_local_scalar_dense` = **`0`**.
+
+#### Wave 4 Single-Layer & Full-Decoder Training Scaling (`GTX 1650`, 3.80 GiB Cap)
+
+![Wave-4 Layer AMP & Full-Decoder Training Scaling](docs/assets/wave4-layer-training-scaling.png)
+
+| Layer (`1L, B=1, d=512`, Fwd+Bwd ms) | `T` | BEFORE FP32 | AFTER FP32 | **FP32 Gain** | BEFORE FP16-AMP | AFTER FP16-AMP | **AMP Gain** | BEFORE Native-16 | AFTER Native-16 | **Native-16 Gain** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`gated_local`** | 512 | 2.59 | 2.64 | 0.98× | 10.87 | **2.67** | **4.07×** | 10.33 | **2.76** | **3.74×** |
+| **`gated_local`** | 2048 | 9.16 | 9.37 | 0.98× | 40.23 | **12.30** | **3.27×** | 40.91 | **10.25** | **3.99×** |
+| **`gated_local`** | 8192 | 37.41 | 39.33 | 0.95× | 163.78 | **34.23** | **4.78×** | 166.51 | **35.13** | **4.74×** |
+| **`gqa`** | 2048 | 27.51 | 27.23 | 1.01× | 37.69 | **28.74** | **1.31×** | 60.04 | **28.55** | **2.10×** |
+| **`gqa`** | 8192 | 309.47 | 314.17 | 0.99× | 455.84 | **319.14** | **1.43×** | 535.70 | **316.66** | **1.69×** |
+| **`omega_v2`** | 2048 | 26.77 | **19.38** | **1.38×** | 24.84 | **20.00** | **1.24×** | 28.05 | **23.31** | **1.20×** |
+| **`omega_v2`** | 8192 | 95.46 | **74.85** | **1.28×** | 93.22 | **77.88** | **1.20×** | 111.12 | **79.90** | **1.39×** |
+| **`omega_v3`** | 2048 | 42.86 | 47.90 | 0.89× | 43.69 | 48.00 | 0.91× | 80.18 | **55.84** | **1.44×** |
+| **`omega_v3`** | 8192 | 167.02 | 186.03 | 0.90× | 167.79 | 187.96 | 0.89× | 323.73 | **217.59** | **1.49×** |
+
+| Full Decoder (`ckpt=True`, Subprocess-Isolated) | Mode | `T` | BEFORE (ms) | BEFORE (tok/s) | AFTER (ms) | AFTER (tok/s) | **Speedup** | BEFORE → AFTER Alloc (MB) | AFTER MFU (%) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `70m_hybrid_v3` | `fp32` | 512 | 320.05 | 1,600 | 348.92 | 1,467 | 0.92× | 735.4 → 742.2 | 20.93% |
+| `70m_hybrid_v3` | `fp32` | 2048 | 1,281.93 | 1,598 | 1,382.65 | 1,481 | 0.93× | 1,069.9 → 1,074.5 | 22.01% |
+| `70m_hybrid_v3` | `fp32` | 8192 | 5,976.39 | 1,371 | 6,594.51 | 1,242 | 0.91× | 2,465.1 → 2,487.8 | 21.40% |
+| `70m_hybrid_v3` | `fp32_strict` | 512 | 483.58 | 1,059 | 503.77 | 1,016 | 0.96× | 614.1 → 613.9 | 14.50% |
+| `70m_hybrid_v3` | `fp32_strict` | 2048 | 1,548.94 | 1,322 | **1,510.36** | **1,356** | **1.03×** | 754.9 → 754.9 | 20.15% |
+| **`70m_hybrid_v3`** | **`fp16_amp`** | 512 | 371.04 | 1,380 | 377.68 | 1,356 | 0.98× | 701.9 → 736.3 | 19.34% |
+| **`70m_hybrid_v3`** | **`fp16_amp`** | 2048 | 1,542.94 | 1,327 | **1,457.14** | **1,405** | **1.06×** | 928.0 → 1,074.0 | 20.88% |
+| **`70m_hybrid_v3`** | **`fp16_amp`** | 8192 | 7,736.15 | 1,059 | **6,885.23** | **1,190** | **1.12×** | 1,910.2 → 2,471.9 | **20.50%** |
+| `70m_omega_v3` | `fp32` | 2048 | 1,434.36 | 1,428 | 1,459.85 | 1,403 | 0.98× | 1,204.9 → 1,209.0 | 20.33% |
+| `70m_omega_v3` | `fp32` | 8192 | 5,787.71 | 1,415 | 6,611.08 | 1,239 | 0.88× | 2,915.3 → 2,934.8 | 17.96% |
+| `100m_hybrid_v3` (`155.71M`) | `fp32` | 2048 | 2,594.94 | 789 | 2,662.98 | 769 | 0.97× | 2,211.7 → 2,221.3 | 25.05% |
+| **`100m_hybrid_v3` (`155.71M`)** | **`fp16_amp`** | 2048 | 2,865.00 | 715 | **2,713.41** | **755** | **1.06×** | 1,928.1 → 2,209.5 | 24.59% |
+| `100m_hybrid_v3` (`155.71M`) | `fp16_amp` | 8192 | OOM | — | OOM *(short 68 MiB @ 3.80 GiB)* | — | — | >3,400 → >3,800 | — |
+
+*Honest Training Notes:* FP16-AMP training is **+6% to +12.4% faster**, narrowing the TU117 GTX 1650 FP16-AMP vs FP32 penalty from **29.4% → 4.4%** at `T=8192`. Pure FP32 `omega_v3` pays ~8–10% on TU117 (`1/32`-rate FP64) for P1-1 FP64 `T_inv` conditioning (preventing `0.881` state divergence at `T=16,384, beta=2.0`). `100m_hybrid_v3 T=8192` still exceeds `3.80 GiB` by `68 MiB`, queued for custom `_span` backward activation recomputation.
+
+#### Wave 4 Numerical Stability & Mathematical Hardening Ledger
+
+![Wave-4 Numerical Stability & Precision Hardening](docs/assets/wave4-numerical-hardening.png)
+
+| Audit Item | BEFORE (`bf747bd`) | AFTER (Wave-4 `v6`) | **Improvement / Parity** |
+|---|---|---|---|
+| **P0-1 FP16 Chunked CE** (`V=32k, N=2048`) | `cos=0.6911`, `rel_err=1.028`; `GradScaler=65536` `N=1` → `Inf/NaN` | **`cos=0.999999`**, **`rel_err=2.0e-4`**; `GradScaler=65536` finite | **~5,000× tighter**, zero overflow |
+| **P0-1 FP16 Chunked KL** (`V=32k, N=1024, T=2`) | `cos=0.4956`, `rel_err=0.985`; `N=1` `GradScaler=65536` → `Inf/NaN` | **`cos=0.999999`**, **`rel_err=3.62e-4`** *(native FP16 `0.035021` vs `0.035019` IEEE-754 floor)* | **~2,700× tighter**, zero overflow |
+| **P0-2 Aux-Loss-Free Routing** (`ckpt=True`, DDP) | `a_route.grad cos=+0.0108, rel_L2=1.4901`; `SwiGLUMoE CheckpointError`; DDP drift `0.200` | Exact checkpoint grad parity; zero `CheckpointError`; **`ddp_diff = 0.00e+00`** | **100% resolved** (post-bwd callback + `all_reduce` + zero-center) |
+| **P0-3 RoPE × Channel Decay** (`lag=10 / 20`) | `|a-b|/(a+b)=1.000`, spread `0.08375` (lag 10) / `0.03909` (lag 20) | Pair-tied `alpha_i == alpha_{i+r/2}`: spread **`1.86e-8` / `7.45e-9`** | **~4.5M–5.2M×** shift-invariance restoration |
+| **P0-4/P1 `EpisodicBridge`** (FIFO / dup-key / `use_cache`) | Chunked FIFO diff `1.851`; dup-key `1.239`; `use_cache` `1.376`; dead gate `0.0` | **`0.0`** chunked FIFO/dup-key/`use_cache` parity; `ep_out ~ N(0,1e-3)` + STE | **100% exact parity** |
+| **P1-1 WY Conditioning** (`T=16,384, beta=2.0`) | FP32 `T_inv` ($`\kappa_2(L)=1660`$ at $`C=32`$): state error `0.881` | FP64 `32×32` `T_inv` solve: state error **`1.67e-3`** | **527× lower state error** |
+| **P2 RoPE Phase Drift** (`pos = 1,000,000`) | FP32 `t * inv_freq`: phase error `2.92e-2 rad` | FP64-phase RoPE: phase error **`2.38e-7 rad`** | **122,000× tighter** |
+| **`SHRF-Omega v4` (`omega_v4` / `hybrid_v4`)** | Max init half-life `170` tok; rank-1 $`\mathbb{Z}_2`$; `49.1%` signed surprise suppression | Log-space `[4, 16,384]`; `n_householder=2` $`SO(r_k)`$; norm surprise; all-proj `ShortConv`; `SiLU` gate | Opt-in preset, 100% `v3` backward-compatible |
+
+#### Wave 4 Rust `shrf-core` v6, FFI, Quantization & `torch.compile`
+
+![Wave-4 Rust shrf-core v6 FFI, BPE & Quantization Speedups](docs/assets/wave4-rust-ecosystem.png)
+
+![Wave-4 System Schemas: FlashDecoding v6, Aux-Free Routing & Rust v6](docs/assets/wave4-system-schemas.png)
+
+| Benchmark / Safety Gate | BEFORE (`v5`) | AFTER (`v6`) | **Verified Change** |
+|---|---:|---:|---|
+| **C ABI Panic & Memory Safety** (`71` v6 exports) | `0/66` `catch_unwind` (5 triggerable `0xC0000409` aborts + NULL write UB) | **`71/71`** (`64` `ffi_guard!` `catch_unwind` + `7` const ABI getters) + `valid_span`/`disjoint`/`try_reserve_exact` | **Zero FFI panics/UB** |
+| **`RustEpisodicTier(256×64).export_bank`** | `34.33 ms` (512+ FFI calls) | **`0.0494 ms` (`49.4 µs`)** | **694.9× faster** (1 bulk C-ABI call) |
+| **`RustEpisodicTier(256×64).nearest(k=5)`** | `601.9 µs` | **`266.91 µs`** | **2.26× faster** (batch retrieval + SIMD) |
+| **`RustBpeTokenizer` 512-char merge chain** | `24.17 ms`–`140+ ms` ($`O(L^2)`$–$`O(L^3)`$) | **`0.1964 ms` cold / `0.0146 ms` warm** | **123×–1,600×+ faster** ($`O(L\log L)`$ DLL + heap + cache) |
+| **`RustOmega` `omega_v2` / `omega_v3` (`d=512, B=1`)** | `51.88 µs` / `272.53 µs` (`step`) | **`37.49 µs`** / **`117.25 µs`** (`step_into`) | **1.38× / 2.32× faster** (zero-alloc) |
+| **`RustDecoderEngine` `hybrid_v3` (`8L d=512 V=4096`)** | `f32: 132.7` / `q8: 344.6` / `q4: 516.0` tok/s *(legacy `cos=0.939`)* | `step_into`: **`f32: 138.8` / `q8: 377.5` / `q4: 503.4`** (`gen: 514.5`) | **+5–10%** (`f32/q8`); **Q4_0 20-seed median `cos=0.995` (min `0.986`, `20/20 > 0.985`)** |
+| **`RustDecoderEngine` `omega_v3` (`8L d=512 V=4096`)** | `f32: 121.7` / `q8: 321.7` / `q4: 243.9` tok/s | `step_into`: **`f32: 133.2` / `q8: 334.3` / `q4: 423.5`** (`gen: 508.7`) | **+4–74%** (`step_into`) |
+| **`SwiGLUMoE` Rust Parity** (`router_bias` + `shared_expert`) | `max_abs=1.36`, `cos=0.844 / 0.886` | **`max_abs=2.77e-6`, `cos=1.000000`** | **Exact parity restored** |
+| **Strict `SHRFDeltaLayer` `torch._dynamo.explain`** | `3` graph breaks (`4` graphs) | **`0` graph breaks (`1` graph)** | **3 → 0 breaks** |
+
+#### Reproduction Commands (Wave 4)
+```console
+python -m ruff check .
+cargo fmt --manifest-path rust/shrf-core/Cargo.toml -- --check
+cargo clippy --locked --manifest-path rust/shrf-core/Cargo.toml --all-targets -- -D warnings
+cargo test --release --locked --manifest-path rust/shrf-core/Cargo.toml
+cargo build --release --locked --manifest-path rust/shrf-core/Cargo.toml
+SHRF_NATIVE_CI=1 python -m pytest -q --tb=short
+CUDA_VISIBLE_DEVICES="" SHRF_NATIVE_CI=1 python -m pytest -q --tb=short
+python -m pytest -q tests/test_audit_comprehensive_fixes.py
+python experiments/plot_audit_figures.py
+```

@@ -12,6 +12,9 @@ use std::hash::{BuildHasher, Hasher};
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::ffi::{
+    disjoint_slices, ffi_guard, slice_from_raw, slice_from_raw_mut, valid_ptr, valid_span,
+};
 use crate::pool::MatvecPool;
 use crate::search::{dot_f32, l2_sq_f32};
 
@@ -688,6 +691,19 @@ impl EpisodicStore {
         timestamp: Option<i64>,
         version: Option<u64>,
     ) -> EpisodicWriteMeta {
+        self.try_write(key, val_dtype_tag, val_shape, val_bytes, timestamp, version)
+            .unwrap_or_default()
+    }
+
+    pub fn try_write(
+        &mut self,
+        key: ExactKey,
+        val_dtype_tag: u8,
+        val_shape: Vec<usize>,
+        val_bytes: Vec<u8>,
+        timestamp: Option<i64>,
+        version: Option<u64>,
+    ) -> Option<EpisodicWriteMeta> {
         self.last_evicted = None;
         self.last_pruned = None;
 
@@ -695,6 +711,15 @@ impl EpisodicStore {
             .hash_mode
             .hash_key(key.dtype_tag, &key.shape, &key.bytes);
         let existing = self.table_find(hash, key.dtype_tag, &key.shape, &key.bytes);
+        if self.next_sequence == u64::MAX
+            || existing.is_some_and(|id| {
+                self.entries[id]
+                    .as_ref()
+                    .is_some_and(|e| e.occurrence_count == u64::MAX)
+            })
+        {
+            return None;
+        }
 
         let mut meta = EpisodicWriteMeta::default();
         if existing.is_none() && self.len == self.capacity {
@@ -773,7 +798,7 @@ impl EpisodicStore {
         meta.written_version = ver;
         meta.written_occurrence = occ;
         meta.written_sequence = seq;
-        meta
+        Some(meta)
     }
 
     pub fn recall_exact(
@@ -983,12 +1008,61 @@ impl EpisodicStore {
             }
         }
 
-        ranked.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-        ranked.truncate(top_k);
+        let cmp =
+            |a: &(f32, u64, usize), b: &(f32, u64, usize)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        if ranked.len() > top_k {
+            ranked.select_nth_unstable_by(top_k - 1, cmp);
+            ranked.truncate(top_k);
+        }
+        ranked.sort_unstable_by(cmp);
         ranked
             .into_iter()
             .map(|(dist, _, eid)| (eid, dist))
             .collect()
+    }
+
+    /// Return `true` iff every currently retained key is a non-empty finite 1D `f32` vector
+    /// whose `max_abs` lies inside the safe FP32 SIMD norm range (`0.0` or `[1e-12, 1e12)`).
+    pub fn all_keys_in_range_f32(&self) -> bool {
+        if self.dense_entry_ids.len() + self.fallback_count != self.len {
+            return false;
+        }
+        let in_range = |slice: &[f32]| -> bool {
+            if slice.is_empty() {
+                return false;
+            }
+            let mut amax = 0.0f32;
+            for &v in slice {
+                if !v.is_finite() {
+                    return false;
+                }
+                let a = v.abs();
+                if a > amax {
+                    amax = a;
+                }
+            }
+            amax < 1e12 && (amax == 0.0 || amax >= 1e-12)
+        };
+        if self.dense_dim > 0 {
+            for row in self.dense_vecs.chunks_exact(self.dense_dim) {
+                if !in_range(row) {
+                    return false;
+                }
+            }
+        }
+        if self.fallback_count > 0 {
+            let mut cur = self.head;
+            while let Some(eid) = cur {
+                let entry = self.entries[eid].as_ref().unwrap();
+                cur = entry.next;
+                if let Some((ref row, _)) = entry.f32_fallback {
+                    if !in_range(row) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
     }
 
     pub fn fifo_entry_ids(&self) -> Vec<usize> {
@@ -1069,77 +1143,89 @@ pub extern "C" fn shrf_episodic_create(
     seed_k1: u64,
     use_os_seed: bool,
 ) -> *mut EpisodicStore {
-    let rev_cap = if revisions_per_key == 0 {
-        None
-    } else {
-        Some(revisions_per_key)
-    };
-    let store_opt = if use_os_seed {
-        EpisodicStore::new(capacity, rev_cap)
-    } else {
-        EpisodicStore::with_seed(capacity, rev_cap, seed_k0, seed_k1)
-    };
-    let Some(store) = store_opt else {
-        return std::ptr::null_mut();
-    };
-    let mem = unsafe { alloc(AllocLayout::new::<EpisodicStore>()).cast::<EpisodicStore>() };
-    if mem.is_null() {
-        return std::ptr::null_mut();
-    }
-    unsafe {
-        mem.write(store);
-    }
-    mem
+    ffi_guard!(std::ptr::null_mut(), {
+        let rev_cap = if revisions_per_key == 0 {
+            None
+        } else {
+            Some(revisions_per_key)
+        };
+        let store_opt = if use_os_seed {
+            EpisodicStore::new(capacity, rev_cap)
+        } else {
+            EpisodicStore::with_seed(capacity, rev_cap, seed_k0, seed_k1)
+        };
+        let Some(store) = store_opt else {
+            return std::ptr::null_mut();
+        };
+        let mem = unsafe { alloc(AllocLayout::new::<EpisodicStore>()).cast::<EpisodicStore>() };
+        if mem.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe {
+            mem.write(store);
+        }
+        mem
+    })
 }
 
 /// # Safety
 /// `store` must be null or returned once by `shrf_episodic_create`.
 #[no_mangle]
 pub unsafe extern "C" fn shrf_episodic_destroy(store: *mut EpisodicStore) {
-    if !store.is_null() && store.is_aligned() {
-        store.drop_in_place();
-        dealloc(store.cast::<u8>(), AllocLayout::new::<EpisodicStore>());
-    }
+    ffi_guard!((), {
+        if !store.is_null() && store.is_aligned() {
+            store.drop_in_place();
+            dealloc(store.cast::<u8>(), AllocLayout::new::<EpisodicStore>());
+        }
+    })
 }
 
 /// # Safety
 /// `store` must be a valid pointer.
 #[no_mangle]
 pub unsafe extern "C" fn shrf_episodic_len(store: *const EpisodicStore) -> usize {
-    if store.is_null() || !store.is_aligned() {
-        return 0;
-    }
-    (&*store).len()
+    ffi_guard!(0, {
+        if !valid_ptr(store) {
+            return 0;
+        }
+        (&*store).len()
+    })
 }
 
 /// # Safety
 /// `store` must be a valid pointer.
 #[no_mangle]
 pub unsafe extern "C" fn shrf_episodic_revision_count(store: *const EpisodicStore) -> usize {
-    if store.is_null() || !store.is_aligned() {
-        return 0;
-    }
-    (&*store).revision_count()
+    ffi_guard!(0, {
+        if !valid_ptr(store) {
+            return 0;
+        }
+        (&*store).revision_count()
+    })
 }
 
 /// # Safety
 /// `store` must be a valid pointer.
 #[no_mangle]
 pub unsafe extern "C" fn shrf_episodic_next_sequence(store: *const EpisodicStore) -> u64 {
-    if store.is_null() || !store.is_aligned() {
-        return 0;
-    }
-    (&*store).next_sequence()
+    ffi_guard!(0, {
+        if !valid_ptr(store) {
+            return 0;
+        }
+        (&*store).next_sequence()
+    })
 }
 
 /// # Safety
 /// `store` must be a valid pointer.
 #[no_mangle]
 pub unsafe extern "C" fn shrf_episodic_clear(store: *mut EpisodicStore) -> usize {
-    if store.is_null() || !store.is_aligned() {
-        return 0;
-    }
-    (&mut *store).clear()
+    ffi_guard!(0, {
+        if !valid_ptr(store) {
+            return 0;
+        }
+        (&mut *store).clear()
+    })
 }
 
 /// # Safety
@@ -1149,11 +1235,13 @@ pub unsafe extern "C" fn shrf_episodic_stats(
     store: *const EpisodicStore,
     out: *mut EpisodicStats,
 ) -> bool {
-    if store.is_null() || !store.is_aligned() || out.is_null() || !out.is_aligned() {
-        return false;
-    }
-    *out = (&*store).stats();
-    true
+    ffi_guard!(false, {
+        if !valid_ptr(store) || !valid_ptr(out) || !disjoint_slices(store, 1, out, 1) {
+            return false;
+        }
+        *out = (&*store).stats();
+        true
+    })
 }
 
 /// # Safety
@@ -1178,52 +1266,43 @@ pub unsafe extern "C" fn shrf_episodic_write(
     version: u64,
     out_meta: *mut EpisodicWriteMeta,
 ) -> bool {
-    if store.is_null()
-        || !store.is_aligned()
-        || (key_ndim > 0 && (key_shape.is_null() || !key_shape.is_aligned()))
-        || (key_nbytes > 0 && key_bytes.is_null())
-        || (val_ndim > 0 && (val_shape.is_null() || !val_shape.is_aligned()))
-        || (val_nbytes > 0 && val_bytes.is_null())
-        || (!out_meta.is_null() && !out_meta.is_aligned())
-    {
-        return false;
-    }
-    let ks = if key_ndim > 0 {
-        slice::from_raw_parts(key_shape, key_ndim).to_vec()
-    } else {
-        Vec::new()
-    };
-    let kb = if key_nbytes > 0 {
-        slice::from_raw_parts(key_bytes, key_nbytes).to_vec()
-    } else {
-        Vec::new()
-    };
-    let vs = if val_ndim > 0 {
-        slice::from_raw_parts(val_shape, val_ndim).to_vec()
-    } else {
-        Vec::new()
-    };
-    let vb = if val_nbytes > 0 {
-        slice::from_raw_parts(val_bytes, val_nbytes).to_vec()
-    } else {
-        Vec::new()
-    };
-    let meta = (&mut *store).write(
-        ExactKey {
-            dtype_tag: key_dtype_tag,
-            shape: ks,
-            bytes: kb,
-        },
-        val_dtype_tag,
-        vs,
-        vb,
-        if has_timestamp { Some(timestamp) } else { None },
-        if has_version { Some(version) } else { None },
-    );
-    if !out_meta.is_null() {
-        *out_meta = meta;
-    }
-    true
+    ffi_guard!(false, {
+        if !valid_ptr(store)
+            || (!out_meta.is_null() && !valid_ptr(out_meta))
+            || !valid_span(key_shape, key_ndim)
+            || !valid_span(key_bytes, key_nbytes)
+            || !valid_span(val_shape, val_ndim)
+            || !valid_span(val_bytes, val_nbytes)
+        {
+            return false;
+        }
+        let (Some(ks), Some(kb), Some(vs), Some(vb)) = (
+            slice_from_raw(key_shape, key_ndim),
+            slice_from_raw(key_bytes, key_nbytes),
+            slice_from_raw(val_shape, val_ndim),
+            slice_from_raw(val_bytes, val_nbytes),
+        ) else {
+            return false;
+        };
+        let Some(meta) = (&mut *store).try_write(
+            ExactKey {
+                dtype_tag: key_dtype_tag,
+                shape: ks.to_vec(),
+                bytes: kb.to_vec(),
+            },
+            val_dtype_tag,
+            vs.to_vec(),
+            vb.to_vec(),
+            if has_timestamp { Some(timestamp) } else { None },
+            if has_version { Some(version) } else { None },
+        ) else {
+            return false;
+        };
+        if !out_meta.is_null() {
+            *out_meta = meta;
+        }
+        true
+    })
 }
 
 /// Exact key lookup. Returns:
@@ -1253,64 +1332,56 @@ pub unsafe extern "C" fn shrf_episodic_recall_exact(
     out_val_nbytes: *mut usize,
     out_meta: *mut EpisodicRevisionMeta,
 ) -> i32 {
-    if store.is_null()
-        || !store.is_aligned()
-        || (key_ndim > 0 && (key_shape.is_null() || !key_shape.is_aligned()))
-        || (key_nbytes > 0 && key_bytes.is_null())
-        || out_val_dtype_tag.is_null()
-        || out_val_ndim.is_null()
-        || !out_val_ndim.is_aligned()
-        || out_val_nbytes.is_null()
-        || !out_val_nbytes.is_aligned()
-        || out_meta.is_null()
-        || !out_meta.is_aligned()
-    {
-        return -1;
-    }
-    let ks = if key_ndim > 0 {
-        slice::from_raw_parts(key_shape, key_ndim)
-    } else {
-        &[]
-    };
-    let kb = if key_nbytes > 0 {
-        slice::from_raw_parts(key_bytes, key_nbytes)
-    } else {
-        &[]
-    };
-    let Some((entry_id, insertion, rev)) =
-        (&mut *store).recall_exact(key_dtype_tag, ks, kb, occurrence)
-    else {
-        return 0;
-    };
-    *out_val_dtype_tag = rev.val_dtype_tag;
-    *out_val_ndim = rev.val_shape.len();
-    *out_val_nbytes = rev.val_bytes.len();
-    *out_meta = EpisodicRevisionMeta {
-        timestamp: rev.timestamp,
-        version: rev.version,
-        occurrence: rev.occurrence,
-        sequence: rev.sequence,
-        insertion,
-        entry_id,
-    };
-    if rev.val_shape.len() > val_shape_cap || rev.val_bytes.len() > val_bytes_cap {
-        return -2;
-    }
-    if !rev.val_shape.is_empty() {
-        if out_val_shape.is_null() || !out_val_shape.is_aligned() {
+    ffi_guard!(-1, {
+        if !valid_ptr(store)
+            || !valid_span(key_shape, key_ndim)
+            || !valid_span(key_bytes, key_nbytes)
+            || !valid_ptr(out_val_dtype_tag)
+            || !valid_ptr(out_val_ndim)
+            || !valid_ptr(out_val_nbytes)
+            || !valid_ptr(out_meta)
+        {
             return -1;
         }
-        slice::from_raw_parts_mut(out_val_shape, rev.val_shape.len())
-            .copy_from_slice(&rev.val_shape);
-    }
-    if !rev.val_bytes.is_empty() {
-        if out_val_bytes.is_null() {
+        let (Some(ks), Some(kb)) = (
+            slice_from_raw(key_shape, key_ndim),
+            slice_from_raw(key_bytes, key_nbytes),
+        ) else {
             return -1;
+        };
+        let Some((entry_id, insertion, rev)) =
+            (&mut *store).recall_exact(key_dtype_tag, ks, kb, occurrence)
+        else {
+            return 0;
+        };
+        *out_val_dtype_tag = rev.val_dtype_tag;
+        *out_val_ndim = rev.val_shape.len();
+        *out_val_nbytes = rev.val_bytes.len();
+        *out_meta = EpisodicRevisionMeta {
+            timestamp: rev.timestamp,
+            version: rev.version,
+            occurrence: rev.occurrence,
+            sequence: rev.sequence,
+            insertion,
+            entry_id,
+        };
+        if rev.val_shape.len() > val_shape_cap || rev.val_bytes.len() > val_bytes_cap {
+            return -2;
         }
-        slice::from_raw_parts_mut(out_val_bytes, rev.val_bytes.len())
-            .copy_from_slice(&rev.val_bytes);
-    }
-    1
+        if !rev.val_shape.is_empty() {
+            let Some(dst) = slice_from_raw_mut(out_val_shape, rev.val_shape.len()) else {
+                return -1;
+            };
+            dst.copy_from_slice(&rev.val_shape);
+        }
+        if !rev.val_bytes.is_empty() {
+            let Some(dst) = slice_from_raw_mut(out_val_bytes, rev.val_bytes.len()) else {
+                return -1;
+            };
+            dst.copy_from_slice(&rev.val_bytes);
+        }
+        1
+    })
 }
 
 /// AVX2+FMA SIMD cosine or L2 top-k recall. Writes up to `top_k` `(entry_id, distance)` pairs.
@@ -1330,30 +1401,237 @@ pub unsafe extern "C" fn shrf_episodic_recall_approx(
     out_entry_ids: *mut usize,
     out_distances: *mut f32,
 ) -> usize {
-    if store.is_null()
-        || !store.is_aligned()
-        || query.is_null()
-        || !query.is_aligned()
-        || out_entry_ids.is_null()
-        || !out_entry_ids.is_aligned()
-        || out_distances.is_null()
-        || !out_distances.is_aligned()
-        || dim == 0
-        || top_k == 0
-    {
-        return 0;
-    }
-    let q = slice::from_raw_parts(query, dim);
-    let tol = if has_tolerance { Some(tolerance) } else { None };
-    let hits = (&*store).recall_approx(q, top_k, tol, cosine);
-    let n = hits.len().min(top_k);
-    let ids_out = slice::from_raw_parts_mut(out_entry_ids, n);
-    let dist_out = slice::from_raw_parts_mut(out_distances, n);
-    for (i, &(eid, dist)) in hits.iter().take(n).enumerate() {
-        ids_out[i] = eid;
-        dist_out[i] = dist;
-    }
-    n
+    ffi_guard!(0, {
+        if !valid_ptr(store)
+            || dim == 0
+            || top_k == 0
+            || !valid_span(query, dim)
+            || !valid_span(out_entry_ids, top_k)
+            || !valid_span(out_distances, top_k)
+            || !disjoint_slices(out_entry_ids, top_k, out_distances, top_k)
+            || !disjoint_slices(query, dim, out_entry_ids, top_k)
+            || !disjoint_slices(query, dim, out_distances, top_k)
+        {
+            return 0;
+        }
+        let Some(q) = slice_from_raw(query, dim) else {
+            return 0;
+        };
+        let tol = if has_tolerance { Some(tolerance) } else { None };
+        let hits = (&*store).recall_approx(q, top_k, tol, cosine);
+        let n = hits.len().min(top_k);
+        let (Some(ids_out), Some(dist_out)) = (
+            slice_from_raw_mut(out_entry_ids, n),
+            slice_from_raw_mut(out_distances, n),
+        ) else {
+            return 0;
+        };
+        for (i, &(eid, dist)) in hits.iter().take(n).enumerate() {
+            ids_out[i] = eid;
+            dist_out[i] = dist;
+        }
+        n
+    })
+}
+
+/// Return `true` iff every active key in `store` is a finite in-range 1D `f32` vector.
+///
+/// # Safety
+/// `store` must be valid.
+#[no_mangle]
+pub unsafe extern "C" fn shrf_episodic_all_keys_in_range_f32(store: *const EpisodicStore) -> bool {
+    ffi_guard!(false, {
+        if !valid_ptr(store) {
+            return false;
+        }
+        (&*store).all_keys_in_range_f32()
+    })
+}
+
+/// Bulk-export all active entries with 1D `f32` key of shape `(key_dim,)` and latest 1D `f32`
+/// value of shape `(val_dim,)` into contiguous `[cap_rows, key_dim]` / `[cap_rows, val_dim]`
+/// output buffers in a single FFI call.
+/// Returns:
+/// - `1` on success (`*out_written` holds exported row count)
+/// - `-2` if any matching `(key_dim,)` / `(val_dim,)` entry is non-`f32` or exceeds `cap_rows`
+/// - `-1` on invalid pointers/overflow
+///
+/// # Safety
+/// All pointers must be valid, aligned, and disjoint.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn shrf_episodic_export_bank_f32(
+    store: *const EpisodicStore,
+    key_dim: usize,
+    val_dim: usize,
+    out_keys: *mut f32,
+    out_vals: *mut f32,
+    cap_rows: usize,
+    out_written: *mut usize,
+) -> i32 {
+    ffi_guard!(-1, {
+        if !valid_ptr(store) || !valid_ptr(out_written) {
+            return -1;
+        }
+        let (Some(k_total), Some(v_total)) =
+            (cap_rows.checked_mul(key_dim), cap_rows.checked_mul(val_dim))
+        else {
+            return -1;
+        };
+        if !valid_span(out_keys, k_total)
+            || !valid_span(out_vals, v_total)
+            || !disjoint_slices(out_keys, k_total, out_vals, v_total)
+            || !disjoint_slices(out_keys, k_total, out_written, 1)
+            || !disjoint_slices(out_vals, v_total, out_written, 1)
+        {
+            return -1;
+        }
+        let (Some(k_dst), Some(v_dst)) = (
+            slice_from_raw_mut(out_keys, k_total),
+            slice_from_raw_mut(out_vals, v_total),
+        ) else {
+            return -1;
+        };
+        let s = &*store;
+        let k_bytes_need = match key_dim.checked_mul(4) {
+            Some(b) => b,
+            None => return -1,
+        };
+        let v_bytes_need = match val_dim.checked_mul(4) {
+            Some(b) => b,
+            None => return -1,
+        };
+        let mut written = 0usize;
+        let mut cur = s.head;
+        while let Some(eid) = cur {
+            let entry = s.entries[eid].as_ref().unwrap();
+            cur = entry.next;
+            if entry.key.shape.len() == 1 && entry.key.shape[0] == key_dim {
+                let Some(rev) = entry.revisions.last() else {
+                    continue;
+                };
+                if rev.val_shape.len() == 1 && rev.val_shape[0] == val_dim {
+                    if entry.key.dtype_tag != DTYPE_F32
+                        || rev.val_dtype_tag != DTYPE_F32
+                        || entry.key.bytes.len() != k_bytes_need
+                        || rev.val_bytes.len() != v_bytes_need
+                        || written >= cap_rows
+                    {
+                        *out_written = 0;
+                        return -2;
+                    }
+                    let k_off = written * key_dim;
+                    for (j, ch) in entry.key.bytes.chunks_exact(4).enumerate() {
+                        k_dst[k_off + j] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    }
+                    let v_off = written * val_dim;
+                    for (j, ch) in rev.val_bytes.chunks_exact(4).enumerate() {
+                        v_dst[v_off + j] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    }
+                    written += 1;
+                }
+            }
+        }
+        *out_written = written;
+        1
+    })
+}
+
+/// Bulk-fetch latest revision metadata + 1D `f32` keys/values for a list of `entry_ids`
+/// (e.g. from `shrf_episodic_recall_approx`) in a single FFI call.
+/// Returns `1` on success, `0` if any entry is missing or has non-`f32` / non-matching shape,
+/// `-1` on invalid pointers.
+///
+/// # Safety
+/// All buffers must be valid, aligned, and disjoint.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn shrf_episodic_get_latest_f32_batch(
+    store: *const EpisodicStore,
+    entry_ids: *const usize,
+    count: usize,
+    key_dim: usize,
+    val_dim: usize,
+    out_keys: *mut f32,
+    out_vals: *mut f32,
+    out_metas: *mut EpisodicRevisionMeta,
+) -> i32 {
+    ffi_guard!(-1, {
+        if !valid_ptr(store) {
+            return -1;
+        }
+        if count == 0 {
+            return 1;
+        }
+        let (Some(k_total), Some(v_total)) =
+            (count.checked_mul(key_dim), count.checked_mul(val_dim))
+        else {
+            return -1;
+        };
+        if !valid_span(entry_ids, count)
+            || !valid_span(out_keys, k_total)
+            || !valid_span(out_vals, v_total)
+            || !valid_span(out_metas, count)
+            || !disjoint_slices(out_keys, k_total, out_vals, v_total)
+            || !disjoint_slices(out_keys, k_total, out_metas, count)
+            || !disjoint_slices(out_vals, v_total, out_metas, count)
+            || !disjoint_slices(entry_ids, count, out_keys, k_total)
+            || !disjoint_slices(entry_ids, count, out_vals, v_total)
+            || !disjoint_slices(entry_ids, count, out_metas, count)
+        {
+            return -1;
+        }
+        let (Some(ids), Some(k_dst), Some(v_dst), Some(m_dst)) = (
+            slice_from_raw(entry_ids, count),
+            slice_from_raw_mut(out_keys, k_total),
+            slice_from_raw_mut(out_vals, v_total),
+            slice_from_raw_mut(out_metas, count),
+        ) else {
+            return -1;
+        };
+        let (Some(k_bytes_need), Some(v_bytes_need)) =
+            (key_dim.checked_mul(4), val_dim.checked_mul(4))
+        else {
+            return -1;
+        };
+        let s = &*store;
+        for (i, &eid) in ids.iter().enumerate() {
+            let Some(Some(entry)) = s.entries.get(eid) else {
+                return 0;
+            };
+            let Some(rev) = entry.revisions.last() else {
+                return 0;
+            };
+            if entry.key.dtype_tag != DTYPE_F32
+                || entry.key.shape.len() != 1
+                || entry.key.shape[0] != key_dim
+                || entry.key.bytes.len() != k_bytes_need
+                || rev.val_dtype_tag != DTYPE_F32
+                || rev.val_shape.len() != 1
+                || rev.val_shape[0] != val_dim
+                || rev.val_bytes.len() != v_bytes_need
+            {
+                return 0;
+            }
+            let k_off = i * key_dim;
+            for (j, ch) in entry.key.bytes.chunks_exact(4).enumerate() {
+                k_dst[k_off + j] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            }
+            let v_off = i * val_dim;
+            for (j, ch) in rev.val_bytes.chunks_exact(4).enumerate() {
+                v_dst[v_off + j] = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            }
+            m_dst[i] = EpisodicRevisionMeta {
+                timestamp: rev.timestamp,
+                version: rev.version,
+                occurrence: rev.occurrence,
+                sequence: rev.sequence,
+                insertion: entry.insertion,
+                entry_id: eid,
+            };
+        }
+        1
+    })
 }
 
 /// Erase a key or a single occurrence. Returns count of removed revisions.
@@ -1371,33 +1649,30 @@ pub unsafe extern "C" fn shrf_episodic_erase(
     has_occurrence: bool,
     occurrence: i64,
 ) -> usize {
-    if store.is_null()
-        || !store.is_aligned()
-        || (key_ndim > 0 && (key_shape.is_null() || !key_shape.is_aligned()))
-        || (key_nbytes > 0 && key_bytes.is_null())
-    {
-        return 0;
-    }
-    let ks = if key_ndim > 0 {
-        slice::from_raw_parts(key_shape, key_ndim)
-    } else {
-        &[]
-    };
-    let kb = if key_nbytes > 0 {
-        slice::from_raw_parts(key_bytes, key_nbytes)
-    } else {
-        &[]
-    };
-    (&mut *store).erase(
-        key_dtype_tag,
-        ks,
-        kb,
-        if has_occurrence {
-            Some(occurrence)
-        } else {
-            None
-        },
-    )
+    ffi_guard!(0, {
+        if !valid_ptr(store)
+            || !valid_span(key_shape, key_ndim)
+            || !valid_span(key_bytes, key_nbytes)
+        {
+            return 0;
+        }
+        let (Some(ks), Some(kb)) = (
+            slice_from_raw(key_shape, key_ndim),
+            slice_from_raw(key_bytes, key_nbytes),
+        ) else {
+            return 0;
+        };
+        (&mut *store).erase(
+            key_dtype_tag,
+            ks,
+            kb,
+            if has_occurrence {
+                Some(occurrence)
+            } else {
+                None
+            },
+        )
+    })
 }
 
 /// Write FIFO-ordered active `entry_id`s into `out_ids` (capacity `cap`). Returns total active count.
@@ -1410,19 +1685,24 @@ pub unsafe extern "C" fn shrf_episodic_fifo_ids(
     out_ids: *mut usize,
     cap: usize,
 ) -> usize {
-    if store.is_null() || !store.is_aligned() {
-        return 0;
-    }
-    let ids = (&*store).fifo_entry_ids();
-    if !out_ids.is_null() && out_ids.is_aligned() && cap > 0 {
-        let n = ids.len().min(cap);
-        slice::from_raw_parts_mut(out_ids, n).copy_from_slice(&ids[..n]);
-    }
-    ids.len()
+    ffi_guard!(0, {
+        if !valid_ptr(store) {
+            return 0;
+        }
+        let ids = (&*store).fifo_entry_ids();
+        if cap > 0 && valid_span(out_ids, cap) && disjoint_slices(out_ids, cap, store, 1) {
+            let n = ids.len().min(cap);
+            if let Some(dst) = slice_from_raw_mut(out_ids, n) {
+                dst.copy_from_slice(&ids[..n]);
+            }
+        }
+        ids.len()
+    })
 }
 
 /// Inspect an active entry's key, insertion order, occurrence_count, and revision count.
-/// Returns `1` on success, `-2` if buffer too small (writing required sizes), `0` if invalid entry.
+/// Returns `1` on success, `-2` if buffer too small (writing required sizes), `0` if invalid entry,
+/// `-1` on invalid pointers/alignment.
 ///
 /// # Safety
 /// All non-null output pointers must be aligned.
@@ -1442,39 +1722,46 @@ pub unsafe extern "C" fn shrf_episodic_get_entry_info(
     out_occ_count: *mut u64,
     out_rev_count: *mut usize,
 ) -> i32 {
-    if store.is_null()
-        || !store.is_aligned()
-        || out_key_dtype.is_null()
-        || out_key_ndim.is_null()
-        || out_key_nbytes.is_null()
-        || out_insertion.is_null()
-        || out_occ_count.is_null()
-        || out_rev_count.is_null()
-    {
-        return -1;
-    }
-    let s = &*store;
-    let Some(Some(entry)) = s.entries.get(entry_id) else {
-        return 0;
-    };
-    *out_key_dtype = entry.key.dtype_tag;
-    *out_key_ndim = entry.key.shape.len();
-    *out_key_nbytes = entry.key.bytes.len();
-    *out_insertion = entry.insertion;
-    *out_occ_count = entry.occurrence_count;
-    *out_rev_count = entry.revisions.len();
-    if entry.key.shape.len() > key_shape_cap || entry.key.bytes.len() > key_bytes_cap {
-        return -2;
-    }
-    if !entry.key.shape.is_empty() {
-        slice::from_raw_parts_mut(out_key_shape, entry.key.shape.len())
-            .copy_from_slice(&entry.key.shape);
-    }
-    if !entry.key.bytes.is_empty() {
-        slice::from_raw_parts_mut(out_key_bytes, entry.key.bytes.len())
-            .copy_from_slice(&entry.key.bytes);
-    }
-    1
+    ffi_guard!(-1, {
+        if !valid_ptr(store)
+            || !valid_ptr(out_key_dtype)
+            || !valid_ptr(out_key_ndim)
+            || !valid_ptr(out_key_nbytes)
+            || !valid_ptr(out_insertion)
+            || !valid_ptr(out_occ_count)
+            || !valid_ptr(out_rev_count)
+            || (key_shape_cap > 0 && !valid_span(out_key_shape, key_shape_cap))
+            || (key_bytes_cap > 0 && !valid_span(out_key_bytes, key_bytes_cap))
+        {
+            return -1;
+        }
+        let s = &*store;
+        let Some(Some(entry)) = s.entries.get(entry_id) else {
+            return 0;
+        };
+        *out_key_dtype = entry.key.dtype_tag;
+        *out_key_ndim = entry.key.shape.len();
+        *out_key_nbytes = entry.key.bytes.len();
+        *out_insertion = entry.insertion;
+        *out_occ_count = entry.occurrence_count;
+        *out_rev_count = entry.revisions.len();
+        if entry.key.shape.len() > key_shape_cap || entry.key.bytes.len() > key_bytes_cap {
+            return -2;
+        }
+        if !entry.key.shape.is_empty() {
+            let Some(dst) = slice_from_raw_mut(out_key_shape, entry.key.shape.len()) else {
+                return -1;
+            };
+            dst.copy_from_slice(&entry.key.shape);
+        }
+        if !entry.key.bytes.is_empty() {
+            let Some(dst) = slice_from_raw_mut(out_key_bytes, entry.key.bytes.len()) else {
+                return -1;
+            };
+            dst.copy_from_slice(&entry.key.bytes);
+        }
+        1
+    })
 }
 
 /// Inspect revision `rev_idx` (or latest when `rev_idx == usize::MAX`) of active `entry_id`.
@@ -1496,56 +1783,57 @@ pub unsafe extern "C" fn shrf_episodic_get_entry_rev(
     out_val_nbytes: *mut usize,
     out_meta: *mut EpisodicRevisionMeta,
 ) -> i32 {
-    if store.is_null()
-        || !store.is_aligned()
-        || out_val_dtype.is_null()
-        || out_val_ndim.is_null()
-        || out_val_nbytes.is_null()
-        || out_meta.is_null()
-    {
-        return -1;
-    }
-    let s = &*store;
-    let Some(Some(entry)) = s.entries.get(entry_id) else {
-        return 0;
-    };
-    let rev = if rev_idx == usize::MAX {
-        entry.revisions.last()
-    } else {
-        entry.revisions.get(rev_idx)
-    };
-    let Some(rev) = rev else {
-        return 0;
-    };
-    *out_val_dtype = rev.val_dtype_tag;
-    *out_val_ndim = rev.val_shape.len();
-    *out_val_nbytes = rev.val_bytes.len();
-    *out_meta = EpisodicRevisionMeta {
-        timestamp: rev.timestamp,
-        version: rev.version,
-        occurrence: rev.occurrence,
-        sequence: rev.sequence,
-        insertion: entry.insertion,
-        entry_id,
-    };
-    if rev.val_shape.len() > val_shape_cap || rev.val_bytes.len() > val_bytes_cap {
-        return -2;
-    }
-    if !rev.val_shape.is_empty() {
-        if out_val_shape.is_null() || !out_val_shape.is_aligned() {
+    ffi_guard!(-1, {
+        if !valid_ptr(store)
+            || !valid_ptr(out_val_dtype)
+            || !valid_ptr(out_val_ndim)
+            || !valid_ptr(out_val_nbytes)
+            || !valid_ptr(out_meta)
+            || (val_shape_cap > 0 && !valid_span(out_val_shape, val_shape_cap))
+            || (val_bytes_cap > 0 && !valid_span(out_val_bytes, val_bytes_cap))
+        {
             return -1;
         }
-        slice::from_raw_parts_mut(out_val_shape, rev.val_shape.len())
-            .copy_from_slice(&rev.val_shape);
-    }
-    if !rev.val_bytes.is_empty() {
-        if out_val_bytes.is_null() {
-            return -1;
+        let s = &*store;
+        let Some(Some(entry)) = s.entries.get(entry_id) else {
+            return 0;
+        };
+        let rev = if rev_idx == usize::MAX {
+            entry.revisions.last()
+        } else {
+            entry.revisions.get(rev_idx)
+        };
+        let Some(rev) = rev else {
+            return 0;
+        };
+        *out_val_dtype = rev.val_dtype_tag;
+        *out_val_ndim = rev.val_shape.len();
+        *out_val_nbytes = rev.val_bytes.len();
+        *out_meta = EpisodicRevisionMeta {
+            timestamp: rev.timestamp,
+            version: rev.version,
+            occurrence: rev.occurrence,
+            sequence: rev.sequence,
+            insertion: entry.insertion,
+            entry_id,
+        };
+        if rev.val_shape.len() > val_shape_cap || rev.val_bytes.len() > val_bytes_cap {
+            return -2;
         }
-        slice::from_raw_parts_mut(out_val_bytes, rev.val_bytes.len())
-            .copy_from_slice(&rev.val_bytes);
-    }
-    1
+        if !rev.val_shape.is_empty() {
+            let Some(dst) = slice_from_raw_mut(out_val_shape, rev.val_shape.len()) else {
+                return -1;
+            };
+            dst.copy_from_slice(&rev.val_shape);
+        }
+        if !rev.val_bytes.is_empty() {
+            let Some(dst) = slice_from_raw_mut(out_val_bytes, rev.val_bytes.len()) else {
+                return -1;
+            };
+            dst.copy_from_slice(&rev.val_bytes);
+        }
+        1
+    })
 }
 
 /// Read the key of the most recently evicted fact (from the last `shrf_episodic_write`).
@@ -1564,38 +1852,39 @@ pub unsafe extern "C" fn shrf_episodic_last_evicted_key(
     key_bytes_cap: usize,
     out_key_nbytes: *mut usize,
 ) -> i32 {
-    if store.is_null()
-        || !store.is_aligned()
-        || out_key_dtype.is_null()
-        || out_key_ndim.is_null()
-        || !out_key_ndim.is_aligned()
-        || out_key_nbytes.is_null()
-        || !out_key_nbytes.is_aligned()
-    {
-        return -1;
-    }
-    let Some(ev) = (&*store).last_evicted.as_ref() else {
-        return 0;
-    };
-    *out_key_dtype = ev.key.dtype_tag;
-    *out_key_ndim = ev.key.shape.len();
-    *out_key_nbytes = ev.key.bytes.len();
-    if ev.key.shape.len() > key_shape_cap || ev.key.bytes.len() > key_bytes_cap {
-        return -2;
-    }
-    if !ev.key.shape.is_empty() {
-        if out_key_shape.is_null() || !out_key_shape.is_aligned() {
+    ffi_guard!(-1, {
+        if !valid_ptr(store)
+            || !valid_ptr(out_key_dtype)
+            || !valid_ptr(out_key_ndim)
+            || !valid_ptr(out_key_nbytes)
+            || (key_shape_cap > 0 && !valid_span(out_key_shape, key_shape_cap))
+            || (key_bytes_cap > 0 && !valid_span(out_key_bytes, key_bytes_cap))
+        {
             return -1;
         }
-        slice::from_raw_parts_mut(out_key_shape, ev.key.shape.len()).copy_from_slice(&ev.key.shape);
-    }
-    if !ev.key.bytes.is_empty() {
-        if out_key_bytes.is_null() {
-            return -1;
+        let Some(ev) = (&*store).last_evicted.as_ref() else {
+            return 0;
+        };
+        *out_key_dtype = ev.key.dtype_tag;
+        *out_key_ndim = ev.key.shape.len();
+        *out_key_nbytes = ev.key.bytes.len();
+        if ev.key.shape.len() > key_shape_cap || ev.key.bytes.len() > key_bytes_cap {
+            return -2;
         }
-        slice::from_raw_parts_mut(out_key_bytes, ev.key.bytes.len()).copy_from_slice(&ev.key.bytes);
-    }
-    1
+        if !ev.key.shape.is_empty() {
+            let Some(dst) = slice_from_raw_mut(out_key_shape, ev.key.shape.len()) else {
+                return -1;
+            };
+            dst.copy_from_slice(&ev.key.shape);
+        }
+        if !ev.key.bytes.is_empty() {
+            let Some(dst) = slice_from_raw_mut(out_key_bytes, ev.key.bytes.len()) else {
+                return -1;
+            };
+            dst.copy_from_slice(&ev.key.bytes);
+        }
+        1
+    })
 }
 
 /// Read revision `rev_idx` from the last evicted (`source == 0`), pruned (`source == 1`), or erased (`source == 2`) buffer.
@@ -1617,67 +1906,65 @@ pub unsafe extern "C" fn shrf_episodic_last_removed_rev(
     out_val_nbytes: *mut usize,
     out_meta: *mut EpisodicRevisionMeta,
 ) -> i32 {
-    if store.is_null()
-        || !store.is_aligned()
-        || out_val_dtype.is_null()
-        || out_val_ndim.is_null()
-        || !out_val_ndim.is_aligned()
-        || out_val_nbytes.is_null()
-        || !out_val_nbytes.is_aligned()
-        || out_meta.is_null()
-        || !out_meta.is_aligned()
-    {
-        return -1;
-    }
-    let s = &*store;
-    let (ins, rev_opt) = match source {
-        0 => match s.last_evicted.as_ref() {
-            Some(ev) => (ev.insertion, ev.revisions.get(rev_idx)),
-            None => return 0,
-        },
-        1 => (
-            0,
-            if rev_idx == 0 {
-                s.last_pruned.as_ref()
-            } else {
-                None
+    ffi_guard!(-1, {
+        if !valid_ptr(store)
+            || !valid_ptr(out_val_dtype)
+            || !valid_ptr(out_val_ndim)
+            || !valid_ptr(out_val_nbytes)
+            || !valid_ptr(out_meta)
+            || (val_shape_cap > 0 && !valid_span(out_val_shape, val_shape_cap))
+            || (val_bytes_cap > 0 && !valid_span(out_val_bytes, val_bytes_cap))
+        {
+            return -1;
+        }
+        let s = &*store;
+        let (ins, rev_opt) = match source {
+            0 => match s.last_evicted.as_ref() {
+                Some(ev) => (ev.insertion, ev.revisions.get(rev_idx)),
+                None => return 0,
             },
-        ),
-        2 => (0, s.last_erased.get(rev_idx)),
-        _ => return -1,
-    };
-    let Some(rev) = rev_opt else {
-        return 0;
-    };
-    *out_val_dtype = rev.val_dtype_tag;
-    *out_val_ndim = rev.val_shape.len();
-    *out_val_nbytes = rev.val_bytes.len();
-    *out_meta = EpisodicRevisionMeta {
-        timestamp: rev.timestamp,
-        version: rev.version,
-        occurrence: rev.occurrence,
-        sequence: rev.sequence,
-        insertion: ins,
-        entry_id: 0,
-    };
-    if rev.val_shape.len() > val_shape_cap || rev.val_bytes.len() > val_bytes_cap {
-        return -2;
-    }
-    if !rev.val_shape.is_empty() {
-        if out_val_shape.is_null() || !out_val_shape.is_aligned() {
-            return -1;
+            1 => (
+                0,
+                if rev_idx == 0 {
+                    s.last_pruned.as_ref()
+                } else {
+                    None
+                },
+            ),
+            2 => (0, s.last_erased.get(rev_idx)),
+            _ => return -1,
+        };
+        let Some(rev) = rev_opt else {
+            return 0;
+        };
+        *out_val_dtype = rev.val_dtype_tag;
+        *out_val_ndim = rev.val_shape.len();
+        *out_val_nbytes = rev.val_bytes.len();
+        *out_meta = EpisodicRevisionMeta {
+            timestamp: rev.timestamp,
+            version: rev.version,
+            occurrence: rev.occurrence,
+            sequence: rev.sequence,
+            insertion: ins,
+            entry_id: 0,
+        };
+        if rev.val_shape.len() > val_shape_cap || rev.val_bytes.len() > val_bytes_cap {
+            return -2;
         }
-        slice::from_raw_parts_mut(out_val_shape, rev.val_shape.len())
-            .copy_from_slice(&rev.val_shape);
-    }
-    if !rev.val_bytes.is_empty() {
-        if out_val_bytes.is_null() {
-            return -1;
+        if !rev.val_shape.is_empty() {
+            let Some(dst) = slice_from_raw_mut(out_val_shape, rev.val_shape.len()) else {
+                return -1;
+            };
+            dst.copy_from_slice(&rev.val_shape);
         }
-        slice::from_raw_parts_mut(out_val_bytes, rev.val_bytes.len())
-            .copy_from_slice(&rev.val_bytes);
-    }
-    1
+        if !rev.val_bytes.is_empty() {
+            let Some(dst) = slice_from_raw_mut(out_val_bytes, rev.val_bytes.len()) else {
+                return -1;
+            };
+            dst.copy_from_slice(&rev.val_bytes);
+        }
+        1
+    })
 }
 
 /// Restore a single fact with its initial revision (additional revisions appended via `shrf_episodic_restore_rev`).
@@ -1706,58 +1993,47 @@ pub unsafe extern "C" fn shrf_episodic_restore_fact_begin(
     occurrence: u64,
     sequence: u64,
 ) -> usize {
-    if store.is_null()
-        || !store.is_aligned()
-        || (key_ndim > 0 && (key_shape.is_null() || !key_shape.is_aligned()))
-        || (key_nbytes > 0 && key_bytes.is_null())
-        || (val_ndim > 0 && (val_shape.is_null() || !val_shape.is_aligned()))
-        || (val_nbytes > 0 && val_bytes.is_null())
-    {
-        return usize::MAX;
-    }
-    let ks = if key_ndim > 0 {
-        slice::from_raw_parts(key_shape, key_ndim).to_vec()
-    } else {
-        Vec::new()
-    };
-    let kb = if key_nbytes > 0 {
-        slice::from_raw_parts(key_bytes, key_nbytes).to_vec()
-    } else {
-        Vec::new()
-    };
-    let vs = if val_ndim > 0 {
-        slice::from_raw_parts(val_shape, val_ndim).to_vec()
-    } else {
-        Vec::new()
-    };
-    let vb = if val_nbytes > 0 {
-        slice::from_raw_parts(val_bytes, val_nbytes).to_vec()
-    } else {
-        Vec::new()
-    };
-    let s = &mut *store;
-    let rev = Revision {
-        val_dtype_tag,
-        val_shape: vs,
-        val_bytes: vb,
-        timestamp,
-        version,
-        occurrence,
-        sequence,
-    };
-    if !s.restore_fact(
-        ExactKey {
-            dtype_tag: key_dtype_tag,
-            shape: ks,
-            bytes: kb,
-        },
-        insertion,
-        occurrence_count,
-        vec![rev],
-    ) {
-        return usize::MAX;
-    }
-    s.tail.unwrap_or(usize::MAX)
+    ffi_guard!(usize::MAX, {
+        if !valid_ptr(store)
+            || !valid_span(key_shape, key_ndim)
+            || !valid_span(key_bytes, key_nbytes)
+            || !valid_span(val_shape, val_ndim)
+            || !valid_span(val_bytes, val_nbytes)
+        {
+            return usize::MAX;
+        }
+        let (Some(ks), Some(kb), Some(vs), Some(vb)) = (
+            slice_from_raw(key_shape, key_ndim),
+            slice_from_raw(key_bytes, key_nbytes),
+            slice_from_raw(val_shape, val_ndim),
+            slice_from_raw(val_bytes, val_nbytes),
+        ) else {
+            return usize::MAX;
+        };
+        let s = &mut *store;
+        let rev = Revision {
+            val_dtype_tag,
+            val_shape: vs.to_vec(),
+            val_bytes: vb.to_vec(),
+            timestamp,
+            version,
+            occurrence,
+            sequence,
+        };
+        if !s.restore_fact(
+            ExactKey {
+                dtype_tag: key_dtype_tag,
+                shape: ks.to_vec(),
+                bytes: kb.to_vec(),
+            },
+            insertion,
+            occurrence_count,
+            vec![rev],
+        ) {
+            return usize::MAX;
+        }
+        s.tail.unwrap_or(usize::MAX)
+    })
 }
 
 /// Append a subsequent revision to an entry created by `shrf_episodic_restore_fact_begin`.
@@ -1779,43 +2055,40 @@ pub unsafe extern "C" fn shrf_episodic_restore_fact_rev(
     occurrence: u64,
     sequence: u64,
 ) -> bool {
-    if store.is_null()
-        || !store.is_aligned()
-        || (val_ndim > 0 && (val_shape.is_null() || !val_shape.is_aligned()))
-        || (val_nbytes > 0 && val_bytes.is_null())
-    {
-        return false;
-    }
-    let s = &mut *store;
-    let Some(Some(entry)) = s.entries.get_mut(entry_id) else {
-        return false;
-    };
-    if let Some(max_revs) = s.revisions_per_key {
-        if entry.revisions.len() >= max_revs {
+    ffi_guard!(false, {
+        if !valid_ptr(store)
+            || !valid_span(val_shape, val_ndim)
+            || !valid_span(val_bytes, val_nbytes)
+        {
             return false;
         }
-    }
-    let vs = if val_ndim > 0 {
-        slice::from_raw_parts(val_shape, val_ndim).to_vec()
-    } else {
-        Vec::new()
-    };
-    let vb = if val_nbytes > 0 {
-        slice::from_raw_parts(val_bytes, val_nbytes).to_vec()
-    } else {
-        Vec::new()
-    };
-    entry.revisions.push(Revision {
-        val_dtype_tag,
-        val_shape: vs,
-        val_bytes: vb,
-        timestamp,
-        version,
-        occurrence,
-        sequence,
-    });
-    s.revision_count += 1;
-    true
+        let s = &mut *store;
+        let Some(Some(entry)) = s.entries.get_mut(entry_id) else {
+            return false;
+        };
+        if let Some(max_revs) = s.revisions_per_key {
+            if entry.revisions.len() >= max_revs {
+                return false;
+            }
+        }
+        let (Some(vs), Some(vb)) = (
+            slice_from_raw(val_shape, val_ndim),
+            slice_from_raw(val_bytes, val_nbytes),
+        ) else {
+            return false;
+        };
+        entry.revisions.push(Revision {
+            val_dtype_tag,
+            val_shape: vs.to_vec(),
+            val_bytes: vb.to_vec(),
+            timestamp,
+            version,
+            occurrence,
+            sequence,
+        });
+        s.revision_count += 1;
+        true
+    })
 }
 
 /// Set `next_sequence` after restoring facts from a snapshot.
@@ -1827,9 +2100,11 @@ pub unsafe extern "C" fn shrf_episodic_set_next_sequence(
     store: *mut EpisodicStore,
     next_sequence: u64,
 ) {
-    if !store.is_null() && store.is_aligned() {
-        (&mut *store).set_next_sequence(next_sequence);
-    }
+    ffi_guard!((), {
+        if valid_ptr(store) {
+            (&mut *store).set_next_sequence(next_sequence);
+        }
+    })
 }
 
 #[cfg(test)]

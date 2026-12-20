@@ -3,6 +3,7 @@
 //! and Native ByteLevel BPE Tokenizer.
 pub mod engine;
 pub mod episodic;
+pub(crate) mod ffi;
 pub mod json;
 pub mod loader;
 pub mod omega;
@@ -858,19 +859,21 @@ fn update(target: &mut [f64], row: &[f64], decay: f64, weight: f64) {
 /// On success, the returned pointer must be released exactly once by `shrf_free`.
 #[no_mangle]
 pub extern "C" fn shrf_new(c: Config) -> *mut State {
-    let Some(state) = State::new(c) else {
-        return std::ptr::null_mut();
-    };
-    // Stable Rust has no fallible Box constructor. Allocate the final State
-    // explicitly so every constructor allocation can report failure as null.
-    let memory = unsafe { alloc(AllocationLayout::new::<State>()).cast::<State>() };
-    if memory.is_null() {
-        return std::ptr::null_mut();
-    }
-    unsafe {
-        memory.write(state);
-    }
-    memory
+    ffi::ffi_guard!(std::ptr::null_mut(), {
+        let Some(state) = State::new(c) else {
+            return std::ptr::null_mut();
+        };
+        // Stable Rust has no fallible Box constructor. Allocate the final State
+        // explicitly so every constructor allocation can report failure as null.
+        let memory = unsafe { alloc(AllocationLayout::new::<State>()).cast::<State>() };
+        if memory.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe {
+            memory.write(state);
+        }
+        memory
+    })
 }
 
 type ByteRange = (usize, usize);
@@ -906,34 +909,36 @@ pub unsafe extern "C" fn shrf_set_weights(
     weights: *const f64,
     len: usize,
 ) -> bool {
-    if state.is_null() || !state.is_aligned() || weights.is_null() || !weights.is_aligned() {
-        return false;
-    }
-    let Some(source_range) = buffer_range(weights, len) else {
-        return false;
-    };
-    let Some(state_range) = buffer_range(state, 1) else {
-        return false;
-    };
-    if overlaps(source_range, state_range) {
-        return false;
-    }
-    let s = &mut *state;
-    if len != s.weights.len() || s.count != 0 {
-        return false;
-    }
-    let Some(destination_range) = buffer_range(s.weights.as_ptr(), len) else {
-        return false;
-    };
-    if overlaps(source_range, destination_range) {
-        return false;
-    }
-    let weights = slice::from_raw_parts(weights, len);
-    if !weights.iter().all(|w| w.abs() <= 1e100) {
-        return false;
-    }
-    s.weights.copy_from_slice(weights);
-    true
+    ffi::ffi_guard!(false, {
+        if state.is_null() || !state.is_aligned() || weights.is_null() || !weights.is_aligned() {
+            return false;
+        }
+        let Some(source_range) = buffer_range(weights, len) else {
+            return false;
+        };
+        let Some(state_range) = buffer_range(state, 1) else {
+            return false;
+        };
+        if overlaps(source_range, state_range) {
+            return false;
+        }
+        let s = &mut *state;
+        if len != s.weights.len() || s.count != 0 {
+            return false;
+        }
+        let Some(destination_range) = buffer_range(s.weights.as_ptr(), len) else {
+            return false;
+        };
+        if overlaps(source_range, destination_range) {
+            return false;
+        }
+        let weights = slice::from_raw_parts(weights, len);
+        if !weights.iter().all(|w| w.abs() <= 1e100) {
+            return false;
+        }
+        s.weights.copy_from_slice(weights);
+        true
+    })
 }
 
 /// # Safety
@@ -949,28 +954,30 @@ pub unsafe extern "C" fn shrf_step(
     out: *mut f64,
     weight: f64,
 ) -> bool {
-    if state.is_null()
-        || !state.is_aligned()
-        || x.is_null()
-        || out.is_null()
-        || !x.is_aligned()
-        || !out.is_aligned()
-    {
-        return false;
-    }
-    let d = (*state).c.d;
-    if !separate_objects(x, d, out, d)
-        || !separate_objects(x, d, state, 1)
-        || !separate_objects(out, d, state, 1)
-    {
-        return false;
-    }
-    let s = &mut *state;
-    s.step(
-        slice::from_raw_parts(x, d),
-        slice::from_raw_parts_mut(out, d),
-        weight,
-    )
+    ffi::ffi_guard!(false, {
+        if state.is_null()
+            || !state.is_aligned()
+            || x.is_null()
+            || out.is_null()
+            || !x.is_aligned()
+            || !out.is_aligned()
+        {
+            return false;
+        }
+        let d = (*state).c.d;
+        if !separate_objects(x, d, out, d)
+            || !separate_objects(x, d, state, 1)
+            || !separate_objects(out, d, state, 1)
+        {
+            return false;
+        }
+        let s = &mut *state;
+        s.step(
+            slice::from_raw_parts(x, d),
+            slice::from_raw_parts_mut(out, d),
+            weight,
+        )
+    })
 }
 
 /// # Safety
@@ -988,57 +995,59 @@ pub unsafe extern "C" fn shrf_decode(
     len: usize,
     weight: *const f64,
 ) -> usize {
-    if len == 0
-        || state.is_null()
-        || !state.is_aligned()
-        || x.is_null()
-        || out.is_null()
-        || !x.is_aligned()
-        || !out.is_aligned()
-        || (!weight.is_null() && !weight.is_aligned())
-    {
-        return 0;
-    }
-    let d = (*state).c.d;
-    let Some(items) = len.checked_mul(d) else {
-        return 0;
-    };
-    if !separate_objects(x, items, out, items)
-        || !separate_objects(x, items, state, 1)
-        || !separate_objects(out, items, state, 1)
-    {
-        return 0;
-    }
-    if !weight.is_null()
-        && (buffer_range(weight, len).is_none()
-            || !separate_objects(weight, len, out, items)
-            || !separate_objects(weight, len, state, 1))
-    {
-        return 0;
-    }
-    let s = &mut *state;
-    let input = slice::from_raw_parts(x, items);
-    let output = slice::from_raw_parts_mut(out, items);
-    let weights = if weight.is_null() {
-        None
-    } else {
-        Some(slice::from_raw_parts(weight, len))
-    };
-    if !input.iter().all(|x| x.is_finite())
-        || weights.is_some_and(|w| !w.iter().all(|x| (0. ..=1.).contains(x)))
-    {
-        return 0;
-    }
-    for (i, (row, dst)) in input
-        .chunks_exact(d)
-        .zip(output.chunks_exact_mut(d))
-        .enumerate()
-    {
-        if !s.step(row, dst, weights.map_or(1.0, |w| w[i])) {
-            return i;
+    ffi::ffi_guard!(0, {
+        if len == 0
+            || state.is_null()
+            || !state.is_aligned()
+            || x.is_null()
+            || out.is_null()
+            || !x.is_aligned()
+            || !out.is_aligned()
+            || (!weight.is_null() && !weight.is_aligned())
+        {
+            return 0;
         }
-    }
-    len
+        let d = (*state).c.d;
+        let Some(items) = len.checked_mul(d) else {
+            return 0;
+        };
+        if !separate_objects(x, items, out, items)
+            || !separate_objects(x, items, state, 1)
+            || !separate_objects(out, items, state, 1)
+        {
+            return 0;
+        }
+        if !weight.is_null()
+            && (buffer_range(weight, len).is_none()
+                || !separate_objects(weight, len, out, items)
+                || !separate_objects(weight, len, state, 1))
+        {
+            return 0;
+        }
+        let s = &mut *state;
+        let input = slice::from_raw_parts(x, items);
+        let output = slice::from_raw_parts_mut(out, items);
+        let weights = if weight.is_null() {
+            None
+        } else {
+            Some(slice::from_raw_parts(weight, len))
+        };
+        if !input.iter().all(|x| x.is_finite())
+            || weights.is_some_and(|w| !w.iter().all(|x| (0. ..=1.).contains(x)))
+        {
+            return 0;
+        }
+        for (i, (row, dst)) in input
+            .chunks_exact(d)
+            .zip(output.chunks_exact_mut(d))
+            .enumerate()
+        {
+            if !s.step(row, dst, weights.map_or(1.0, |w| w[i])) {
+                return i;
+            }
+        }
+        len
+    })
 }
 
 /// # Safety
@@ -1046,20 +1055,22 @@ pub unsafe extern "C" fn shrf_decode(
 /// this call with no concurrent access or aliases into it or its allocations.
 #[no_mangle]
 pub unsafe extern "C" fn shrf_reset(state: *mut State) {
-    if state.is_null() || !state.is_aligned() {
-        return;
-    }
-    let s = &mut *state;
-    s.heap.fill(0.0);
-    s.sketch.fill(0.0);
-    s.previous.fill(0.0);
-    s.key_origin.fill(0.0);
-    s.value_origin.fill(0.0);
-    s.feature_origin.fill(0.0);
-    s.origin_set = false;
-    s.key_history.fill(0.0);
-    s.times.fill(0);
-    s.count = 0;
+    ffi::ffi_guard!((), {
+        if state.is_null() || !state.is_aligned() {
+            return;
+        }
+        let s = &mut *state;
+        s.heap.fill(0.0);
+        s.sketch.fill(0.0);
+        s.previous.fill(0.0);
+        s.key_origin.fill(0.0);
+        s.value_origin.fill(0.0);
+        s.feature_origin.fill(0.0);
+        s.origin_set = false;
+        s.key_history.fill(0.0);
+        s.times.fill(0);
+        s.count = 0;
+    })
 }
 
 /// # Safety
@@ -1068,10 +1079,12 @@ pub unsafe extern "C" fn shrf_reset(state: *mut State) {
 /// again after this call. No aliases into the State or its allocations may survive.
 #[no_mangle]
 pub unsafe extern "C" fn shrf_free(state: *mut State) {
-    if !state.is_null() && state.is_aligned() {
-        state.drop_in_place();
-        dealloc(state.cast::<u8>(), AllocationLayout::new::<State>());
-    }
+    ffi::ffi_guard!((), {
+        if !state.is_null() && state.is_aligned() {
+            state.drop_in_place();
+            dealloc(state.cast::<u8>(), AllocationLayout::new::<State>());
+        }
+    })
 }
 
 #[cfg(test)]

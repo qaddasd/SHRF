@@ -5,18 +5,14 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from shrf._stream import fast_mode, is_fast_mode, stream_transaction
-from shrf.attention import AttentionConfig, AttentionLayer, LocalConfig, LocalLayer, RotaryEmbedding
-from shrf.cache import RecurrentCache
-from shrf.decoder import EpisodicBridge, SHRFDecoder, chunked_cross_entropy, chunked_kl_divergence
+from shrf._stream import fast_mode, is_fast_mode
+from shrf.attention import AttentionConfig, RotaryEmbedding
+from shrf.decoder import SHRFDecoder, chunked_cross_entropy, chunked_kl_divergence
 from shrf.delta import SHRFDeltaConfig, SHRFDeltaLayer, delta_scan
-from shrf.episodic import EpisodicTier
 from shrf.hf import SHRFForCausalLM, SHRFUniversalConfig
 from shrf.integration import SwiGLUMoE
-from shrf.layer import SHRFConfig, SHRFLayer
 from shrf.sketch import ResidualSketch
 from shrf.stats import StatLayout, contribution, fit, shrinkage_lambda
-
 
 # ---------- 1. FP64 torch.autograd.gradcheck on core operators ----------
 
@@ -236,6 +232,7 @@ def test_boundary_empty_b0_t0_and_moe_aux_free_shared_streaming_parity():
     x = torch.randn(2, 6, 16)
     moe.train()
     y_tr = moe(x)
+    assert y_tr.shape == x.shape and torch.isfinite(y_tr).all()
     assert float(moe.last_aux) == 0.0
     assert float(moe.router_bias.abs().max()) > 0.0  # updated dynamically without grad!
     moe.eval()
@@ -331,6 +328,21 @@ def test_cuda_amp_fp16_and_bf16_all_param_grads_finite_and_nonzero(amp_dtype):
     rm = torch.zeros((2, 32), dtype=torch.bool, device="cuda")
     rm[:, 16] = True
 
+    # Compute exact FP32 reference loss and parameter gradients with matching RNG seed.
+    torch.manual_seed(3010)
+    model.zero_grad(set_to_none=True)
+    with fast_mode(True):
+        out_ref = model(ids, labels=ids, reset_mask=rm, checkpoint_blocks=True)
+        loss_ref = out_ref.loss + out_ref.aux_loss
+    loss_ref.backward()
+    ref_loss_val = float(loss_ref.detach())
+    ref_grads = {
+        name: p.grad.detach().clone()
+        for name, p in model.named_parameters()
+        if p.requires_grad and p.grad is not None
+    }
+
+    torch.manual_seed(3010)
     model.zero_grad(set_to_none=True)
     with fast_mode(True), torch.amp.autocast("cuda", dtype=amp_dtype):
         out = model(ids, labels=ids, reset_mask=rm, checkpoint_blocks=True)
@@ -338,14 +350,37 @@ def test_cuda_amp_fp16_and_bf16_all_param_grads_finite_and_nonzero(amp_dtype):
     loss.backward()
 
     assert torch.isfinite(loss)
+    assert abs(float(loss.detach()) - ref_loss_val) < 5e-2, (
+        f"AMP {amp_dtype} loss diverged from FP32: {float(loss):.5f} vs {ref_loss_val:.5f}"
+    )
     checked = 0
+    nonzero = 0
+    must_be_nonzero_suffixes = (
+        "embed.weight",
+        "final.weight",
+        "ponder_halt.weight",
+        "mem.W_o.weight",
+        "mem.o_proj.weight",
+    )
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
         assert p.grad is not None, f"Missing grad for {name} under {amp_dtype}"
         assert torch.isfinite(p.grad).all(), f"Non-finite grad for {name} under {amp_dtype}"
+        gmax = float(p.grad.abs().max())
+        if gmax > 0.0:
+            nonzero += 1
+        if name.endswith(must_be_nonzero_suffixes):
+            assert gmax > 0.0, f"Exact-zero grad for core param {name} under {amp_dtype}"
+            ref_g = ref_grads[name].float().flatten()
+            amp_g = p.grad.float().flatten()
+            if float(ref_g.norm()) > 1e-6:
+                cos = float(F.cosine_similarity(amp_g, ref_g, dim=0))
+                min_cos = 0.95 if amp_dtype == torch.bfloat16 else 0.98
+                assert cos > min_cos, f"AMP {amp_dtype} grad drift for {name}: cos={cos:.4f}"
         checked += 1
     assert checked > 20
+    assert nonzero >= int(0.8 * checked), f"Too many zero grads under {amp_dtype}: {nonzero}/{checked}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")

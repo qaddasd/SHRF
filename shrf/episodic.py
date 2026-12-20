@@ -377,8 +377,11 @@ class EpisodicTier:
             candidate = fact.key.to(torch.float64)
             if cosine:
                 unit_candidate = _unit_vector(candidate)
-                distance = (1. if unit_query is None or unit_candidate is None else
-                            float((1 - torch.dot(unit_query, unit_candidate)).clamp(0, 2)))
+                distance = (
+                    1.0
+                    if unit_query is None or unit_candidate is None
+                    else float((0.5 * (unit_candidate - unit_query).square().sum()).clamp(0.0, 2.0))
+                )
             else:
                 diff, scale = _scaled_vector(query - candidate)
                 distance = float(torch.linalg.vector_norm(diff)) * scale if math.isfinite(scale) else scale
@@ -444,24 +447,61 @@ class EpisodicTier:
 
         native_dists = native_episodic_distances(bank, query, cosine=cosine)
         if native_dists is not None:
-            dists = native_dists.tolist()
+            d_tensor = native_dists
+        elif cosine:
+            qn = torch.linalg.vector_norm(query)
+            bn = torch.linalg.vector_norm(bank, dim=-1)
+            q_u = query / qn.clamp_min(1e-30)
+            b_u = bank / bn.clamp_min(1e-30).unsqueeze(-1)
+            zero_mask = (qn == 0) | (bn == 0)
+            d_tensor = torch.where(
+                zero_mask,
+                torch.ones_like(bn),
+                (0.5 * (b_u - q_u.unsqueeze(0)).square().sum(dim=-1)).clamp(0.0, 2.0),
+            )
         else:
-            if cosine:
-                qn = torch.linalg.vector_norm(query)
-                bn = torch.linalg.vector_norm(bank, dim=-1)
-                q_u = query / qn.clamp_min(1e-30)
-                b_u = bank / bn.clamp_min(1e-30).unsqueeze(-1)
-                sim = b_u @ q_u
-                zero_mask = (qn == 0) | (bn == 0)
-                d_tensor = torch.where(zero_mask, torch.ones_like(sim), (1.0 - sim).clamp(0.0, 2.0))
+            d_tensor = torch.linalg.vector_norm(bank - query.unsqueeze(0), dim=-1)
+
+        # Re-score candidates near the top_k / tolerance boundary in exact FP64 so
+        # near-parallel cosine distances and tight tolerances never suffer FP32 cancellation.
+        k_lim = min(top_k, len(facts))
+        kth = float(d_tensor.kthvalue(k_lim).values.item())
+        margin_k = 1e-4 * max(1.0, kth)
+        bound = kth + margin_k
+        if tolerance is not None:
+            tol_bound = tolerance + 1e-4 * max(1.0, tolerance)
+            bound = min(bound, tol_bound)
+        cand_indices = (d_tensor <= bound).nonzero(as_tuple=False).flatten()
+        if cand_indices.numel() == 0:
+            return ()
+
+        q64 = query.to(torch.float64)
+        cand_bank64 = bank.index_select(0, cand_indices).to(torch.float64)
+        if cosine:
+            u_q = _unit_vector(q64)
+            if u_q is None:
+                dists64 = [1.0] * cand_indices.numel()
             else:
-                d_tensor = torch.linalg.vector_norm(bank - query.unsqueeze(0), dim=-1)
-            dists = d_tensor.tolist()
-        ranked = [
-            (dist, fact.insertion, fact.revisions[-1])
-            for dist, fact in zip(dists, facts, strict=True)
-            if tolerance is None or dist <= tolerance
-        ]
+                row_scale = cand_bank64.abs().amax(dim=-1, keepdim=True)
+                safe_scale = torch.where(row_scale > 0, row_scale, torch.ones_like(row_scale))
+                scaled_b = cand_bank64 / safe_scale
+                b_norm = torch.linalg.vector_norm(scaled_b, dim=-1, keepdim=True)
+                u_b = scaled_b / torch.where(b_norm > 0, b_norm, torch.ones_like(b_norm))
+                d64 = (0.5 * (u_b - u_q.unsqueeze(0)).square().sum(dim=-1)).clamp(0.0, 2.0)
+                d64 = torch.where(row_scale.squeeze(-1) == 0, torch.ones_like(d64), d64)
+                dists64 = d64.tolist()
+        else:
+            diff64 = q64.unsqueeze(0) - cand_bank64
+            d_scale = diff64.abs().amax(dim=-1, keepdim=True)
+            safe_d = torch.where(d_scale > 0, d_scale, torch.ones_like(d_scale))
+            d64 = torch.linalg.vector_norm(diff64 / safe_d, dim=-1) * d_scale.squeeze(-1)
+            dists64 = d64.tolist()
+
+        ranked = []
+        for idx, dist in zip(cand_indices.tolist(), dists64, strict=True):
+            if tolerance is None or dist <= tolerance:
+                fact = facts[idx]
+                ranked.append((dist, fact.insertion, fact.revisions[-1]))
         ranked.sort(key=lambda row: (row[0], row[1]))
         return tuple(Match(ep._clone(), dist) for dist, _, ep in ranked[:top_k])
 

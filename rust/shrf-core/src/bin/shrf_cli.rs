@@ -168,6 +168,9 @@ fn run_bench(
     steps: usize,
     quant: QuantMode,
 ) -> Result<(), String> {
+    if layers == 0 || d_model == 0 || steps == 0 {
+        return Err("--layers, --d-model, and --steps must all be >= 1".into());
+    }
     let mut eng = build_synthetic_model(preset, layers, d_model, 4096, quant)?;
     let mut logits = vec![0.0f32; 4096];
     for t in 0..8u32 {
@@ -227,14 +230,24 @@ fn run_model_dir(
                 return Err("Prompt encoded to zero tokens".into());
             }
         }
-        let eos_id = loaded.eos_token_id.or(tok.eos_token_id);
+        let eos_ids: Vec<u32> = if !loaded.eos_token_ids.is_empty() {
+            loaded.eos_token_ids.clone()
+        } else if let Some(tok_eos) = tok.eos_token_id {
+            vec![tok_eos]
+        } else {
+            Vec::new()
+        };
         let mut out_ids = Vec::with_capacity(max_new);
         let mut stream_dec = tok.stream_decoder(true);
         let mut stdout = io::stdout();
         let t0 = Instant::now();
-        let ok = loaded
-            .engine
-            .generate_stream(&prompt_ids, max_new, eos_id, temp, top_k, |tid| {
+        let ok = loaded.engine.generate_stream_eos_slice(
+            &prompt_ids,
+            max_new,
+            &eos_ids,
+            temp,
+            top_k,
+            |tid| {
                 out_ids.push(tid);
                 let chunk = stream_dec.push(tid);
                 if !chunk.is_empty() {
@@ -242,7 +255,8 @@ fn run_model_dir(
                     let _ = stdout.flush();
                 }
                 true
-            });
+            },
+        );
         if !ok {
             return Err("generation failed".into());
         }
@@ -262,12 +276,23 @@ fn run_model_dir(
         return Ok(());
     }
 
+    if tokens.is_empty() {
+        return Err("--tokens must contain at least one token ID".into());
+    }
     let mut out = Vec::with_capacity(max_new);
     let t0 = Instant::now();
-    if !loaded
-        .engine
-        .generate(tokens, max_new, loaded.eos_token_id, temp, top_k, &mut out)
-    {
+    let ok = loaded.engine.generate_stream_eos_slice(
+        tokens,
+        max_new,
+        &loaded.eos_token_ids,
+        temp,
+        top_k,
+        |tid| {
+            out.push(tid);
+            true
+        },
+    );
+    if !ok {
         return Err("generation failed".into());
     }
     let dt = t0.elapsed().as_secs_f64();
@@ -277,6 +302,16 @@ fn run_model_dir(
         (out.len() as f64) / dt.max(1e-9)
     );
     Ok(())
+}
+
+fn parse_usize_min(flag: &str, raw: &str, min_val: usize) -> usize {
+    match raw.parse::<usize>() {
+        Ok(v) if v >= min_val => v,
+        _ => {
+            eprintln!("Invalid {flag} value {raw:?} (expected integer >= {min_val})");
+            std::process::exit(2);
+        }
+    }
 }
 
 fn main() {
@@ -326,27 +361,36 @@ fn main() {
             }
             "--layers" if idx + 1 < args.len() => {
                 idx += 1;
-                layers = args[idx].parse().unwrap_or(6);
+                layers = parse_usize_min("--layers", &args[idx], 1);
             }
             "--d-model" if idx + 1 < args.len() => {
                 idx += 1;
-                d_model = args[idx].parse().unwrap_or(256);
+                d_model = parse_usize_min("--d-model", &args[idx], 1);
             }
             "--steps" if idx + 1 < args.len() => {
                 idx += 1;
-                steps = args[idx].parse().unwrap_or(64);
+                steps = parse_usize_min("--steps", &args[idx], 1);
             }
             "--max-new" if idx + 1 < args.len() => {
                 idx += 1;
-                max_new = args[idx].parse().unwrap_or(16);
+                max_new = parse_usize_min("--max-new", &args[idx], 1);
             }
             "--temp" if idx + 1 < args.len() => {
                 idx += 1;
-                temp = args[idx].parse().unwrap_or(0.0);
+                temp = match args[idx].parse::<f32>() {
+                    Ok(v) if v.is_finite() && v >= 0.0 => v,
+                    _ => {
+                        eprintln!(
+                            "Invalid --temp value {:?} (expected finite float >= 0.0)",
+                            args[idx]
+                        );
+                        std::process::exit(2);
+                    }
+                };
             }
             "--top-k" if idx + 1 < args.len() => {
                 idx += 1;
-                top_k = args[idx].parse().unwrap_or(0);
+                top_k = parse_usize_min("--top-k", &args[idx], 0);
             }
             "--model-dir" | "--model" if idx + 1 < args.len() => {
                 idx += 1;
@@ -362,10 +406,25 @@ fn main() {
             }
             "--tokens" if idx + 1 < args.len() => {
                 idx += 1;
-                tokens = args[idx]
-                    .split(',')
-                    .filter_map(|s| s.trim().parse::<u32>().ok())
-                    .collect();
+                let mut parsed = Vec::new();
+                for part in args[idx].split(',') {
+                    let trimmed = part.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    match trimmed.parse::<u32>() {
+                        Ok(id) => parsed.push(id),
+                        Err(_) => {
+                            eprintln!("Invalid token ID {:?} in --tokens", trimmed);
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                if parsed.is_empty() {
+                    eprintln!("--tokens must contain at least one valid u32 token ID");
+                    std::process::exit(2);
+                }
+                tokens = parsed;
             }
             other => {
                 eprintln!("Unknown argument: {other}");

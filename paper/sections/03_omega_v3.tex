@@ -406,7 +406,7 @@ Rotating normalized anchors $\hat{\bA}_{\text{eff}}^{(b,a)} = \hat{\bA}_{\text{r
 \subsection{Side-by-Side Algorithmic Comparison: Log-Domain KDA vs.\ SHRF-Omega v3 WY}
 \label{sec:side_by_side}
 
-Following Kimi Linear's side-by-side algorithmic audit style \cite{kimi2025linear}, Figure~\ref{fig:code_diff} directly contrasts the core chunkwise forward operator of log-domain KDA against SHRF-Omega v3's zero-decay-safe direct-product WY operator. Three concrete mathematical and engineering upgrades stand out:
+Figure~\ref{fig:code_diff} directly contrasts the core chunkwise forward operator of log-domain KDA \cite{kimi2025linear} against SHRF-Omega v3's zero-decay-safe direct-product WY operator. Three concrete mathematical and engineering upgrades stand out:
 \begin{itemize}[leftmargin=16pt, itemsep=2pt, topsep=3pt]
   \item \textbf{Lines~5--13 (Zero-Decay Safety without Secondary Sub-Chunking):} Log-domain KDA accumulates \texttt{g = log(alpha).cumsum(-2)} and exponentiates differences \texttt{(g\_i - g\_j).exp()}, which overflows to \texttt{NaN} at hard document resets ($\alpha_{m,c}{=}0$) and requires secondary FP32 sub-chunking. SHRF-Omega v3 builds exact multiplicative prefix $\bD$, suffix $\bE$, and pairwise sub-block decay products $\bgamma^{j \to i}$ directly, staying exact down to $\alpha_{m,c}{=}0$.
   \item \textbf{Lines~15--19 (Householder $\beta \in (0, 2]$ + Unit-Triangular Solve):} Instead of constructing an explicit matrix inverse via $C{-}1$ sequential in-place clones, SHRF-Omega v3 forms the unit lower-triangular system $(\bI_C + \Diag(\bm{\beta})\bK)$ directly (supporting $\beta_t \in (0, 2]$) and solves for both $[\tilde{\bU}, \tilde{\bW}]$ via batched triangular substitution.
@@ -481,4 +481,300 @@ def chunk_omega_v3_wy(q, k, v, a, b, C):
 \end{minipage}
 \caption{\textbf{Side-by-side algorithmic diff between log-domain chunkwise KDA and SHRF-Omega v3 direct-product WY.} Highlighted additions (\colorbox{diffAddBg}{\texttt{+}}) eliminate $\log/\exp$ zero-decay singularities, extend the transition spectrum into $[-1, 1)$ via Householder $\beta_t \in (0, 2]$, and fuse single-pass pre-update surprise $\hat{\bV}_{\text{prior}}$ directly into the same $O(T(r+q))$ scan.}
 \label{fig:code_diff}
+\end{figure}
+
+% ============================================================================
+\subsection{Mathematical Hardening and SHRF-Omega v4 Architectural Extensions}
+\label{sec:omega_v4}
+
+A comprehensive Wave-4 mathematical and numerical audit of SHRF-Omega v3 uncovered three structural precision instabilities (Propositions~\ref{prop:rope_decay_comm}--\ref{prop:fp16_ce}) alongside five expressive ceilings relative to frontier linear/hybrid sequence models \cite{dao2024mamba2,yang2025gdn,siems2025deltaproduct,behrouz2024titans}. We first state the three exact hardening propositions (proved in full in Appendix~\ref{app:proofs}) and then formulate the backward-compatible \textbf{SHRF-Omega v4} operator (\texttt{omega\_v4} / \texttt{hybrid\_v4}).
+
+\begin{proposition}[RoPE $\times$ Per-Channel Decay Commutation and Complex-Pair Tying]
+\label{prop:rope_decay_comm}
+Let half-layout RoPE \cite{su2024roformer} act on each semantic key/query pair $(i, i{+}r/2)$ ($0 \le i < r/2$) via the $2{\times}2$ planar rotation $\mathbf{R}(\theta_i t) \in SO(2)$, and let the channel-wise cumulative decay across relative lag $\Delta = t - s > 0$ be $\bD_i^\Delta = \Diag(a, b)$ with $a = \alpha_i^\Delta$ and $b = \alpha_{i+r/2}^\Delta$. Then the effective relative-position kernel block decomposes as
+\begin{equation}
+  \mathbf{R}(\theta_i t)^\top
+  \begin{pmatrix} a & 0 \\ 0 & b \end{pmatrix}
+  \mathbf{R}(\theta_i s)
+  = \underbrace{\frac{a+b}{2}\,\mathbf{R}\bigl(\theta_i(s-t)\bigr)}_{\text{shift-invariant (depends only on } \Delta\text{)}}
+  + \underbrace{\frac{a-b}{2}
+    \begin{pmatrix}
+      \cos\theta_i(t{+}s) & -\sin\theta_i(t{+}s) \\
+      -\sin\theta_i(t{+}s) & -\cos\theta_i(t{+}s)
+    \end{pmatrix}}_{\text{shift-variant artifact (oscillates in } t+s\text{)}}.
+  \label{eq:rope_comm}
+\end{equation}
+Consequently, $\mathbf{R}(\theta_i t)$ commutes with $\bD_i^\Delta$ for all $(s, t)$ if and only if $a = b$. Under \texttt{omega\_v3}'s untied monotonic bias initialization \texttt{linspace(-2.0, 5.5, r)}, pair $i{=}0$ at lag $\Delta{=}10$ suffers $a = 5.79{\times}10^{-10}$ vs.\ $b = 0.3119$ ($|a{-}b|/(a{+}b) = 1.000$), producing an absolute-position inner-product spread of $8.37{\times}10^{-2}$ across $t \in \{0,1,2,5,10,50\}$. Enforcing complex-pair tying in both initialization and forward symmetrization,
+\begin{equation}
+  \alpha_{t,i} = \alpha_{t,i+r/2} = \sigma\!\Bigl(\tfrac{1}{2}\bigl(z_{t,i} + z_{t,i+r/2}\bigr)\Bigr),
+  \qquad i \in \{0, \dots, r/2{-}1\},
+  \nonumber
+\end{equation}
+makes $\bD_i^\Delta = a\,\bI_2$ commute identically with $\mathbf{R}(\theta_i t)$, collapsing shift-invariance spread from $8.37{\times}10^{-2}$ to $1.86{\times}10^{-8}$ (FP32 machine precision) while keeping the exact $[H_s r]$ checkpoint tensor shape across Python (\texttt{shrf/delta.py}), CUDA (\texttt{delta\_t1\_prep\_kernel}), and Rust (\texttt{omega.rs}).
+\end{proposition}
+
+\begin{proposition}[WY Triangular Solve Conditioning and $O(\sqrt{T})$ Householder Drift]
+\label{prop:wy_cond}
+Consider the chunkwise WY unit lower-triangular system $\bL = \bI_C + \Diag(\bblue{\bm{\beta}})\bK \in \R^{C \times C}$ (Eq.~\eqref{eq:wy_system}) with unit keys $\|\bk_i\|_2 = 1$, $\balpha_i = \bm{1}$ (\texttt{assoc\_decay=False}), and Householder reflections $\beta_i = 2$. In the collinear limit $\bk_i^\top \bk_j = 1$, $L_{ij} = 2$ for all $i > j$ and the exact inverse satisfies
+\begin{equation}
+  (\bL^{-1})_{ij} = \begin{cases}
+    1 & i = j, \\
+    (-1)^{i-j}\,2 & i > j, \\
+    0 & i < j,
+  \end{cases}
+  \qquad
+  \kappa_2(\bL) := \|\bL\|_2\,\|\bL^{-1}\|_2 = \|\bL\|_2^2 = \Theta(C^2),
+  \label{eq:wy_cond}
+\end{equation}
+yielding measured $\kappa_2(\bL) \in \{103,\, 414,\, 1{,}660\}$ for $C \in \{8, 16, 32\}$ (and $\kappa_2(\bL) = 1{,}550$ for slowly rotating keys at $\pi/128$\,rad/step). Because orthogonal reflections $\|\bI - 2\bk_t\bk_t^\top\|_2 = 1$ with $\balpha_t = \bm{1}$ accumulate random value injections with $\|\bS_t\|_F = \Theta(\sqrt{T})$ ($|\bS_{16384}|_F = 656.7$), FP32 inversion of $\bL$ compounds rounding error over $T/C = 512$ chunks to state error $0.881$ at $T{=}16{,}384$. Computing the $32{\times}32$ unit-lower-triangular inversion $\bL^{-1}$ in FP64 inside \texttt{wy\_stage1\_fwd\_kernel}, \texttt{wy\_solve\_tinv\_broadcast\_kernel}, and the CPU WY path reduces $T{=}16{,}384$ error by \textbf{527$\times$} ($0.881 \to 1.67{\times}10^{-3}$).
+\end{proposition}
+
+\begin{proposition}[FP16 Chunked CE/KL Subnormal Underflow, \texttt{GradScaler} Overflow, and Exact Scale Factoring]
+\label{prop:fp16_ce}
+Let $\mathcal{L}_{\text{CE}}$ and $\mathcal{L}_{\text{KL}}$ be mean-reduced over $N$ valid tokens across vocabulary size $V$ with upstream loss scale $g_{\text{out}}$ (so $g_{\text{scale}} = g_{\text{out}}/N$ for CE and $g_{\text{out}}\tau/N$ for KL). Premultiplying per-token logit gradients $\bm{\delta}_n = \bm{p}_n - \bm{e}_{y_n}$ (or $\bm{p}_n^{(s)} - \bm{p}_n^{(t)}$) by $g_{\text{scale}}$ \emph{before} casting to IEEE-754 \texttt{float16} triggers two catastrophic failures:
+\begin{enumerate}[leftmargin=18pt, itemsep=1.5pt, topsep=2pt]
+  \item \textbf{Zero-Sum Collapse via Subnormal Underflow:} For $V{=}32{,}000, N{=}2{,}048, g_{\text{out}}{=}1$, non-target entries satisfy $p_v / N \approx 1.53{\times}10^{-8} < 2^{-24} \approx 5.96{\times}10^{-8}$ (smallest positive FP16 subnormal) and flush to exact $0$, breaking $\sum_{v=1}^V \partial\mathcal{L}/\partial z_v = 0$ and yielding $\cos = 0.691$, relative error $1.028$ on CE (and $\cos = 0.496$, relative error $0.985$ on KL at $\tau{=}2$).
+  \item \textbf{\texttt{GradScaler} Overflow:} At PyTorch's default $g_{\text{out}} = 65{,}536 > 65{,}504 = \mathrm{max}_{\text{FP16}}$ with $N{=}1$ (or \texttt{reduction="sum"}), target entry $-g_{\text{out}}(1 - 1/V) \approx -65{,}534$ overflows FP16 to $-\infty$, producing \texttt{NaN} gradients on all GPUs.
+\end{enumerate}
+Factoring $g_{\text{scale}}$ and per-chunk maximum magnitude $c_m$ outside the low-precision backward GEMM (with row-strip FP32 rescaling of $\nabla_{\bW}\mathcal{L}$ requiring zero extra $[V, d]$ buffer),
+\begin{equation}
+  \tilde{\bm{\Delta}}_m = \mathrm{cast}_{\text{FP16}}\!\left(\frac{\bm{\Delta}_m}{c_m}\right) \in [-1, 1]^{C \times V},
+  \qquad
+  \nabla_{\bH_m}\mathcal{L} = (g_{\text{scale}} c_m)\,\mathrm{fp32}\!\bigl(\tilde{\bm{\Delta}}_m \bW_{\text{FP16}}\bigr),
+  \label{eq:fp16_ce_factor}
+\end{equation}
+keeps every GEMM input normalized in $[-1, 1]$, restoring CE accuracy to $\cos = 0.999999$ ($\text{rel\_err} = 2.0{\times}10^{-4}$, a $5{,}000{\times}$ improvement), scaled KL to $\text{rel\_err} = 3.62{\times}10^{-4}$ ($2{,}700{\times}$), and strictly finite \texttt{GradScaler=65536} gradients while maintaining peak VRAM $< 220$\,MiB at $V{=}32{,}768, N{=}4{,}096$.
+\end{proposition}
+
+\paragraph{Additional Numerical Hardening Across Decoder Subsystems.}
+Three companion math fixes close the remaining Wave-4 precision holes without breaking existing checkpoints: (i)~\texttt{PonderNet} \cite{banino2021pondernet} KL in \texttt{SHRFDecoder.\_apply\_ponder} now accumulates $\log p_t$ strictly via $\mathrm{logsigmoid}(\pm z_t)$ (eliminating \texttt{clamp\_min(1e-7)}, which distorted halting gradients by $5.22\%$ at $z{=}15$, while preserving exact fixed-step mixture parity across train/eval/Rust); (ii)~\texttt{EpisodicTier.nearest} replaces cancellation-prone $1 - \langle \bu_b, \bu_q \rangle$ with $\tfrac{1}{2}\|\bu_b - \bu_q\|_2^2$ plus exact FP64 re-scoring of top-$k$/tolerance boundary candidates, and \texttt{EpisodicBridge} fixes multi-chunk \texttt{prior\_writes} FIFO eviction ($1.851 \to 0$), sequence-tagged \texttt{row\_episodic} duplicate keys ($1.239 \to 0$), and zero-forward-error STE dead-gate recovery; (iii)~\texttt{RotaryEmbedding} computes $\bm{\omega}_i$ and phases $t\bm{\omega}_i$ in FP64 (reducing $t{=}10^6$ phase drift $2.92{\times}10^{-2} \to 2.38{\times}10^{-7}$, \textbf{122,000$\times$}), \texttt{RMSNorm} adds zero-sync overflow scaling for extreme FP32/BF16 values ($10^{22}$), \texttt{stats.fit} replaces host-syncing Cholesky retries with a single-pass \texttt{\_SafeCholesky} custom autograd function, and \texttt{optimizer\_param\_groups} excludes embeddings, decay/gate projections (\texttt{s\_alpha}, \texttt{s\_beta}, \texttt{a\_beta}, \texttt{a\_alpha}, \texttt{A\_log}, \texttt{dt\_bias}), and classic routing hyperplanes (\texttt{routing.dirs}, \texttt{routing.theta}) from weight decay.
+
+\paragraph{SHRF-Omega v4 Formulation (\texttt{omega\_v4\_defaults} / \texttt{hybrid\_v4}).}
+To lift the remaining expressive ceilings of \texttt{omega\_v3} while preserving $100\%$ backward compatibility for existing v2/v3 checkpoints, Wave~4 introduces five opt-in architectural primitives in \texttt{SHRFDeltaConfig} (enabled together by \texttt{omega\_v4\_defaults(width)} and presets \texttt{"omega\_v4"} / \texttt{"hybrid\_v4"}):
+\begin{enumerate}[leftmargin=18pt, itemsep=2.5pt, topsep=3pt]
+  \item \textbf{Pair-Tied Log-Space Decay (\texttt{decay\_mode="log\_space"}):} Under \texttt{omega\_v3}'s sigmoid decay $\alpha = \sigma(z)$ with $b_\alpha \in [-2.0, 5.5]$, maximum initial half-life is capped at $\ln 2 / (-\ln\sigma(5.5)) = 170.0$ tokens (retaining only $5.56{\times}10^{-8}$ at $T{=}4{,}096$), and learning a $16{,}384$-token half-life requires $z \approx 10.07$ where $\sigma'(z) = 4.23{\times}10^{-5}$ vanishes. Following Mamba-2 \cite{dao2024mamba2} and Gated DeltaNet \cite{yang2025gdn}, \texttt{omega\_v4} parameterizes per-channel decay directly in log-space with RoPE-pair tying:
+  \begin{equation}
+    \Delta t_t = \mathrm{softplus}\bigl(\bW_\alpha \bx_t + \bb_\alpha + \bb_{dt}\bigr), \qquad
+    \log \dred{\balpha_t} = -\exp\bigl(\mathrm{clamp}(\bA_{\log}, -20, 10)\bigr) \odot \Delta t_t,
+    \label{eq:v4_log_decay}
+  \end{equation}
+  initializing $\bA_{\log}$ pair-tied across $[-\ln 16{,}384,\; -\ln 4]$ (spanning initial half-lives $[4,\, 16{,}384]$ tokens with well-conditioned gradients across four decades) and symmetrizing $\log\alpha_{t,i} = \log\alpha_{t,i+r/2} = \tfrac{1}{2}(\log\alpha_{t,i} + \log\alpha_{t,i+r/2})$ before $\dred{\balpha_t} = \exp(\log\dred{\balpha_t})$.
+  \item \textbf{DeltaProduct ($n_h{=}2$) $SO(r)$ State Tracking (\texttt{n\_householder=2}):} A single real Householder reflection $(\bI - \beta_t \bk_t\bk_t^\top)$ has only real eigenvalues $\{1, 1{-}\beta_t\}$, solving $\Z_2$ parity (Proposition~\ref{prop:spectral}) but failing cyclic $\Z_4$ Mod-4 counting at $25.5\%$ random chance \cite{grazzi2025unlocking,siems2025deltaproduct}. With \texttt{n\_householder=2}, each semantic token executes two sequential Householder steps (implemented via an exact $2T$-step interleaved \texttt{delta\_scan} reusing the existing WY kernels with $\balpha^{(2)} = \bm{1}$):
+  \begin{equation}
+    \bS_t = \bigl(\bI - \bblue{\beta_{t,2}}\bk_{t,2}\bk_{t,2}^\top\bigr)\bigl(\bI - \bblue{\beta_{t,1}}\bk_{t,1}\bk_{t,1}^\top\bigr)\,\dred{\Diag(\balpha_t)}\,\bS_{t-1}
+          + \bigl(\bI - \bblue{\beta_{t,2}}\bk_{t,2}\bk_{t,2}^\top\bigr)\bblue{\beta_{t,1}}\bk_{t,1}\bv_{t,1}^\top
+          + \bblue{\beta_{t,2}}\bk_{t,2}\bv_{t,2}^\top.
+    \label{eq:v4_deltaproduct}
+  \end{equation}
+  By Cartan--Dieudonn\'e (Theorem~\ref{thm:deltaproduct_so}, Appendix~\ref{app:proofs}), two reflections with $\beta_{t,1}{=}\beta_{t,2}{=}2$ at angle $\phi/2$ compose into a proper rotation in $SO(r)$ ($\det = +1$) with complex conjugate eigenvalues $e^{\pm i\phi}$, enabling exact $\Z_m$ modular counting and non-abelian $SO(r)$ state tracking.
+  \item \textbf{Non-Negative RMS Norm Surprise (\texttt{surprise\_mode="norm"}):} In \texttt{omega\_v3}, signed linear gating $\bW_{\text{surp}}\mathrm{vec}(\bm{e}_t^{\text{prior}})$ (Eq.~\eqref{eq:prior_surprise}) suppresses $49.1\%$ of maximally surprising isotropic residuals whenever $\langle \bw, \bm{e}_t^{\text{prior}} \rangle < 0$. Inspired by Titans \cite{behrouz2024titans}, \texttt{omega\_v4} replaces signed linear projection with a strictly sign-invariant RMS error norm scaled per associative head by $\bm{\gamma}_{\text{surp}} \in \R^{H_a}$:
+  \begin{equation}
+    \bblue{\beta_t^{\text{assoc}}} = s_\beta\,\sigma\!\left(\bW_{\beta,\text{assoc}}\bx_t + \bb_{\beta,\text{assoc}} + \bm{\gamma}_{\text{surp}}\sqrt{\frac{1}{H_s q}\bigl\|\bv_t^{\text{sem}} - \hat{\bv}_{t|t-1}^{\text{sem}}\bigr\|_2^2 + 10^{-6}}\right)^{\!p}.
+    \label{eq:v4_norm_surprise}
+  \end{equation}
+  \item \textbf{Full Q/K/V + Associative Causal ShortConv (\texttt{conv\_all\_proj=True}):} Extends the causal identity-initialized depthwise $\ShortConv_4 + \SiLU$ from $(\bq^{\text{sem}}, \bk^{\text{sem}})$ to a single contiguous tensor covering $(\bq^{\text{sem}}, \bk^{\text{sem}}, \bv^{\text{sem}}, \bk^{\text{assoc}}, \Delta\bq^{\text{assoc}}, \bv^{\text{assoc}})$ (matching GDN/Mamba-2's local n-gram induction across all read/write projections).
+  \item \textbf{SiLU-Gated Normalized Readout (\texttt{output\_gate\_act="silu"}) \& Checkpoint/DDP-Safe Aux-Free Routing:} Replaces saturating sigmoid output gating with unbounded $\SiLU$ modulation \cite{dao2024mamba2,yang2025gdn},
+  \begin{equation}
+    \bo_t = \bW_o\Bigl(\RMSNorm\bigl([\by_t^{\text{sem}};\, \by_t^{\text{assoc}}]\bigr) \odot \SiLU\bigl(\bW_{o,\text{gate}}\bx_t + \bb_{o,\text{gate}}\bigr)\Bigr),
+    \label{eq:v4_out_gate}
+  \end{equation}
+  paired with DeepSeek-V3 auxiliary-loss-free balancing \cite{deepseek2025v3,wang2024auxfree} executed strictly post-backward via \texttt{queue\_\allowbreak aux\_\allowbreak free\_\allowbreak post\_\allowbreak backward} with DDP \texttt{all\_\allowbreak reduce} and zero-centering (Section~\ref{sec:arch_systems}).
+\end{enumerate}
+
+Figure~\ref{fig:omega_v3_v4} illustrates the complete 3:1 hybrid block stack, the auxiliary-loss-free routed associative/MoE topology, and the internal \texttt{SHRF-Omega v4} signal circuit.
+
+% ---- CLASSIC ARXIV / KIMI LINEAR CIRCUIT DIAGRAM: SHRF-OMEGA v4 ----
+\begin{figure}[t!]
+\centering
+\resizebox{0.93\linewidth}{!}{%
+\begin{tikzpicture}[
+  >=Stealth,
+  font=\rmfamily
+]
+  % ==================== LEFT STACK: 3x SHRF-OMEGA + 1x GQA ====================
+  % Bottom 3x frame
+  \draw[kimiFrame] (0.60, 0.55) rectangle (4.30, 5.45);
+  \node[font=\rmfamily\scriptsize, text=kimiInk] at (0.20, 3.00) {$3\times$};
+
+  \node[kimiBox, fill=kimiNorm,  minimum width=2.15cm] (norm_b1) at (2.65, 1.32) {Norm};
+  \node[kimiBox, fill=kimiDelta, minimum width=2.15cm, minimum height=16.5pt] (omega_b) at (2.65, 2.15) {SHRF-Omega};
+  \node[kimiOp] (op_b1) at (2.65, 2.95) {$+$};
+  \node[kimiBox, fill=kimiNorm,  minimum width=2.15cm] (norm_b2) at (2.65, 3.66) {Norm};
+  \node[kimiBox, fill=kimiMoE,   minimum width=2.15cm, minimum height=16.5pt] (moe_b)   at (2.65, 4.44) {MoE};
+  \node[kimiOp] (op_b2) at (2.65, 5.12) {$+$};
+
+  \draw[kimiArrow] (2.65, 0.05) -- (norm_b1.south);
+  \draw[line width=0.85pt, draw=kimiInk] (norm_b1.north) -- (omega_b.south);
+  \draw[line width=0.85pt, draw=kimiInk] (omega_b.north) -- (op_b1.south);
+  \draw[kimiArrow] (2.65, 0.84) -| (1.00, 2.95) -- (op_b1.west);
+  \draw[kimiArrow] (op_b1.north) -- (norm_b2.south);
+  \draw[line width=0.85pt, draw=kimiInk] (norm_b2.north) -- (moe_b.south);
+  \draw[line width=0.85pt, draw=kimiInk] (moe_b.north) -- (op_b2.south);
+  \draw[kimiArrow] (2.65, 3.22) -| (1.00, 5.12) -- (op_b2.west);
+
+  % Top 1x frame
+  \draw[kimiFrame] (0.60, 6.00) rectangle (4.30, 10.90);
+  \node[font=\rmfamily\scriptsize, text=kimiInk] at (0.20, 8.45) {$1\times$};
+
+  \node[kimiBox, fill=kimiNorm, minimum width=2.15cm] (norm_t1) at (2.65, 6.77) {Norm};
+  \node[kimiBox, fill=kimiAttn, minimum width=2.15cm, minimum height=16.5pt] (gqa_t)   at (2.65, 7.60) {GQA};
+  \node[kimiOp] (op_t1) at (2.65, 8.40) {$+$};
+  \node[kimiBox, fill=kimiNorm, minimum width=2.15cm] (norm_t2) at (2.65, 9.11) {Norm};
+  \node[kimiBox, fill=kimiMoE,  minimum width=2.15cm, minimum height=16.5pt] (moe_t)   at (2.65, 9.89) {MoE};
+  \node[kimiOp] (op_t2) at (2.65, 10.57) {$+$};
+
+  \draw[kimiArrow] (op_b2.north) -- (norm_t1.south);
+  \draw[line width=0.85pt, draw=kimiInk] (norm_t1.north) -- (gqa_t.south);
+  \draw[line width=0.85pt, draw=kimiInk] (gqa_t.north) -- (op_t1.south);
+  \draw[kimiArrow] (2.65, 6.29) -| (1.00, 8.40) -- (op_t1.west);
+  \draw[kimiArrow] (op_t1.north) -- (norm_t2.south);
+  \draw[line width=0.85pt, draw=kimiInk] (norm_t2.north) -- (moe_t.south);
+  \draw[line width=0.85pt, draw=kimiInk] (moe_t.north) -- (op_t2.south);
+  \draw[kimiArrow] (2.65, 8.67) -| (1.00, 10.57) -- (op_t2.west);
+  \draw[kimiArrow] (op_t2.north) -- (2.65, 11.35);
+
+  % ==================== DASHED ZOOM CALLOUTS ====================
+  \draw[kimiDash] (moe_t.east)   -- (5.05, 9.89) -- (5.05, 8.80) -- (5.75, 8.80);
+  \draw[kimiDash] (omega_b.east) -- (5.05, 2.15) -- (5.05, 2.95) -- (5.75, 2.95);
+
+  % ==================== TOP-RIGHT ZOOM: ROUTED SLOTS / AUX-FREE MoE ====================
+  \draw[kimiFrame] (5.80, 6.75) rectangle (14.35, 10.90);
+
+  % Compact top-right legend
+  \draw[draw=kimiInk, line width=0.7pt, fill=kimiShared, rounded corners=2.2pt] (11.55, 10.34) rectangle (11.87, 10.66);
+  \node[anchor=west, font=\rmfamily\fontsize{6.6}{7.5}\selectfont, text=kimiInk] at (11.95, 10.50) {Shared / Semantic};
+  \draw[draw=kimiInk, line width=0.7pt, fill=kimiRouted, rounded corners=2.2pt] (11.55, 9.90) rectangle (11.87, 10.22);
+  \node[anchor=west, font=\rmfamily\fontsize{6.6}{7.5}\selectfont, text=kimiInk] at (11.95, 10.06) {Routed Slot / Expert};
+
+  % Router & mini histogram
+  \node[kimiBox, fill=kimiNorm, minimum width=1.18cm, minimum height=12.5pt, font=\rmfamily\fontsize{6.8}{7.5}\selectfont] (router) at (9.60, 7.46) {Router};
+  \draw[line width=0.65pt, draw=kimiInk] (10.38, 7.26) -- (11.16, 7.26);
+  \draw[draw=kimiInk, line width=0.55pt, fill=kimiBar] (10.42, 7.26) rectangle (10.56, 7.42);
+  \draw[draw=kimiInk, line width=0.55pt, fill=kimiBar] (10.60, 7.26) rectangle (10.74, 7.68);
+  \draw[draw=kimiInk, line width=0.55pt, fill=kimiBar] (10.78, 7.26) rectangle (10.92, 7.46);
+  \draw[draw=kimiInk, line width=0.55pt, fill=kimiBar] (10.96, 7.26) rectangle (11.10, 7.78);
+
+  % Shared & Routed blocks
+  \node[kimiBox, fill=kimiShared, minimum width=0.64cm, minimum height=16pt] (sh_1) at (6.65, 8.60) {$1$};
+  \node[font=\rmfamily\scriptsize, text=kimiInk] at (7.30, 8.60) {$\cdots$};
+  \node[kimiBox, fill=kimiShared, minimum width=0.64cm, minimum height=16pt] (sh_n) at (7.95, 8.60) {$N_s$};
+
+  \node[kimiBox, fill=kimiRouted, minimum width=0.64cm, minimum height=16pt] (rt_1) at (9.05, 8.60) {$1$};
+  \node[kimiBox, fill=kimiRouted, minimum width=0.64cm, minimum height=16pt] (rt_2) at (10.05, 8.60) {$2$};
+  \node[kimiBox, fill=kimiRouted, minimum width=0.64cm, minimum height=16pt] (rt_3) at (11.25, 8.60) {$3$};
+  \node[font=\rmfamily\scriptsize, text=kimiInk] at (12.15, 8.60) {$\cdots$};
+  \node[kimiBox, fill=kimiRouted, minimum width=0.64cm, minimum height=16pt] (rt_j) at (13.05, 8.60) {$J$};
+
+  % Gating & merge operators
+  \node[kimiOp] (mul_r2) at (10.05, 9.42) {$\times$};
+  \node[kimiOp] (mul_rj) at (13.05, 9.42) {$\times$};
+  \node[kimiOp] (sum_moe) at (9.60, 10.30) {$+$};
+
+  % Input bus & solid signal paths
+  \draw[kimiArrow] (9.60, 6.40) -- (router.south);
+  \draw[line width=0.85pt, draw=kimiInk, rounded corners=4pt] (9.60, 7.04) -- (6.65, 7.04) -- (sh_1.south);
+  \draw[line width=0.85pt, draw=kimiInk, rounded corners=4pt] (9.60, 7.04) -- (7.95, 7.04) -- (sh_n.south);
+  \draw[line width=0.85pt, draw=kimiInk, rounded corners=4pt] (router.north) -- (9.60, 7.94) -- (10.05, 7.94) -- (rt_2.south);
+  \draw[line width=0.85pt, draw=kimiInk, rounded corners=4pt] (9.60, 7.94) -- (13.05, 7.94) -- (rt_j.south);
+
+  \draw[line width=0.85pt, draw=kimiInk] (rt_2.north) -- (mul_r2.south);
+  \draw[line width=0.85pt, draw=kimiInk] (rt_j.north) -- (mul_rj.south);
+
+  % Dashed gating weights from active histogram bars
+  \draw[densely dashed, line width=0.75pt, draw=kimiInk, rounded corners=3pt]
+    (10.67, 7.68) -- (10.67, 9.42) -- (mul_r2.east);
+  \draw[densely dashed, line width=0.75pt, draw=kimiInk, rounded corners=3pt]
+    (11.03, 7.78) -- (11.03, 8.10) -- (12.42, 8.10) -- (12.42, 9.42) -- (mul_rj.west);
+
+  % Merge into top + and exit (radial lines clipped cleanly to circle perimeter)
+  \draw[line width=0.85pt, draw=kimiInk] (sh_1.north)   -- (sum_moe);
+  \draw[line width=0.85pt, draw=kimiInk] (sh_n.north)   -- (sum_moe);
+  \draw[line width=0.85pt, draw=kimiInk] (mul_r2.north) -- (sum_moe);
+  \draw[line width=0.85pt, draw=kimiInk] (mul_rj.north) -- (sum_moe);
+  \draw[kimiArrow] (sum_moe.north) -- (9.60, 11.35);
+
+  % ==================== BOTTOM-RIGHT ZOOM: SHRF-OMEGA v4 INTERNAL CIRCUIT ====================
+  \draw[kimiFrame] (5.80, 0.55) rectangle (14.35, 5.88);
+
+  % Subtle offset shadow layer behind q,k lane (Lane 1)
+  \draw[draw=kimiInk!38, line width=0.65pt, fill=kimiProj!45, rounded corners=3.2pt]   (6.29, 1.24) rectangle (7.57, 1.64);
+  \draw[draw=kimiInk!38, line width=0.65pt, fill=kimiRouted!45, rounded corners=3.2pt] (6.39, 1.90) rectangle (7.49, 2.28);
+  \draw[draw=kimiInk!38, line width=0.65pt, fill=kimiRouted!45, rounded corners=3.2pt] (6.49, 2.98) rectangle (7.39, 3.34);
+
+  % Bottom input bus splitting to 5 lanes
+  \draw[line width=0.85pt, draw=kimiInk] (9.60, 0.05) -- (9.60, 0.86);
+  \draw[line width=0.85pt, draw=kimiInk, rounded corners=4pt] (9.60, 0.86) -- (6.85, 0.86) -- (6.85, 1.15);
+  \draw[line width=0.85pt, draw=kimiInk, rounded corners=4pt] (9.60, 0.86) -- (8.55, 0.86) -- (8.55, 1.15);
+  \draw[line width=0.85pt, draw=kimiInk, rounded corners=4pt] (9.60, 0.86) -- (10.15, 0.86) -- (10.15, 1.15);
+  \draw[line width=0.85pt, draw=kimiInk, rounded corners=4pt] (9.60, 0.86) -- (11.65, 0.86) -- (11.65, 1.15);
+  \draw[line width=0.85pt, draw=kimiInk, rounded corners=4pt] (9.60, 0.86) -- (13.30, 0.86) -- (13.30, 1.15);
+
+  % Lane 1: q, k -> Linear -> Conv -> SiLU -> L2
+  \node[kimiBox, fill=kimiProj,   minimum width=1.28cm, minimum height=11.5pt, font=\rmfamily\fontsize{6.8}{7.5}\selectfont] (l1_lin) at (6.85, 1.35) {Linear};
+  \node[kimiBox, fill=kimiRouted, minimum width=1.10cm, minimum height=11pt,   font=\rmfamily\fontsize{6.8}{7.5}\selectfont] (l1_cnv) at (6.85, 2.00) {Conv};
+  \node[kimiAct, fill=acadBlueLight!40] (l1_act) at (6.85, 2.56) {};
+  \draw[line width=0.65pt, draw=acadBlue] (6.75, 2.52) .. controls (6.82, 2.50) and (6.87, 2.55) .. (6.95, 2.63);
+  \node[kimiBox, fill=kimiRouted, minimum width=0.90cm, minimum height=10.5pt, font=\rmfamily\fontsize{6.8}{7.5}\selectfont] (l1_l2)  at (6.85, 3.08) {L2};
+  \draw[line width=0.8pt, draw=kimiInk] (l1_lin.north) -- (l1_cnv.south);
+  \draw[line width=0.8pt, draw=kimiInk] (l1_cnv.north) -- (l1_act.south);
+  \draw[line width=0.8pt, draw=kimiInk] (l1_act.north) -- (l1_l2.south);
+
+  % Lane 2: v -> Linear -> Conv -> SiLU
+  \node[kimiBox, fill=kimiProj,   minimum width=1.28cm, minimum height=11.5pt, font=\rmfamily\fontsize{6.8}{7.5}\selectfont] (l2_lin) at (8.55, 1.35) {Linear};
+  \node[kimiBox, fill=kimiRouted, minimum width=1.10cm, minimum height=11pt,   font=\rmfamily\fontsize{6.8}{7.5}\selectfont] (l2_cnv) at (8.55, 2.00) {Conv};
+  \node[kimiAct, fill=acadBlueLight!40] (l2_act) at (8.55, 2.56) {};
+  \draw[line width=0.65pt, draw=acadBlue] (8.45, 2.52) .. controls (8.52, 2.50) and (8.57, 2.55) .. (8.65, 2.63);
+  \draw[line width=0.8pt, draw=kimiInk] (l2_lin.north) -- (l2_cnv.south);
+  \draw[line width=0.8pt, draw=kimiInk] (l2_cnv.north) -- (l2_act.south);
+
+  % Lane 3: alpha_t -> Bowtie trapezoid -> log-space exp/sigma
+  \draw[draw=kimiInk, line width=0.8pt, fill=kimiProj, rounded corners=1.2pt]
+    (9.65, 1.15) -- (10.65, 1.15) -- (10.35, 1.49) -- (9.95, 1.49) -- cycle;
+  \draw[draw=kimiInk, line width=0.8pt, fill=kimiProj, rounded corners=1.2pt]
+    (9.95, 1.54) -- (10.35, 1.54) -- (10.65, 1.88) -- (9.65, 1.88) -- cycle;
+  \node[kimiAct, fill=kimiProj!75] (l3_act) at (10.15, 2.56) {$\sigma$};
+  \draw[line width=0.8pt, draw=kimiInk] (10.15, 1.88) -- (l3_act.south);
+
+  % Lane 4: beta_t + norm surprise -> Funnel trapezoid -> sigma
+  \draw[draw=kimiInk, line width=0.8pt, fill=kimiProj, rounded corners=1.2pt]
+    (11.15, 1.15) -- (12.15, 1.15) -- (11.83, 1.54) -- (11.47, 1.54) -- cycle;
+  \node[kimiAct, fill=kimiProj!75] (l4_act) at (11.65, 2.56) {$\sigma$};
+  \draw[line width=0.8pt, draw=kimiInk] (11.65, 1.54) -- (l4_act.south);
+
+  % Lane 5: Output gate g_t -> Pale-mint bowtie -> SiLU -> bypass right up to x
+  \draw[draw=kimiInk, line width=0.8pt, fill=kimiProjGreen, rounded corners=1.2pt]
+    (12.80, 1.15) -- (13.80, 1.15) -- (13.50, 1.49) -- (13.10, 1.49) -- cycle;
+  \draw[draw=kimiInk, line width=0.8pt, fill=kimiProjGreen, rounded corners=1.2pt]
+    (13.10, 1.54) -- (13.50, 1.54) -- (13.80, 1.88) -- (12.80, 1.88) -- cycle;
+  \node[kimiAct, fill=kimiProjGreen!85] (l5_act) at (13.30, 2.56) {};
+  \draw[line width=0.65pt, draw=acadTeal] (13.20, 2.52) .. controls (13.27, 2.50) and (13.32, 2.55) .. (13.40, 2.63);
+  \draw[line width=0.8pt, draw=kimiInk] (13.30, 1.88) -- (l5_act.south);
+
+  % Upper core stack: SHRF-Omega v4 -> Norm -> x -> Linear -> top exit
+  \node[kimiBox, fill=kimiDelta,  minimum width=6.05cm, minimum height=16.5pt] (v4_core) at (9.32, 3.94) {SHRF-Omega v4};
+  \node[kimiBox, fill=kimiNorm,   minimum width=2.45cm, minimum height=12.5pt] (v4_norm) at (9.32, 4.58) {Norm};
+  \node[kimiOp] (mul_out) at (9.32, 5.04) {$\times$};
+  \node[kimiBox, fill=kimiShared, minimum width=2.45cm, minimum height=12.5pt] (v4_lin)  at (9.32, 5.50) {Linear};
+
+  % Lane 1--4 arrows into core with concise serif math labels
+  \draw[kimiArrow] (l1_l2.north)  -- (l1_l2.north |- v4_core.south);
+  \draw[kimiArrow] (l2_act.north) -- (l2_act.north |- v4_core.south);
+  \draw[kimiArrow] (l3_act.north) -- (l3_act.north |- v4_core.south);
+  \draw[kimiArrow] (l4_act.north) -- (l4_act.north |- v4_core.south);
+  \node[font=\rmfamily\fontsize{6.4}{7}\selectfont, text=kimiInk] at (6.46, 3.45) {$\bq,\bk$};
+  \node[font=\rmfamily\fontsize{6.4}{7}\selectfont, text=kimiInk] at (8.30, 3.45) {$\bv$};
+  \node[font=\rmfamily\fontsize{6.4}{7}\selectfont, text=kimiInk] at (9.84, 3.45) {$\balpha_t$};
+  \node[font=\rmfamily\fontsize{6.4}{7}\selectfont, text=kimiInk] at (11.38, 3.45) {$\beta_t$};
+  \node[font=\rmfamily\fontsize{6.4}{7}\selectfont, text=kimiInk] at (13.62, 3.45) {$\bm{g}_t$};
+
+  % Core -> Norm -> x -> Linear -> exit, plus Lane 5 gate bypass
+  \draw[line width=0.85pt, draw=kimiInk] (v4_core.north) -- (v4_norm.south);
+  \draw[line width=0.85pt, draw=kimiInk] (v4_norm.north) -- (mul_out.south);
+  \draw[line width=0.85pt, draw=kimiInk] (mul_out.north) -- (v4_lin.south);
+  \draw[kimiArrow] (l5_act.north) -- (13.30, 5.04) -- (mul_out.east);
+  \draw[kimiArrow] (v4_lin.north) -- (9.32, 6.22);
+\end{tikzpicture}%
+}
+\caption{\textbf{Architecture and internal circuit of the 3:1 \texttt{hybrid\_v4} / \texttt{SHRF-Omega v4} block.} \emph{Left:} Macro decoder repeating three \texttt{SHRF-Omega} blocks per one full \texttt{GQA} layer with pre-norm residual connections. \emph{Top right:} Dual-bank shared/semantic and top-$k$ routed associative slots / \texttt{SwiGLUMoE} experts governed by unbiased auxiliary-loss-free selection (post-backward queued DDP \texttt{all\_\allowbreak reduce} + zero-centering). \emph{Bottom right:} Five-lane \texttt{SHRF-Omega v4} circuit combining full Q/K/V causal \texttt{ShortConv}+\texttt{SiLU} (\texttt{conv\_\allowbreak all\_\allowbreak proj}), $\ell_2$-normalized half-RoPE keys/queries, pair-tied log-space decay $\balpha_t$ (half-lives $[4, 16{,}384]$, Eq.~\eqref{eq:v4_log_decay}), step-rate $\beta_t$ with sign-invariant RMS norm surprise (Eq.~\eqref{eq:v4_norm_surprise}), DeltaProduct ($n_h{=}2$) $SO(r)$ + FP64 $32{\times}32$ WY inversion inside the core, and unbounded \texttt{SiLU}-gated \texttt{RMSNorm} readout ($\bm{g}_t$, Eq.~\eqref{eq:v4_out_gate}).}
+\label{fig:omega_v3_v4}
 \end{figure}

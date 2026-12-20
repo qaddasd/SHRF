@@ -109,6 +109,106 @@ For any packed sequence $X = [D_1 \Vert D_2]$ with \texttt{reset\_mask} marking 
 At the first index $t_0$ of $D_2$, \texttt{SHRFDeltaLayer} splits the scan span and zeroes $(\bS, \bk_{\text{prev}}, \text{count}, \text{conv\_state})$; \texttt{AttentionLayer} assigns $d_t > d_s$ for all $t \ge t_0 > s$, masking all cross-document pairs while resetting RoPE positions to $t - t_0$; \texttt{LocalLayer} zeros cross-boundary lags; \texttt{EpisodicBridge} filters carry by \texttt{doc\_id}; and CE loss sets target $t_0{-}1 \mapsto t_0$ to \texttt{ignore\_index=-100}. Both forward activations and backward adjoints on $D_2$ depend solely on $D_2$.
 \end{proof}
 
+\subsection{Proof of RoPE $\times$ Per-Channel Decay Commutation (Proposition~\ref{prop:rope_decay_comm})}
+\label{app:proof_rope}
+
+\begin{proof}[Proof of Proposition~\ref{prop:rope_decay_comm}]
+Write $\mathbf{R}(\theta) = \begin{psmallmatrix}\cos\theta & -\sin\theta \\ \sin\theta & \cos\theta\end{psmallmatrix}$ and decompose the diagonal decay matrix on rotary pair $(i, i{+}r/2)$ into its isotropic and traceless parts:
+\begin{equation*}
+  \begin{pmatrix} a & 0 \\ 0 & b \end{pmatrix}
+  = \frac{a+b}{2}\,\bI_2 + \frac{a-b}{2}\,\bm{\sigma}_z,
+  \qquad
+  \bm{\sigma}_z := \begin{pmatrix} 1 & 0 \\ 0 & -1 \end{pmatrix}.
+\end{equation*}
+Because $\mathbf{R}(\theta_i t)^\top \bI_2 \mathbf{R}(\theta_i s) = \mathbf{R}(\theta_i(s{-}t))$, the isotropic component depends strictly on relative lag $\Delta = t - s$. For the traceless component, direct $2{\times}2$ multiplication with $\bm{\sigma}_z \mathbf{R}(\phi) = \mathbf{R}(-\phi)\bm{\sigma}_z$ gives
+\begin{align*}
+  \mathbf{R}(\theta_i t)^\top \bm{\sigma}_z \mathbf{R}(\theta_i s)
+  &= \mathbf{R}(-\theta_i t)\,\mathbf{R}(-\theta_i s)\,\bm{\sigma}_z
+   = \mathbf{R}\bigl(-\theta_i(t{+}s)\bigr)\,\bm{\sigma}_z \\
+  &= \begin{pmatrix}
+       \cos\theta_i(t{+}s) & \sin\theta_i(t{+}s) \\
+       -\sin\theta_i(t{+}s) & \cos\theta_i(t{+}s)
+     \end{pmatrix}
+     \begin{pmatrix} 1 & 0 \\ 0 & -1 \end{pmatrix}
+   = \begin{pmatrix}
+       \cos\theta_i(t{+}s) & -\sin\theta_i(t{+}s) \\
+       -\sin\theta_i(t{+}s) & -\cos\theta_i(t{+}s)
+     \end{pmatrix},
+\end{align*}
+establishing Eq.~\eqref{eq:rope_comm}. Because the entries of $\mathbf{R}(-\theta_i(t{+}s))\bm{\sigma}_z$ vary non-trivially with absolute sum $t{+}s$ whenever $\theta_i \notin \pi\Z$, the product depends solely on $t{-}s$ for all $(s, t)$ if and only if $a - b = 0$, i.e., $\alpha_{m,i} = \alpha_{m,i+r/2}$ at every step $m$. Symmetrizing the pre-activation logits $z_{t,i} \leftarrow \tfrac{1}{2}(z_{t,i} + z_{t,i+r/2})$ (or $\log\alpha_{t,i} \leftarrow \tfrac{1}{2}(\log\alpha_{t,i} + \log\alpha_{t,i+r/2})$ in log-space mode) enforces $\alpha_{t,i} \equiv \alpha_{t,i+r/2}$ identically, annihilating the traceless term for all positions and lags.
+\end{proof}
+
+\subsection{Proof of WY Unit-Lower-Triangular Conditioning (Proposition~\ref{prop:wy_cond})}
+\label{app:proof_wy_cond}
+
+\begin{proof}[Proof of Proposition~\ref{prop:wy_cond}]
+Under $\bk_i = \bk \in \Ssp^{r-1}$, $\balpha_i = \bm{1}$, and $\beta_i = 2$, the strictly lower-triangular Gram matrix has $K_{ij} = 1$ for $i > j$ and $0$ otherwise, so $L_{ii} = 1$ and $L_{ij} = 2$ for $i > j$. Define $\bM \in \R^{C \times C}$ by $M_{ii} = 1$, $M_{ij} = (-1)^{i-j}\,2$ for $i > j$, and $M_{ij} = 0$ for $i < j$. Clearly $(\bL\bM)_{ii} = 1$ and $(\bL\bM)_{ij} = 0$ for $i < j$. For every $i > j$, letting $d = i - j \ge 1$ and $u = m - j$:
+\begin{equation*}
+  (\bL\bM)_{ij}
+  = L_{ii}M_{ij} + \sum_{m=j+1}^{i-1} L_{im} M_{mj} + L_{ij} M_{jj}
+  = 2(-1)^d + 4\sum_{u=1}^{d-1}(-1)^u + 2
+  = \begin{cases}
+      -2 + 4(0) + 2 = 0 & (d\text{ odd}), \\
+      +2 + 4(-1) + 2 = 0 & (d\text{ even}).
+    \end{cases}
+\end{equation*}
+Hence $\bL^{-1} = \bM$ identically. Moreover, setting the orthogonal sign involution $\mathbf{J} := \Diag(1, -1, 1, \dots, (-1)^{C-1}) \in O(C)$ yields $(\mathbf{J}\bL\mathbf{J})_{ij} = (-1)^{i+j}L_{ij} = (-1)^{i-j}L_{ij} = M_{ij}$, so $\bL^{-1} = \mathbf{J}\bL\mathbf{J}$ is orthogonally similar to $\bL$ and $\|\bL^{-1}\|_2 = \|\bL\|_2$. Evaluating on the unit vector $\bu = C^{-1/2}(1, \dots, 1)^\top$ gives
+\begin{equation*}
+  \|\bL\|_2^2 \ge \|\bL\bu\|_2^2 = \frac{1}{C}\sum_{i=0}^{C-1}(2i + 1)^2 = \frac{4C^2 - 1}{3},
+  \qquad
+  \|\bL\|_2^2 \le \|\bL\|_F^2 = C + 2C(C{-}1) = 2C^2 - C,
+\end{equation*}
+proving $\kappa_2(\bL) = \|\bL\|_2\|\bL^{-1}\|_2 = \|\bL\|_2^2 = \Theta(C^2)$ (specifically $\kappa_2(\bL) \in [\frac{4C^2-1}{3},\, 2C^2{-}C]$, matching the measured values $103.1 / 414.3 / 1{,}659.4$ at $C=8/16/32$). For the norm growth bound under orthogonal $\bH_t = \bI - 2\bk_t\bk_t^\top \in O(r)$ and independent zero-mean injections $\bv_t$ with $\E[\|\bv_t\|_2^2] = \sigma_v^2$, orthogonality preserves Frobenius norms at every step:
+\begin{equation*}
+  \E\bigl[\|\bS_t\|_F^2\bigr] = \E\bigl[\|\bH_t\bS_{t-1}\|_F^2\bigr] + 4\,\E\bigl[\|\bk_t\bv_t^\top\|_F^2\bigr]
+  = \E\bigl[\|\bS_{t-1}\|_F^2\bigr] + 4\sigma_v^2 \implies \sqrt{\E[\|\bS_T\|_F^2]} = 2\sigma_v\sqrt{T}.
+\end{equation*}
+With FP32 rounding $\epsilon_{32} \approx 1.19{\times}10^{-7}$, solving $\bL\tilde{\bW} = \text{RHS}$ amplifies per-chunk relative perturbation by $\kappa_2(\bL)\epsilon_{32} \approx 2{\times}10^{-4}$, which compounds across $T/C$ orthogonal chunks with state scale $\Theta(\sqrt{T})$ into $O(1)$ drift; promoting $\bL^{-1}$ to FP64 ($\epsilon_{64} \approx 2.22{\times}10^{-16}$) shrinks the triangular solve error below FP32 storage noise by $9$ orders of magnitude.
+\end{proof}
+
+\subsection{Proof of FP16 Chunked CE/KL Underflow, Overflow, and Scale Factoring (Proposition~\ref{prop:fp16_ce})}
+\label{app:proof_fp16_ce}
+
+\begin{proof}[Proof of Proposition~\ref{prop:fp16_ce}]
+In IEEE-754 binary16 (\texttt{float16}), the smallest positive normal number is $2^{-14} \approx 6.10{\times}10^{-5}$, the smallest positive subnormal number is $2^{-24} \approx 5.96{\times}10^{-8}$ (with round-to-nearest-even flushing every $|x| < 2^{-25} \approx 2.98{\times}10^{-8}$ to exact $0$), and the largest finite value is $(2 - 2^{-10})2^{15} = 65{,}504$.
+
+\emph{1. Underflow and Zero-Sum Violation.} For near-uniform softmax logits over $V{=}32{,}000$ classes and $N{=}2{,}048$ tokens ($g_{\text{scale}} = 1/N$), each non-target logit gradient satisfies $g_{\text{scale}}\,p_v \approx (VN)^{-1} = 1.53{\times}10^{-8} < 2^{-25}$, so $\mathrm{fl}_{16}(g_{\text{scale}}\,p_v) \equiv 0$. Consequently $\sum_{v=1}^V \mathrm{fl}_{16}(\partial\mathcal{L}/\partial z_v) = -\mathrm{fl}_{16}(1/N) \neq 0$. Let $\bar{\bw} = \frac{1}{V}\sum_{v=1}^V \bw_v \neq \bm{0}$ be the embedding mean. The true hidden gradient $\nabla_{\bm{h}}\mathcal{L} = \frac{1}{N}(\sum_v p_v\bw_v - \bw_y) \approx \frac{1}{N}(\bar{\bw} - \bw_y)$ loses the entire $+\bar{\bw}/N$ component, incurring relative error $\|\bar{\bw}\|_2 / \|\bw_y - \bar{\bw}\|_2 = \Omega(1)$ whenever embeddings have non-zero mean. For KL distillation with temperature $\tau$, $|p_v^{(s)} - p_v^{(t)}| = O(\sigma_z / (V\tau))$ has no $-1$ target spike; even unscaled, $O(10^{-6})$ entries sit deep inside FP16 subnormals (leaving $\le 4$ mantissa bits), and premultiplying by $\tau/N$ flushes virtually all entries to $0$.
+
+\emph{2. \texttt{GradScaler} Overflow.} When $g_{\text{out}} = 65{,}536$ and $N{=}1$ (or \texttt{reduction="sum"}), the target entry $-g_{\text{out}}(1 - p_y) \approx -65{,}534 < -65{,}504$ exceeds FP16 range, mapping to $-\infty$. Subsequent GEMM $(-\infty)\cdot 0$ produces \texttt{NaN} across the entire gradient tensor.
+
+\emph{3. Exact Scale-Factored Restoration.} By bilinearity of matrix multiplication, for any scalar $g_{\text{scale}}$ and positive per-chunk normalization constant $c_m = \max(10^{-30}, \|\bm{\Delta}_m\|_\infty)$ (with $c_m = 1$ for unweighted CE since $\|\bm{p}_n - \bm{e}_{y_n}\|_\infty \in [1{-}1/V, 1]$),
+\begin{equation*}
+  (g_{\text{scale}}\bm{\Delta}_m)\bW = (g_{\text{scale}}c_m)\bigl((\bm{\Delta}_m / c_m)\bW\bigr), \qquad
+  (g_{\text{scale}}\bm{\Delta}_m)^\top \bH_m = (g_{\text{scale}}c_m)\bigl((\bm{\Delta}_m / c_m)^\top \bH_m\bigr).
+\end{equation*}
+Every entry of $\bm{\Delta}_m / c_m$ lies in $[-1, 1]$ with maximum absolute entry identically $1.0$, utilizing all $11$ mantissa bits of \texttt{float16} and making overflow inside $\mathrm{cast}_{\text{FP16}}$ impossible for any finite $g_{\text{out}}$ (including $g_{\text{out}} = 65{,}536$). Multiplying by $g_{\text{scale}}c_m$ in FP32/FP64 after \texttt{torch.mm} (and applying row-strip FP32 rescaling of $\nabla_{\bW}\mathcal{L}$ when $\bW$ is native FP16) recovers full FP16 precision with $O(4096\,d)$ scratch memory.
+\end{proof}
+
+\subsection{DeltaProduct ($n_h{=}2$) $SO(r)$ State-Tracking Theorem}
+\label{app:proof_deltaproduct}
+
+\begin{theorem}[DeltaProduct $n_h{=}2$ $SO(r)$ Rotation Generation and Exact $\Z_m$ Cyclic Counting]
+\label{thm:deltaproduct_so}
+Let $r \ge 2$ and consider the $n_h{=}2$ \texttt{SHRF-Omega v4} homogeneous transition operator $\bT_t = \bH(\bk_{t,2}, \beta_{t,2})\bH(\bk_{t,1}, \beta_{t,1})\Diag(\balpha_t)$ from Eq.~\eqref{eq:v4_deltaproduct}, where $\bH(\bk, \beta) = \bI_r - \beta\bk\bk^\top$ with $\|\bk\|_2 = 1$, $\beta \in [0, 2]$, and $\balpha_t \in [0, 1]^r$. Then:
+\begin{enumerate}[leftmargin=18pt, itemsep=1.5pt, topsep=2pt]
+  \item \textbf{Spectral Stability:} $\|\bT_t\|_2 \le 1$ for all $(\bk_{t,1}, \bk_{t,2}, \beta_{t,1}, \beta_{t,2}, \balpha_t)$.
+  \item \textbf{Proper $SO(r)$ Rotations:} Whenever $\balpha_t = \bm{1}$, $\beta_{t,1} = \beta_{t,2} = 2$, and $\bk_{t,1}, \bk_{t,2} \in \Ssp^{r-1}$ span a 2D plane $\mathcal{P}$ with angle $\angle(\bk_{t,1}, \bk_{t,2}) = \phi/2$, we have $\bT_t \in SO(r)$ ($\det\bT_t = +1$), $\bT_t|_{\mathcal{P}^\perp} = \bI$, and $\bT_t|_{\mathcal{P}}$ is a counterclockwise rotation by $\phi$ with complex eigenvalues $e^{\pm i\phi}$.
+  \item \textbf{Exact $\Z_m$ Cyclic State Tracking:} For any integer modulus $m \ge 2$, setting $\balpha_t = \bm{1}$, $\bv_{t,1} = \bv_{t,2} = \bm{0}$, $\bk_{t,1} = \bm{e}_1$, $\bk_{t,2} = \cos(\pi/m)\bm{e}_1 + \sin(\pi/m)\bm{e}_2$, $\beta_{t,1} = \beta_{t,2} = 2 x_t$ ($x_t \in \{0, 1\}$), and $\bS_0 = \bm{e}_1 \bm{e}_1^\top$ yields $\bS_t = \bigl(\cos(\tfrac{2\pi}{m}c_t)\bm{e}_1 + \sin(\tfrac{2\pi}{m}c_t)\bm{e}_2\bigr)\bm{e}_1^\top$ with $c_t = \sum_{s=1}^t x_s \bmod m$, solving $\Z_m$ modular counting (including Mod-4 at $m{=}4$) exactly for arbitrary sequence length $T$.
+\end{enumerate}
+\end{theorem}
+\begin{proof}
+(1) By Proposition~\ref{prop:spectral}, $\|\bH(\bk_{t,j}, \beta_{t,j})\|_2 \le 1$ for $j \in \{1, 2\}$ and $\|\Diag(\balpha_t)\|_2 \le 1$; sub-multiplicativity gives $\|\bT_t\|_2 \le 1$.
+(2) Choose an orthonormal basis $\{\bu_1, \bu_2\}$ of $\mathcal{P}$ with $\bk_{t,1} = \bu_1$ and $\bk_{t,2} = \cos(\phi/2)\bu_1 + \sin(\phi/2)\bu_2$. Every $\bm{w} \in \mathcal{P}^\perp$ is orthogonal to both $\bk_{t,1}$ and $\bk_{t,2}$, so $\bT_t \bm{w} = \bm{w}$. Restricted to $\{\bu_1, \bu_2\}$:
+\begin{align*}
+  \bH(\bk_{t,1}, 2)|_{\mathcal{P}} &= \begin{pmatrix} -1 & 0 \\ 0 & 1 \end{pmatrix}, \qquad
+  \bH(\bk_{t,2}, 2)|_{\mathcal{P}} = \begin{pmatrix} -\cos\phi & -\sin\phi \\ -\sin\phi & \cos\phi \end{pmatrix}, \\
+  \bT_t|_{\mathcal{P}} &= \bH(\bk_{t,2}, 2)|_{\mathcal{P}}\,\bH(\bk_{t,1}, 2)|_{\mathcal{P}}
+  = \begin{pmatrix} \cos\phi & -\sin\phi \\ \sin\phi & \cos\phi \end{pmatrix} = \mathbf{R}(\phi),
+\end{align*}
+using $1 - 2\cos^2(\phi/2) = -\cos\phi$, $-2\cos(\phi/2)\sin(\phi/2) = -\sin\phi$, and $1 - 2\sin^2(\phi/2) = \cos\phi$. Thus $\det\bT_t = \det(\bH(\bk_{t,2},2))\det(\bH(\bk_{t,1},2)) = (-1)(-1) = +1$, $\bT_t \in SO(r)$, and the eigenvalues on $\mathcal{P}$ are $e^{\pm i\phi}$.
+(3) Setting $\phi = 2\pi/m$ gives $\bT_t = \bI$ when $x_t{=}0$ and $\bT_t|_{\mathrm{span}(\bm{e}_1,\bm{e}_2)} = \mathbf{R}(2\pi/m)$ when $x_t{=}1$. By induction on $t$, $\bS_t = \mathbf{R}\bigl(\tfrac{2\pi}{m}\sum_{s=1}^t x_s\bigr)\bm{e}_1\bm{e}_1^\top$, which is strictly periodic modulo $m$ with $\mathrm{vec}(\bS_t)$ tracing the $m$ vertices of a regular $m$-gon on $\Ssp^1$. (By contrast, a single real reflection $n_h{=}1$ satisfies $\det \bH = -1$ and has purely real eigenvalues, so it cannot generate $e^{\pm i\pi/2} = \pm i$ in a single step.)
+\end{proof}
+
 % ============================================================================
 % APPENDIX B: COMPLETE NON-BREAKING REFERENCE IMPLEMENTATIONS
 % ============================================================================
@@ -359,6 +459,60 @@ Before architectural scaling and benchmarking, Manus Labs conducted a line-by-li
 }
 \end{table}
 
+\Needspace{22\baselineskip}
+\subsection{Wave-4 Full Technical Audit \& Hardening Ledger (\texorpdfstring{\texttt{bf747bd} $\to$ \texttt{v6}}{bf747bd to v6})}
+\label{app:wave4_audit}
+
+Following the Wave~1--3 baseline, a five-direction adversarial audit (Mathematics/Numerical Stability, CUDA Performance Profiling, Architecture/Training/Production, Adversarial Test Blind Spots, and Rust FFI/Memory Safety) identified and resolved every P0/P1 finding across Python, CUDA (\texttt{shrf\_delta\_cuda\_v6\_audit}), and Rust (\texttt{shrf-core}). Table~\ref{tab:wave4_audit_catalog} documents the complete verified resolution ledger, guarded by \texttt{tests/test\_audit\_comprehensive\_fixes.py} (19 tests), 545 CUDA / 481 CPU \texttt{pytest} items, 50 \texttt{cargo test} items, 36/36 adversarial stress probes, and 0 \texttt{ruff}/\texttt{clippy} warnings.
+
+\begin{table}[ht!]
+\centering
+\caption{\textbf{Wave-4 complete technical audit \& hardening ledger (\texttt{P0-1}--\texttt{P0-9}, \texttt{P1-1}--\texttt{P1-10}, and Rust \texttt{F-01}--\texttt{F-26}).}}
+\label{tab:wave4_audit_catalog}
+\scriptsize
+\renewcommand{\arraystretch}{1.12}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}cllll@{}}
+\toprule
+\textbf{ID} & \textbf{Subsystem / Files} & \textbf{Root Cause (\texttt{bf747bd})} & \textbf{Before $\to$ After Verified Metric} & \textbf{Regression Guard} \\
+\midrule
+\rowcolor{rowTint}
+P0-1 & \texttt{decoder.py} (CE/KL) & \texttt{g\_scale} inside FP16 cast/GEMM & CE $\cos 0.691{\to}0.999999$, KL rel $0.985{\to}3.6{\times}10^{-4}$; \texttt{65536} finite & \texttt{test\_p0\_1\_chunked\_ce\_and\_kl\_fp16} \\
+P0-2 & \texttt{delta.py}, \texttt{integration.py}, \texttt{\_stream.py} & In-place \texttt{a\_rbias}/\texttt{router\_bias} in fwd & \texttt{CheckpointError} / $\cos 0.011$ / DDP $0.200$ $\to$ $0.0$ drift & \texttt{test\_p0\_2\_*\_checkpoint\_parity} \\
+\rowcolor{rowTint}
+P0-3 & \texttt{delta.py}, \texttt{\_cuda\_ops.py}, \texttt{omega.rs} & Untied decay $\times$ half-RoPE non-commutation & Shift spread $8.37{\times}10^{-2} \to 1.86{\times}10^{-8}$ (Py/CU/Rust) & \texttt{test\_p0\_3\_rope\_decay\_shift\_invariance} \\
+P0-4 & \texttt{decoder.py} (\texttt{EpisodicBridge}) & Missing \texttt{prior\_writes} in chunked FIFO eviction & $(4{+}20)$ vs.\ step logit diff $1.851 \to {\le}10^{-4}$ & \texttt{test\_p0\_4\_*\_episodic\_eviction} \\
+\rowcolor{rowTint}
+P0-5 & \texttt{attention.py}, \texttt{delta.py} & \texttt{prefill()} inference tensor mutated in \texttt{no\_grad} & Hard \texttt{RuntimeError} on GQA/SWA/Delta $\to$ $0$ crash & \texttt{test\_p0\_5\_prefill\_to\_no\_grad\_decode} \\
+P0-6 & \texttt{hf\_adapter.py}, \texttt{hf.py} & Right-pad \texttt{logits\_to\_keep} misalignment + prefix & Silent $0.0$ loss (diff $4.71$) $\to$ guard + auto-prefix & \texttt{test\_p0\_6\_hf\_adapter\_right\_pad} \\
+\rowcolor{rowTint}
+P0-7 & \texttt{tokenizer.py}, \texttt{math\_sft.py} & Literal \texttt{<eos>} hijack, \texttt{"you're"}, Metaspace, OOV & Lossy deletion/split $\to$ lossless round-trip + \texttt{unk} & \texttt{test\_p0\_7\_tokenizer\_literal\_special} \\
+P0-8 & \texttt{rust/shrf-core/src/*}, \texttt{rust\_backend.py} & 66 FFI fns w/o \texttt{catch\_unwind}, NULL UB, MoE/preset & 71 \texttt{extern "C"} (64 \texttt{ffi\_guard!}+7 const), MoE $\cos 0.844{\to}1.000$ & \texttt{test\_p0\_8\_*\_rust\_ffi\_moe\_parity} \\
+\rowcolor{rowTint}
+P0-9 & \texttt{train\_100m.py}, \texttt{train\_350m}, \texttt{distill.py} & DDP crash (vision/MoE), SFT truncation, resume & Step-2 crash / dropped answers $\to$ full RNG/cursor & \texttt{test\_p0\_train\_pipeline}, \texttt{test\_shrf\_350m} \\
+\midrule
+P1-1 & \texttt{\_cuda\_ops.py}, \texttt{delta.py} & FP32 $32{\times}32$ WY $\bL^{-1}$ ($\kappa_2{=}1{,}660$) & $T{=}16\text{K}, \beta{=}2$ state err $0.881 \to 1.67{\times}10^{-3}$ ($527{\times}$) & \texttt{test\_p1\_cuda\_episodic\_amp} / \texttt{probe\_cuda} \\
+\rowcolor{rowTint}
+P1-2 & \texttt{hf.py}, \texttt{hf\_adapter.py} & \texttt{use\_cache=True} drops \texttt{row\_episodic} & Next-tok diff $1.376 \to {\le}10^{-5}$ & \texttt{test\_p0\_4\_and\_p1\_2\_p1\_3\_episodic} \\
+P1-3 & \texttt{decoder.py} (\texttt{EpisodicBridge}) & Dup-key collapse + hard-gate dead grad & Dup diff $1.239 \to 0$; dead-gate grad $0 \to {>}0$ (STE) & \texttt{test\_p0\_4\_and\_p1\_2\_p1\_3\_episodic} \\
+\rowcolor{rowTint}
+P1-4 & \texttt{episodic.py} (\texttt{nearest}) & FP32 $1{-}\langle \bu_b,\bu_q\rangle$ cancellation at $N{\ge}8$ & Wrong top-1 ($d{=}0$) $\to$ exact $\tfrac{1}{2}\|\Delta\bu\|^2$ + FP64 refine & \texttt{test\_p1\_4\_episodic\_nearest\_near\_parallel} \\
+P1-5 & \texttt{decoder.py} (\texttt{\_apply\_ponder}) & \texttt{clamp\_min(1e-7)} KL gradient distortion & $z{=}15$ grad err $5.22\% \to {<}10^{-5}$ (log-space KL) & \texttt{test\_p1\_5\_ponder\_log\_space\_kl} \\
+\rowcolor{rowTint}
+P1-6 & \texttt{convert.py}, \texttt{hf.py} & Divergent \texttt{omega\_v2} defaults + head-split SVD & Single source \texttt{omega\_v2\_defaults} + grouped SVD & \texttt{test\_p1\_6\_p1\_7\_p1\_8\_convert\_snapshot} \\
+P1-7 & \texttt{\_snapshot.py}, \texttt{attention.py}, \texttt{integration.py} & \texttt{set\_fast\_mode} invalidates snapshot; \texttt{RMSNorm} $10^{22}$ & Snapshot broken / $0.0$ norm $\to$ portable + finite & \texttt{test\_p1\_6\_p1\_7\_p1\_8\_convert\_snapshot} \\
+\rowcolor{rowTint}
+P1-8 & \texttt{export.py} (\texttt{export\_gguf}) & \texttt{Q8\_0} scale \texttt{NaN}, quantized \texttt{o\_norm}/\texttt{a\_route} & \texttt{NaN} / missing merges $\to$ F32 fallback + merges & \texttt{test\_p1\_6\_p1\_7\_p1\_8\_convert\_snapshot} \\
+P1-9 & \texttt{quant.rs}, \texttt{engine.rs}, \texttt{tokenizer.rs}, \texttt{serve.rs} & Q8 subnormal $10^{-38}$, \texttt{top\_k} ovf, $O(L^2)$ BPE, SSE lock & Ratio $31{\to}0$, BPE $123\text{--}1600{\times}$, Q4 $\cos 0.995$, non-block SSE & \texttt{test\_p0\_8\_and\_p1\_9\_rust\_ffi}, \texttt{cargo test} \\
+\rowcolor{rowTint}
+P1-10 & \texttt{delta.py}, \texttt{attention.py}, \texttt{stats.py}, \texttt{ci.yml} & 21 ruff errors, 3 compile breaks, \texttt{stats.fit} sync & 21$\to$0 ruff, 3$\to$0 dynamo breaks, 0 sync Cholesky & \texttt{test\_perf\_weight\_cache}, \texttt{ruff check .} \\
+\midrule
+F-01--26 & \texttt{rust/shrf-core/src/ffi.rs} + 13 modules & Grouped Rust FFI UB (9 P0), Quant/BPE/HTTP (13 P1), RNG/Mem (4 P2) & All 26 resolved; \texttt{export\_bank} $695{\times}$, \texttt{step\_into} $2.32{\times}$ & 50/50 \texttt{cargo test}, 23/23 Python--Rust tests \\
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
 % ============================================================================
 % APPENDIX E: NATIVE RUST C ABI, HYPERPARAMETERS & REPRODUCTION PROTOCOL
 % ============================================================================
@@ -366,68 +520,81 @@ Before architectural scaling and benchmarking, Manus Labs conducted a line-by-li
 \section{Native Rust C ABI, Quantization Formats, and Reproduction Protocol}
 \label{app:rust_repro}
 
-\subsection{Zero-Dependency Rust Crate Layout and C ABI v1/v2}
+\subsection{Zero-Dependency Rust Crate Layout, C ABI v2 (\texttt{ffi.rs}), and CUDA \texttt{v6} Ops}
 
-Table~\ref{tab:rust_abi} summarizes the exported C ABI surfaces and standalone binaries of \texttt{rust/shrf-core/} (zero external crates, $512$\,MiB allocation ceiling, checked dimension arithmetic, and disjoint-buffer pointer guards).
+Table~\ref{tab:rust_abi} summarizes the exported C ABI v2 surfaces, Wave-4 safety guards, and CUDA \texttt{shrf\_\allowbreak delta\_\allowbreak cuda\_\allowbreak v6\_\allowbreak audit} custom operators (zero external Rust crates, 71 \texttt{extern "C"} exports comprising 64 \texttt{ffi\_guard!} \texttt{catch\_unwind} boundaries plus 7 constant ABI getters, $512$\,MiB allocation ceiling, checked dimension arithmetic, \texttt{isize::MAX}/alignment checks, and disjoint-buffer aliasing guards).
 
 \begin{table}[ht!]
 \centering
-\caption{\textbf{Zero-dependency \texttt{shrf-core} C ABI surfaces, quantization layouts, and standalone native binaries.}}
+\caption{\textbf{Zero-dependency \texttt{shrf-core} C ABI v2 surfaces, quantization layouts, standalone binaries, and CUDA \texttt{v6} ops.}}
 \label{tab:rust_abi}
 \scriptsize
+\resizebox{\linewidth}{!}{%
 \begin{tabular}{@{}lll@{}}
 \toprule
-\textbf{Module / Binary} & \textbf{Key Symbols / Formats} & \textbf{Capabilities} \\
+\textbf{Module / Binary} & \textbf{Key Symbols / Formats} & \textbf{Capabilities \& Wave-4 Hardening} \\
 \midrule
-\texttt{lib.rs} (ABI v5) & \texttt{shrf\_abi\_version} $\to 5$, \texttt{shrf\_step\_*} & Classic SHRF FP64 tree decoder \\
-\texttt{omega.rs} (ABI v1/v2) & \texttt{shrf\_omega\_new\_v2}, \texttt{shrf\_omega\_set\_route\_salts} & Omega-v2/v3, $\beta{\in}(0,2]$, \texttt{prior\_surprise}, SORF \\
-\texttt{engine.rs} (ABI v1/v2) & \texttt{shrf\_engine\_add\_omega\_block\_v2}, \texttt{shrf\_engine\_generate} & Hybrid decoder, tiled prefill, PonderNet, MoE \\
-\texttt{quant.rs} & \texttt{Q8\_0} ($32{\times}\text{i8}+\text{f32}$), \texttt{Q4\_0} ($16\text{B nibbles}+\text{f32}$) & 2-row AVX2+FMA decode, $2{\times}4$ tiled GEMM \\
-\texttt{episodic.rs} & \texttt{shrf\_episodic\_create/write/recall\_exact/recall\_approx} & Keyed SipHash-1-3 Robin-Hood + AVX2 recall \\
-\texttt{tokenizer.rs} & \texttt{shrf\_tokenizer\_from\_json/encode/decode} & Zero-dep HF \texttt{tokenizer.json} ByteLevel BPE \\
-\texttt{shrf-cli} & \texttt{--model-dir, --tokenizer, --prompt, --quant f32|q8|q4} & Pure-Rust UTF-8 streaming generation \\
-\texttt{shrf-serve} & \texttt{/health, /v1/models, /v1/completions, /v1/chat/completions} & Zero-dep HTTP/1.1 + SSE OpenAI server \\
-\texttt{shrf-bench} & \texttt{--layers, --d-model, --vocab, --steps, --prefill, --json} & CPU decode/prefill/collision/SIMD suite \\
+\rowcolor{rowTint}
+\texttt{ffi.rs} (ABI Guard) & \texttt{ffi\_guard!}, \texttt{valid\_span}, \texttt{disjoint\_slices}, \texttt{try\_vec\_*} & 71 \texttt{extern "C"} (64 \texttt{ffi\_guard!} + 7 const), \texttt{isize::MAX}, fallible allocs \\
+\texttt{lib.rs} (ABI v5) & \texttt{shrf\_abi\_version} $\to 5$, \texttt{shrf\_step\_*} & Classic SHRF FP64 tree decoder (panic-free C ABI) \\
+\rowcolor{rowTint}
+\texttt{omega.rs} (ABI v1/v2) & \texttt{shrf\_omega\_new\_v2}, \texttt{set\_route\_salts}, \texttt{step\_into} & Omega-v2/v3, pair-tied RoPE decay, zero-alloc \texttt{step\_into} \\
+\texttt{engine.rs} (ABI v1/v2) & \texttt{set\_block\_moe\_ext}, \texttt{set\_seed}, \texttt{generate\_stream\_eos\_slice} & Hybrid decoder, aux-free MoE + shared expert, safe \texttt{top\_k} \\
+\rowcolor{rowTint}
+\texttt{quant.rs} & \texttt{Q8\_0} ($32{\times}\text{i8}{+}\text{f32}$), \texttt{Q4\_0} + Q8 recurrent promotion & AVX2 \texttt{\_CMP\_UNORD\_Q} NaN, \texttt{1e-36} subnormal, \texttt{Q8\_SCRATCH} TLS \\
+\texttt{episodic.rs} & \texttt{export\_bank\_f32}, \texttt{get\_latest\_f32\_batch}, \texttt{all\_keys\_in\_range} & SipHash-1-3 Robin-Hood + bulk C-ABI ($695{\times}$ export, $2.26{\times}$ kNN) \\
+\rowcolor{rowTint}
+\texttt{tokenizer.rs} & \texttt{shrf\_tokenizer\_from\_json/encode/decode} & $O(L\log L)$ DLL + min-heap BPE + bounded cache ($123\text{--}1600{\times}$) \\
+\texttt{shrf-cli} / \texttt{shrf-bench} & \texttt{--model-dir, --quant f32|q8|q4, --self-test, --json} & Exact preset parity (\texttt{foundation}/\texttt{hybrid\_v3}/\texttt{v4}), strict CLI \\
+\rowcolor{rowTint}
+\texttt{shrf-serve} & \texttt{/health, /v1/models, /v1/completions, /v1/chat/completions} & Non-blocking bounded-channel SSE, 16\,KiB incremental HTTP \\
+\texttt{\_cuda\_ops.py} (\texttt{v6}) & \texttt{shrf::static\_kv\_decode\_op}, \texttt{wy\_stage1\_fwd/bwd} & FlashDecoding Split-KV (GQA/SWA/left-pad), FP64 $\bL^{-1}$, 12\,KiB bwd \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{table}
 
 \subsection{Experimental Hyperparameters and Exact Reproduction Commands}
 
-Table~\ref{tab:hyperparams} records the exact configurations for Section~\ref{sec:experiments}, and Listing~6 provides exact commands to verify every test gate and benchmark directly from \url{https://github.com/qaddasd/SHRF}.
+Table~\ref{tab:hyperparams} records the exact configurations for Section~\ref{sec:experiments}, and Listing~6 provides exact commands to verify every Wave-4 test gate and benchmark directly from \url{https://github.com/qaddasd/SHRF}.
 
 \begin{table}[ht!]
 \centering
 \caption{\textbf{Exact benchmark configurations and evaluation protocols used in Section~\ref{sec:experiments}.}}
 \label{tab:hyperparams}
 \scriptsize
+\resizebox{\linewidth}{!}{%
 \begin{tabular}{@{}llll@{}}
 \toprule
 \textbf{Benchmark Suite} & \textbf{Architecture Config} & \textbf{Optimization / Precision} & \textbf{Split / Protocol} \\
 \midrule
 Ablations A--D & 4L, $d{=}128$, ${\sim}745\text{k}$ params (FFN-matched) & AdamW, $\text{lr}{=}3.5{\times}10^{-3}$, FP16-AMP & Disjoint hash/file splits, seed 42 \\
 Benchmark E (Collisions) & 1L \texttt{SHRFDeltaLayer}, $J{=}8, k{=}2$ & Black-box router probing, $16{\times}4$ trials & $K{=}3r$ writes $+$ $r$ overwrites \\
-Train Scaling (Table~\ref{tab:scaling}) & 1L, $d{=}512, B{=}1, T \in \{512\dots 32768\}$ & Fwd+Bwd, FP16-AMP \& FP32 & GTX~1650, CUDA event timing \\
-CUDA Graph Decode & 8L, $d{=}512, V{=}4096$, \texttt{prompt=128} & 64 greedy tok, $B \in \{1, 4\}$, 3 dtypes & 30/30 exact match vs.\ eager \\
-Rust \texttt{shrf-bench} & 8L, $d{=}512, V{=}4096$, 48 dec / 64 pref & \texttt{f32}, \texttt{q8\_0}, \texttt{q4\_0} AVX2+FMA & Intel i5-10400F, 6C/12T \\
+Train Scaling (Table~\ref{tab:scaling}) & 1L, $d{=}512, B{=}1, T \in \{512\dots 32768\}$ & Fwd+Bwd, FP32 / FP16-AMP / Native-16 & GTX~1650, CUDA event timing \\
+Wave-4 Decode (Table~\ref{tab:wave4_inference}) & 70M \texttt{gqa}/\texttt{hybrid\_v3}/\texttt{omega\_v3}, \texttt{ctx} $512\text{--}8192$ & 64 greedy tok, $B \in \{1, 4\}$, FP16-AMP & Fresh CG runner, left-pad \& early-EOS \\
+Wave-4 Full Train & 70M / 155.7M \texttt{hybrid\_v3}/\texttt{omega\_v3}, \texttt{ckpt=True} & $T \in \{512, 2048, 8192\}$, FP32 \& AMP & Subprocess-isolated, $3.80$\,GiB VRAM cap \\
+Rust \texttt{shrf-bench} / FFI & 8L, $d{=}512, V{=}4096$; Episodic $256{\times}64$; BPE $512\text{B}$ & \texttt{f32}, \texttt{q8\_0}, \texttt{q4\_0} AVX2+FMA (\texttt{step\_into}) & Intel 12-thread CPU, 20-seed Q4 parity \\
 \bottomrule
-\end{tabular}
+\end{tabular}%
+}
 \end{table}
 
-\begin{codecard}{Listing 6: End-to-End Verification and Benchmark Reproduction Commands}
+\begin{codecard}{Listing 6: End-to-End Wave-4 Verification and Benchmark Reproduction Commands}
 \begin{lstlisting}[style=shrfbash]
-# 1. Lint, Rust test/clippy/fmt, and full Python + CUDA + Rust test suite (479 + 37 tests)
+# 1. Zero-warning lint, Rust fmt/clippy/test (50 tests), and full CUDA + CPU pytest (545 / 481 tests)
 python -m ruff check .
 cargo fmt --manifest-path rust/shrf-core/Cargo.toml -- --check
 cargo clippy --locked --manifest-path rust/shrf-core/Cargo.toml --all-targets -- -D warnings
 cargo test --release --locked --manifest-path rust/shrf-core/Cargo.toml
 cargo build --release --locked --manifest-path rust/shrf-core/Cargo.toml
-SHRF_NATIVE_CI=1 python -m pytest -q --tb=short
+SHRF_NATIVE_CI=1 python -m pytest -rs --tb=short -q        # CUDA: 545 passed, 0 failed, 161 subtests
+CUDA_VISIBLE_DEVICES=-1 python -m pytest -rs --tb=short -q # CPU:  481 passed, 0 failed, 145 subtests
 
 # 2. Parameter-matched GPU ablations (Benchmarks A--E including arXiv:2612.15100 collisions)
 python -m experiments.ablation_v3 --device cuda --output results/ablation_v3_run.json
 
-# 3. Native Rust CPU throughput, quantization fidelity, and SipHash-1-3 collision benchmark
+# 3. Native Rust CPU throughput, Q8_0/Q4_0 fidelity, and SipHash-1-3 collision benchmark
 ./rust/shrf-core/target/release/shrf-bench --layers 8 --d-model 512 --vocab 4096 --steps 48 --prefill 64
+./rust/shrf-core/target/release/shrf-cli --self-test && ./rust/shrf-core/target/release/shrf-serve --self-test
 \end{lstlisting}
 \end{codecard}

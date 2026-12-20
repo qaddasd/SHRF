@@ -10,6 +10,10 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from ._cuda_ops import (
+    cuda_static_kv_decode,
+    is_cuda_static_kv_decode_available,
+)
 from ._stream import (
     compact_mask,
     gather_time,
@@ -23,6 +27,8 @@ from ._stream import (
 try:
     from torch.nn.attention.flex_attention import (
         create_block_mask as _create_block_mask,
+    )
+    from torch.nn.attention.flex_attention import (
         flex_attention as _flex_attention_eager,
     )
 
@@ -76,6 +82,43 @@ def build_doc_block_mask(reset_mask: Tensor):
         device=reset_mask.device,
         _compile=True,
     )
+
+
+def _should_bypass_fp16_cuda(
+    x: Tensor,
+    weight: Tensor | None = None,
+    *,
+    require_multi_token: bool = True,
+    seq_dim: int = 1,
+) -> bool:
+    """Return True on non-Tensor-Core GPUs where multi-token FP16 cuBLAS/SDPA is slower than FP32."""
+    if not x.is_cuda:
+        return False
+    if require_multi_token and x.ndim > seq_dim and x.shape[seq_dim] <= 1:
+        return False
+    is_amp_fp16 = torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.float16
+    is_native_fp16 = (x.dtype == torch.float16) and (weight is None or weight.dtype == torch.float16)
+    if not is_amp_fp16 and not is_native_fp16:
+        return False
+    from ._cuda_ops import cuda_fp16_gemm_faster
+
+    return not cuda_fp16_gemm_faster(x.device)
+
+
+def _linear_fp32_guard(x: Tensor, linear: nn.Linear, *, require_multi_token: bool = True) -> Tensor:
+    """Run ``linear(x)`` in FP32 when FP16 GEMM is empirically slower on the current GPU."""
+    if _should_bypass_fp16_cuda(x, linear.weight, require_multi_token=require_multi_token):
+        out_dt = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else linear.weight.dtype
+        with torch.autocast(device_type="cuda", enabled=False):
+            w = linear.weight if linear.weight.dtype == torch.float32 else linear.weight.float()
+            b = None if linear.bias is None else (
+                linear.bias if linear.bias.dtype == torch.float32 else linear.bias.float()
+            )
+            out = F.linear(x.float(), w, b)
+            return out.to(out_dt) if out.dtype != out_dt else out
+    if not torch.is_autocast_enabled("cuda") and x.dtype != linear.weight.dtype:
+        x = x.to(linear.weight.dtype)
+    return linear(x)
 
 
 @dataclass
@@ -186,25 +229,59 @@ class RotaryEmbedding(nn.Module):
         self._cos_cache: Tensor | None = None
         self._sin_cache: Tensor | None = None
         self._cache_len: int = 0
+        self._inv_freq_64_cache: tuple[tuple, Tensor] | None = None
 
-    def _build_inv_freq(self, device: torch.device | str | None = None) -> Tensor:
+    def _build_inv_freq_f64(self, device: torch.device | str | None = None) -> Tensor:
         if self.layout == "half_zerotail":
             rope_angles = int(self.partial_factor * self.head_dim) // 2
             if rope_angles > 0:
                 freqs = 1.0 / (
                     self.theta
-                    ** (torch.arange(0, 2 * rope_angles, 2, device=device, dtype=torch.float32) / self.head_dim)
+                    ** (torch.arange(0, 2 * rope_angles, 2, device=device, dtype=torch.float64) / self.head_dim)
                 )
                 return torch.cat(
-                    (freqs, torch.zeros(self.head_dim // 2 - rope_angles, device=device, dtype=torch.float32))
+                    (freqs, torch.zeros(self.head_dim // 2 - rope_angles, device=device, dtype=torch.float64))
                 )
-            return torch.empty(0, device=device, dtype=torch.float32)
+            return torch.empty(0, device=device, dtype=torch.float64)
         if self.rotary_dim > 0:
             return 1.0 / (
                 self.theta
-                ** (torch.arange(0, self.rotary_dim, 2, device=device, dtype=torch.float32) / self.rotary_dim)
+                ** (torch.arange(0, self.rotary_dim, 2, device=device, dtype=torch.float64) / self.rotary_dim)
             )
-        return torch.empty(0, device=device, dtype=torch.float32)
+        return torch.empty(0, device=device, dtype=torch.float64)
+
+    def _build_inv_freq(self, device: torch.device | str | None = None) -> Tensor:
+        return self._build_inv_freq_f64(device=device).to(torch.float32)
+
+    def _inv_freq_f64(self, device: torch.device) -> Tensor:
+        """Return exact float64 inverse frequencies on ``device`` (preserving custom inv_freq if mutated)."""
+        if (
+            torch.compiler.is_compiling()
+            or torch.jit.is_tracing()
+            or torch.onnx.is_in_onnx_export()
+            or device.type == "meta"
+        ):
+            return self._build_inv_freq_f64(device=device)
+        inv_f = self.inv_freq
+        sig = (device, id(inv_f), inv_f.data_ptr(), inv_f._version, inv_f.dtype)
+        cached = self._inv_freq_64_cache
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        capturing = device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        if capturing:
+            return self._build_inv_freq_f64(device=device)
+        with torch.inference_mode(False), torch.no_grad():
+            if inv_f.dtype == torch.float64:
+                out = inv_f.to(device=device)
+            else:
+                f64 = self._build_inv_freq_f64(device=device)
+                inv_dev = inv_f if inv_f.device == device else inv_f.to(device=device)
+                if inv_dev.shape == f64.shape and torch.equal(inv_dev, f64.to(inv_dev.dtype)):
+                    out = f64
+                else:
+                    out = inv_dev.to(torch.float64)
+            self._inv_freq_64_cache = (sig, out)
+        return out
 
     def reset_inv_freq(self, device: torch.device | str | None = None) -> None:
         """Materialize the non-persistent inv_freq buffer on `device` (e.g. after meta-device init)."""
@@ -212,6 +289,7 @@ class RotaryEmbedding(nn.Module):
         self._cos_cache = None
         self._sin_cache = None
         self._cache_len = 0
+        self._inv_freq_64_cache = None
 
     def _ensure_cache(self, needed_len: int, device: torch.device) -> tuple[Tensor, Tensor]:
         if (
@@ -222,13 +300,13 @@ class RotaryEmbedding(nn.Module):
         ):
             cap = max(256, 1 << (max(1, needed_len) - 1).bit_length())
             with torch.inference_mode(False), torch.no_grad():
-                inv_freq = self.inv_freq if self.inv_freq.device == device else self.inv_freq.to(device)
+                inv_freq = self._inv_freq_f64(device)
                 if inv_freq.is_inference():
                     inv_freq = inv_freq.clone()
-                pos = torch.arange(cap, device=device, dtype=torch.float32)
+                pos = torch.arange(cap, device=device, dtype=torch.float64)
                 freqs = torch.outer(pos, inv_freq)
-                self._cos_cache = freqs.cos()
-                self._sin_cache = freqs.sin()
+                self._cos_cache = freqs.cos().to(torch.float32)
+                self._sin_cache = freqs.sin().to(torch.float32)
                 self._cache_len = cap
         return self._cos_cache, self._sin_cache
 
@@ -240,10 +318,16 @@ class RotaryEmbedding(nn.Module):
         return self._ensure_cache(max_len, target)
 
     def _cos_sin(self, positions: Tensor | None, q_len: int, device: torch.device,
-                 offset: int | None) -> tuple[Tensor, Tensor]:
+                 offset: int | None, out_dtype: torch.dtype = torch.float32) -> tuple[Tensor, Tensor]:
         tracing = torch.jit.is_tracing() or torch.onnx.is_in_onnx_export()
         compiling = torch.compiler.is_compiling()
         capturing = (not compiling) and device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        if out_dtype == torch.float64:
+            if positions is None:
+                start = 0 if offset is None else offset
+                positions = torch.arange(start, start + q_len, device=device, dtype=torch.long).unsqueeze(0)
+            freqs = positions.to(dtype=torch.float64).unsqueeze(-1) * self._inv_freq_f64(device)
+            return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
         if capturing:
             if (
                 self._cos_cache is None
@@ -256,9 +340,9 @@ class RotaryEmbedding(nn.Module):
                     "`prewarm_cache(max_len, device)` before CUDA Graph capture."
                 )
             if positions is not None:
-                pos_idx = positions if positions.dtype == torch.long else positions.to(dtype=torch.long)
-                pos_idx = pos_idx.clamp(0, self._cache_len - 1)
-                return self._cos_cache[pos_idx].unsqueeze(1), self._sin_cache[pos_idx].unsqueeze(1)
+                # Compute exact FP64-phase trig directly on GPU: CUDA-Graph-safe with zero silent clamping!
+                freqs = positions.to(dtype=torch.float64).unsqueeze(-1) * self._inv_freq_f64(device)
+                return freqs.cos().to(torch.float32).unsqueeze(1), freqs.sin().to(torch.float32).unsqueeze(1)
             start = 0 if offset is None else offset
             if start < 0 or start + q_len > self._cache_len:
                 raise RuntimeError(
@@ -287,9 +371,8 @@ class RotaryEmbedding(nn.Module):
             if positions is None:
                 start = 0 if offset is None else offset
                 positions = torch.arange(start, start + q_len, device=device, dtype=torch.long).unsqueeze(0)
-            inv_freq = self.inv_freq if self.inv_freq.device == device else self.inv_freq.to(device)
-            freqs = positions.to(dtype=torch.float32).unsqueeze(-1) * inv_freq
-            return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
+            freqs = positions.to(dtype=torch.float64).unsqueeze(-1) * self._inv_freq_f64(device)
+            return freqs.cos().to(torch.float32).unsqueeze(1), freqs.sin().to(torch.float32).unsqueeze(1)
         if not tracing and offset is not None and offset >= 0:
             cos_tbl, sin_tbl = self._ensure_cache(offset + q_len, device)
             return (
@@ -304,9 +387,8 @@ class RotaryEmbedding(nn.Module):
         if positions is None:
             start = 0 if offset is None else offset
             positions = torch.arange(start, start + q_len, device=device, dtype=torch.long).unsqueeze(0)
-        inv_freq = self.inv_freq if self.inv_freq.device == device else self.inv_freq.to(device)
-        freqs = positions.to(dtype=torch.float32).unsqueeze(-1) * inv_freq
-        return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
+        freqs = positions.to(dtype=torch.float64).unsqueeze(-1) * self._inv_freq_f64(device)
+        return freqs.cos().to(torch.float32).unsqueeze(1), freqs.sin().to(torch.float32).unsqueeze(1)
 
     def apply(self, q, k: Tensor | None = None, positions: Tensor | None = None,
               *, offset: int | None = None):
@@ -317,33 +399,40 @@ class RotaryEmbedding(nn.Module):
             raise TypeError("RotaryEmbedding.apply() missing 1 required positional argument: 'k'")
         if self.inv_freq.numel() == 0 or q.shape[2] == 0 or (positions is not None and positions.numel() == 0):
             return q, k
-        cos, sin = self._cos_sin(positions, q.shape[2], q.device, offset)
+        work_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+        cos, sin = self._cos_sin(positions, q.shape[2], q.device, offset, out_dtype=work_dtype)
         rdim = self.rotary_dim
 
         if self.layout in ("half", "half_zerotail"):
             half = rdim // 2
 
             def _rotate_half_part(x: Tensor) -> Tensor:
+                wdt = torch.float64 if x.dtype == torch.float64 else torch.float32
+                c_t = cos if cos.dtype == wdt else cos.to(wdt)
+                s_t = sin if sin.dtype == wdt else sin.to(wdt)
                 if rdim < self.head_dim:
-                    x_rot = x[..., :rdim].float()
+                    x_rot = x[..., :rdim].to(wdt)
                     x1, x2 = x_rot[..., :half], x_rot[..., half:]
-                    rotated = torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).to(x.dtype)
+                    rotated = torch.cat((x1 * c_t - x2 * s_t, x2 * c_t + x1 * s_t), dim=-1).to(x.dtype)
                     return torch.cat((rotated, x[..., rdim:]), dim=-1)
-                xf = x.float()
+                xf = x.to(wdt)
                 x1, x2 = xf[..., :half], xf[..., half:]
-                return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).to(x.dtype)
+                return torch.cat((x1 * c_t - x2 * s_t, x2 * c_t + x1 * s_t), dim=-1).to(x.dtype)
 
             return _rotate_half_part(q), _rotate_half_part(k)
 
         def _rotate_interleaved(x: Tensor) -> Tensor:
+            wdt = torch.float64 if x.dtype == torch.float64 else torch.float32
+            c_t = cos if cos.dtype == wdt else cos.to(wdt)
+            s_t = sin if sin.dtype == wdt else sin.to(wdt)
             if rdim < self.head_dim:
-                x_rot = x[..., :rdim].float()
+                x_rot = x[..., :rdim].to(wdt)
                 x1, x2 = x_rot[..., 0::2], x_rot[..., 1::2]
-                rotated = torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2).to(x.dtype)
+                rotated = torch.stack((x1 * c_t - x2 * s_t, x1 * s_t + x2 * c_t), dim=-1).flatten(-2).to(x.dtype)
                 return torch.cat((rotated, x[..., rdim:]), dim=-1)
-            xf = x.float()
+            xf = x.to(wdt)
             x1, x2 = xf[..., 0::2], xf[..., 1::2]
-            return torch.stack((x1 * cos - x2 * sin, x1 * sin + x2 * cos), dim=-1).flatten(-2).to(x.dtype)
+            return torch.stack((x1 * c_t - x2 * s_t, x1 * s_t + x2 * c_t), dim=-1).flatten(-2).to(x.dtype)
 
         return _rotate_interleaved(q), _rotate_interleaved(k)
 
@@ -392,7 +481,6 @@ class AttentionLayer(nn.Module):
             c.head_gate,
             c.bias,
             c.norm_eps,
-            c.strict_checks,
         )
         return config, versions
 
@@ -432,7 +520,7 @@ class AttentionLayer(nn.Module):
     def _rms_head(self, x: Tensor, weight: Tensor | None) -> Tensor:
         if weight is None:
             return x
-        f = x.float()
+        f = x if x.dtype == torch.float64 else x.float()
         normed = f * torch.rsqrt(f.square().mean(-1, keepdim=True) + self.cfg.norm_eps)
         return normed.to(x.dtype) * weight.to(x.dtype)
 
@@ -440,22 +528,27 @@ class AttentionLayer(nn.Module):
         c = self.cfg
         q_dim = c.num_heads * c.head_dim
         kv_dim = c.num_kv_heads * c.head_dim
-        if (
-            x.is_cuda
-            and x.shape[1] > 1
-            and self.q_proj.weight.dtype == torch.float32
-            and torch.is_autocast_enabled("cuda")
-            and torch.get_autocast_dtype("cuda") == torch.float16
-        ):
-            from ._cuda_ops import cuda_fp16_gemm_faster
+        if _should_bypass_fp16_cuda(x, self.q_proj.weight, require_multi_token=True):
+            out_dt = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else x.dtype
+            with torch.autocast(device_type="cuda", enabled=False):
+                xf = x.float()
 
-            if not cuda_fp16_gemm_faster(x.device):
-                with torch.autocast(device_type="cuda", enabled=False):
-                    xf = x.float()
-                    q = self.q_proj(xf).unflatten(-1, (c.num_heads, c.head_dim)).transpose(1, 2)
-                    k = self.k_proj(xf).unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2)
-                    v = self.v_proj(xf).unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2)
-                    return q, k, v
+                def _f32(lin: nn.Linear) -> Tensor:
+                    w = lin.weight if lin.weight.dtype == torch.float32 else lin.weight.float()
+                    b = None if lin.bias is None else (
+                        lin.bias if lin.bias.dtype == torch.float32 else lin.bias.float()
+                    )
+                    out = F.linear(xf, w, b)
+                    return out.to(out_dt) if out.dtype != out_dt else out
+
+                q = _f32(self.q_proj)
+                k = _f32(self.k_proj)
+                v = _f32(self.v_proj)
+                return (
+                    q.unflatten(-1, (c.num_heads, c.head_dim)).transpose(1, 2),
+                    k.unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2),
+                    v.unflatten(-1, (c.num_kv_heads, c.head_dim)).transpose(1, 2),
+                )
         if (
             not torch.is_grad_enabled()
             and not torch.jit.is_tracing()
@@ -507,22 +600,33 @@ class AttentionLayer(nn.Module):
         attn_mask: Tensor | None = None,
         is_causal: bool = False,
     ) -> Tensor:
-        if groups == 1:
-            return F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask, is_causal=is_causal)
-        if torch.jit.is_tracing() or torch.onnx.is_in_onnx_export():
-            k_exp, v_exp = AttentionLayer._expand_kv(k, v, groups)
-            return F.scaled_dot_product_attention(q, k_exp, v_exp, attn_mask=attn_mask, is_causal=is_causal)
-        # Zero-copy 4D GQA broadcast: keeps Memory-Efficient & Flash SDPA active without groups-x KV copy.
-        B, H, Tq, D = q.shape
-        KV = k.shape[1]
-        Tk = k.shape[2]
-        qv = q.reshape(B * KV, groups, Tq, D)
-        kv = k.reshape(B * KV, 1, Tk, D).expand(B * KV, groups, Tk, D)
-        vv = v.reshape(B * KV, 1, Tk, D).expand(B * KV, groups, Tk, D)
-        if attn_mask is not None and attn_mask.ndim == 4 and attn_mask.shape[0] > 1:
-            attn_mask = attn_mask.repeat_interleave(KV, dim=0)
-        out = F.scaled_dot_product_attention(qv, kv, vv, attn_mask=attn_mask, is_causal=is_causal)
-        return out.reshape(B, H, Tq, D)
+        upcast_f32 = _should_bypass_fp16_cuda(q, None, require_multi_token=True, seq_dim=2)
+        orig_dtype = q.dtype
+        if upcast_f32:
+            q_in, k_in, v_in = q.float(), k.float(), v.float()
+        else:
+            q_in, k_in, v_in = q, k, v
+        ctx = torch.autocast(device_type="cuda", enabled=False) if upcast_f32 else nullcontext()
+        with ctx:
+            if groups == 1:
+                out = F.scaled_dot_product_attention(q_in, k_in, v_in, attn_mask=attn_mask, is_causal=is_causal)
+            elif torch.jit.is_tracing() or torch.onnx.is_in_onnx_export():
+                k_exp, v_exp = AttentionLayer._expand_kv(k_in, v_in, groups)
+                out = F.scaled_dot_product_attention(q_in, k_exp, v_exp, attn_mask=attn_mask, is_causal=is_causal)
+            else:
+                # Zero-copy 4D GQA broadcast: keeps Memory-Efficient & Flash SDPA active without groups-x KV copy.
+                B, H, Tq, D = q_in.shape
+                KV = k_in.shape[1]
+                Tk = k_in.shape[2]
+                qv = q_in.reshape(B * KV, groups, Tq, D)
+                kv = k_in.reshape(B * KV, 1, Tk, D).expand(B * KV, groups, Tk, D)
+                vv = v_in.reshape(B * KV, 1, Tk, D).expand(B * KV, groups, Tk, D)
+                am = attn_mask
+                if am is not None and am.ndim == 4 and am.shape[0] > 1:
+                    am = am.repeat_interleave(KV, dim=0)
+                out = F.scaled_dot_product_attention(qv, kv, vv, attn_mask=am, is_causal=is_causal)
+                out = out.reshape(B, H, Tq, D)
+        return out.to(orig_dtype) if (upcast_f32 and out.dtype != orig_dtype) else out
 
     @classmethod
     def _swa_batched(cls, q: Tensor, k_all: Tensor, v_all: Tensor, w: int, past_len: int, groups: int) -> Tensor:
@@ -603,7 +707,7 @@ class AttentionLayer(nn.Module):
             if tracing:
                 rel = torch.ones_like(x[0, :, 0], dtype=torch.long).cumsum(0) - 1
                 positions = state.count.unsqueeze(1) + rel.unsqueeze(0)
-            elif T == 1:
+            elif not tracing and T == 1:
                 positions = state.count.unsqueeze(1)
             else:
                 rel = torch.arange(T, device=x.device, dtype=torch.long).unsqueeze(0)
@@ -614,7 +718,6 @@ class AttentionLayer(nn.Module):
         use_static_buf = (
             not strict
             and valid_batch is None
-            and not left_padded
             and not tracing
             and not torch.is_grad_enabled()
         )
@@ -629,6 +732,7 @@ class AttentionLayer(nn.Module):
                 buf_k is not None
                 and buf_v is not None
                 and not getattr(state, "_cow_shared", False)
+                and not (not torch.is_inference_mode_enabled() and (buf_k.is_inference() or buf_v.is_inference()))
                 and state.k_cache is getattr(state, "_buf_k_ref", None)
                 and state.v_cache is getattr(state, "_buf_v_ref", None)
                 and buf_e - buf_s == past_len
@@ -640,11 +744,12 @@ class AttentionLayer(nn.Module):
                 need_cap = past_len + T
                 if not valid_buf or buf_s != 0 or buf_k.shape[2] < need_cap:
                     new_cap = max(64, 1 << (max(1, need_cap) - 1).bit_length())
-                    new_bk = torch.empty((B, c.num_kv_heads, new_cap, c.head_dim), device=k.device, dtype=cache_dtype)
-                    new_bv = torch.empty_like(new_bk)
-                    if past_len > 0:
-                        new_bk[:, :, :past_len].copy_(state.k_cache)
-                        new_bv[:, :, :past_len].copy_(state.v_cache)
+                    with torch.inference_mode(False), torch.no_grad():
+                        new_bk = torch.empty((B, c.num_kv_heads, new_cap, c.head_dim), device=k.device, dtype=cache_dtype)
+                        new_bv = torch.empty_like(new_bk)
+                        if past_len > 0:
+                            new_bk[:, :, :past_len].copy_(state.k_cache)
+                            new_bv[:, :, :past_len].copy_(state.v_cache)
                     buf_k, buf_v, buf_s, buf_e = new_bk, new_bv, 0, past_len
             else:
                 w = c.window_size
@@ -660,11 +765,12 @@ class AttentionLayer(nn.Module):
                 else:
                     need_cap = max(64, 2 * w, past_len + T + w)
                     new_cap = 1 << (need_cap - 1).bit_length()
-                    new_bk = torch.empty((B, c.num_kv_heads, new_cap, c.head_dim), device=k.device, dtype=cache_dtype)
-                    new_bv = torch.empty_like(new_bk)
-                    if past_len > 0:
-                        new_bk[:, :, :past_len].copy_(state.k_cache)
-                        new_bv[:, :, :past_len].copy_(state.v_cache)
+                    with torch.inference_mode(False), torch.no_grad():
+                        new_bk = torch.empty((B, c.num_kv_heads, new_cap, c.head_dim), device=k.device, dtype=cache_dtype)
+                        new_bv = torch.empty_like(new_bk)
+                        if past_len > 0:
+                            new_bk[:, :, :past_len].copy_(state.k_cache)
+                            new_bv[:, :, :past_len].copy_(state.v_cache)
                     buf_k, buf_v, buf_s, buf_e = new_bk, new_bv, 0, past_len
 
             buf_k[:, :, buf_e : buf_e + T].copy_(k)
@@ -687,13 +793,37 @@ class AttentionLayer(nn.Module):
         if c.window_size is None and past_len == 0 and valid_batch is None and not (tracing and not fresh_state):
             attn = self._sdpa(q, k_all, v_all, groups, attn_mask=None, is_causal=True)
         elif (
-            T == 1
-            and not tracing
+            not tracing
+            and T == 1
             and valid_batch is None
             and not left_padded
             and (c.window_size is None or total_len <= c.window_size)
         ):
-            attn = self._sdpa(q, k_all, v_all, groups, attn_mask=None, is_causal=False)
+            if (
+                q.is_cuda
+                and not torch.is_grad_enabled()
+                and c.head_dim <= 256
+                and not torch.compiler.is_compiling()
+                and is_cuda_static_kv_decode_available()
+            ):
+                wp = getattr(state, "_write_pos", None)
+                if (
+                    wp is None
+                    or getattr(state, "_cow_shared", False)
+                    or wp.device != q.device
+                    or (not torch.is_inference_mode_enabled() and wp.is_inference())
+                ):
+                    with torch.inference_mode(False), torch.no_grad():
+                        wp = torch.empty(1, device=q.device, dtype=torch.long)
+                    state._write_pos = wp
+                if used_static_buf and buf_s == 0:
+                    wp.fill_(end_all - 1)
+                    attn = cuda_static_kv_decode(q, buf_k, buf_v, wp, window_size=0)
+                else:
+                    wp.fill_(total_len - 1)
+                    attn = cuda_static_kv_decode(q, k_all, v_all, wp, window_size=0)
+            else:
+                attn = self._sdpa(q, k_all, v_all, groups, attn_mask=None, is_causal=False)
         elif c.window_size == 1 and valid_batch is None:
             _, attn = self._expand_kv(k, v, groups)
         elif tracing and valid_batch is None and not left_padded:
@@ -736,32 +866,10 @@ class AttentionLayer(nn.Module):
                     diag = (k_pos == q_pos).view(1, T, total_len) & (~valid_batch.view(B, 1, 1))
                     allowed = allowed | diag
             attn = self._sdpa(q, k_all, v_all, groups, attn_mask=allowed.unsqueeze(1))
+        if self.gate_proj is not None:
+            attn = attn * _linear_fp32_guard(x, self.gate_proj).sigmoid().transpose(1, 2).unsqueeze(-1)
         attn_flat = attn.transpose(1, 2).flatten(-2)
-        if (
-            x.is_cuda
-            and x.shape[1] > 1
-            and self.o_proj.weight.dtype == torch.float32
-            and torch.is_autocast_enabled("cuda")
-            and torch.get_autocast_dtype("cuda") == torch.float16
-        ):
-            from ._cuda_ops import cuda_fp16_gemm_faster
-
-            if not cuda_fp16_gemm_faster(x.device):
-                with torch.autocast(device_type="cuda", enabled=False):
-                    if self.gate_proj is not None:
-                        attn = attn * self.gate_proj(x.float()).sigmoid().transpose(1, 2).unsqueeze(-1)
-                        attn_flat = attn.transpose(1, 2).flatten(-2)
-                    out = self.o_proj(attn_flat.float())
-            else:
-                if self.gate_proj is not None:
-                    attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
-                    attn_flat = attn.transpose(1, 2).flatten(-2)
-                out = self.o_proj(attn_flat)
-        else:
-            if self.gate_proj is not None:
-                attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
-                attn_flat = attn.transpose(1, 2).flatten(-2)
-            out = self.o_proj(attn_flat)
+        out = _linear_fp32_guard(attn_flat, self.o_proj)
 
         if used_static_buf:
             if c.window_size is not None:
@@ -772,7 +880,7 @@ class AttentionLayer(nn.Module):
             next_k = buf_k[:, :, next_s:end_all]
             next_v = buf_v[:, :, next_s:end_all]
             state.count = state.count + T
-            state._uniform_pos = (u_pos + T) if u_pos is not None else None
+            state._uniform_pos = (u_pos + T) if (u_pos is not None and not left_padded) else None
             state.k_cache = next_k
             state.v_cache = next_v
             state._k_buf = buf_k
@@ -1015,32 +1123,10 @@ class AttentionLayer(nn.Module):
                 mask = mask | diag
             attn = self._sdpa(q, k_all, v_all, groups, attn_mask=mask.unsqueeze(1))
 
+        if self.gate_proj is not None:
+            attn = attn * _linear_fp32_guard(x, self.gate_proj).sigmoid().transpose(1, 2).unsqueeze(-1)
         attn_flat = attn.transpose(1, 2).flatten(-2)
-        if (
-            x.is_cuda
-            and x.shape[1] > 1
-            and self.o_proj.weight.dtype == torch.float32
-            and torch.is_autocast_enabled("cuda")
-            and torch.get_autocast_dtype("cuda") == torch.float16
-        ):
-            from ._cuda_ops import cuda_fp16_gemm_faster
-
-            if not cuda_fp16_gemm_faster(x.device):
-                with torch.autocast(device_type="cuda", enabled=False):
-                    if self.gate_proj is not None:
-                        attn = attn * self.gate_proj(x.float()).sigmoid().transpose(1, 2).unsqueeze(-1)
-                        attn_flat = attn.transpose(1, 2).flatten(-2)
-                    out = self.o_proj(attn_flat.float())
-            else:
-                if self.gate_proj is not None:
-                    attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
-                    attn_flat = attn.transpose(1, 2).flatten(-2)
-                out = self.o_proj(attn_flat)
-        else:
-            if self.gate_proj is not None:
-                attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
-                attn_flat = attn.transpose(1, 2).flatten(-2)
-            out = self.o_proj(attn_flat)
+        out = _linear_fp32_guard(attn_flat, self.o_proj)
         if valid_mask is not None:
             out = out.masked_fill(~valid_mask.unsqueeze(-1), 0.0)
 
@@ -1136,32 +1222,10 @@ class AttentionLayer(nn.Module):
         mask = ((causal & key_valid) | diag_fallback).unsqueeze(1)  # [B, 1, T, total_len]
 
         attn = self._sdpa(q, k_all, v_all, groups, attn_mask=mask)
+        if self.gate_proj is not None:
+            attn = attn * _linear_fp32_guard(x, self.gate_proj).sigmoid().transpose(1, 2).unsqueeze(-1)
         attn_flat = attn.transpose(1, 2).flatten(-2)
-        if (
-            x.is_cuda
-            and x.shape[1] > 1
-            and self.o_proj.weight.dtype == torch.float32
-            and torch.is_autocast_enabled("cuda")
-            and torch.get_autocast_dtype("cuda") == torch.float16
-        ):
-            from ._cuda_ops import cuda_fp16_gemm_faster
-
-            if not cuda_fp16_gemm_faster(x.device):
-                with torch.autocast(device_type="cuda", enabled=False):
-                    if self.gate_proj is not None:
-                        attn = attn * self.gate_proj(x.float()).sigmoid().transpose(1, 2).unsqueeze(-1)
-                        attn_flat = attn.transpose(1, 2).flatten(-2)
-                    out = self.o_proj(attn_flat.float())
-            else:
-                if self.gate_proj is not None:
-                    attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
-                    attn_flat = attn.transpose(1, 2).flatten(-2)
-                out = self.o_proj(attn_flat)
-        else:
-            if self.gate_proj is not None:
-                attn = attn * self.gate_proj(x).sigmoid().transpose(1, 2).unsqueeze(-1)
-                attn_flat = attn.transpose(1, 2).flatten(-2)
-            out = self.o_proj(attn_flat)
+        out = _linear_fp32_guard(attn_flat, self.o_proj)
         out = out.masked_fill(~valid_mask.unsqueeze(-1), 0.0)
 
         # Compact left-padded KV cache: keep valid tokens right-aligned in [max_len - new_count : max_len]
@@ -1249,7 +1313,6 @@ class LocalLayer(nn.Module):
             c.gated,
             c.include_current,
             c.bias,
-            c.strict_checks,
         )
         return config, tuple(tensor_stamp(t) for t in tensors)
 
@@ -1325,10 +1388,10 @@ class LocalLayer(nn.Module):
                 reset_mask = gather_time(reset_mask, order)
 
         if self.cfg.gated:
-            b_gate, c_gate, raw = self.in_proj(x).chunk(3, dim=-1)
+            b_gate, c_gate, raw = _linear_fp32_guard(x, self.in_proj).chunk(3, dim=-1)
             seq = b_gate * raw
         else:
-            seq = self.reduce(x)
+            seq = _linear_fp32_guard(x, self.reduce)
             c_gate = None
 
         columns = []
@@ -1408,11 +1471,11 @@ class LocalLayer(nn.Module):
                 columns.append(mixed)
             out = torch.cat(columns, dim=1) if len(columns) > 1 else columns[0]
             if c_gate is not None:
-                out = self.out_proj(out * c_gate)
+                out = _linear_fp32_guard(out * c_gate, self.out_proj)
                 if valid_mask is not None:
                     out = out.masked_fill(~valid_mask.unsqueeze(-1), 0)
             else:
-                out = self.expand(out)
+                out = _linear_fp32_guard(out, self.expand)
                 if valid_mask is not None:
                     out = out.masked_fill(~valid_mask.unsqueeze(-1), 0)
             state.history = hist
